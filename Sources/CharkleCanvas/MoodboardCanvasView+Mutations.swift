@@ -72,7 +72,7 @@ extension MoodboardCanvasView {
                 }
             }
         }
-        callbacks.onCommitDocument(nextDoc)
+        commitBoard(nextDoc, actionName: "调整尺寸")
     }
 
     func reflowGroupFrameNow(nodeID: UUID) {
@@ -93,12 +93,19 @@ extension MoodboardCanvasView {
             }
         }
         withAnimation(CanvasMotion.accessible(CanvasMotion.gestureSpring, reduced: reduceMotion)) {
-            callbacks.onCommitDocument(nextDoc)
+            commitBoard(nextDoc, actionName: "整理框内素材")
         }
     }
 
     func applyZoom(factor: CGFloat, anchorScreenPoint: CGPoint) {
         camera.applyZoom(factor: factor, anchorScreenPoint: anchorScreenPoint, viewportSize: viewportSize)
+    }
+
+    func setZoomPreset(_ preset: CGFloat) {
+        withAnimation(CanvasMotion.accessible(CanvasMotion.uiSpring, reduced: reduceMotion)) {
+            camera.setZoom(preset)
+        }
+        persistCameraViewport()
     }
 
     func fitBoardToScreen() {
@@ -140,18 +147,12 @@ extension MoodboardCanvasView {
 
     func syncCameraFromDocument() {
         let rawZoom = (document.viewportZoom.isFinite && document.viewportZoom > 0) ? document.viewportZoom : 1.0
-        let initialZoom = max(0.2, min(3.0, CGFloat(rawZoom)))
+        let initialZoom = max(FreeformCameraState.minZoom, min(FreeformCameraState.maxZoom, CGFloat(rawZoom)))
         let initialCenter: CGPoint
         let hasFiniteStoredCenter = document.viewportCenter.x.isFinite && document.viewportCenter.y.isFinite
-        if (!hasFiniteStoredCenter || document.viewportCenter == .zero) && !document.nodes.isEmpty {
-            let finiteFrames = document.nodes.map(\.frame).filter {
-                $0.x.isFinite && $0.y.isFinite && $0.width.isFinite && $0.height.isFinite
-            }
-            let minX = finiteFrames.map(\.minX).min() ?? 0
-            let maxX = finiteFrames.map(\.maxX).max() ?? 1000
-            let minY = finiteFrames.map(\.minY).min() ?? 0
-            let maxY = finiteFrames.map(\.maxY).max() ?? 600
-            initialCenter = CGPoint(x: (minX + maxX) * 0.5, y: min((minY + maxY) * 0.5, 420))
+        if (!hasFiniteStoredCenter || document.viewportCenter == .zero),
+           let contentBounds = BoardGeometry.contentBoundingBox(of: document) {
+            initialCenter = CGPoint(x: contentBounds.midX, y: min(contentBounds.midY, 420))
         } else if hasFiniteStoredCenter {
             initialCenter = document.viewportCenter.cgPoint
         } else {
@@ -198,7 +199,7 @@ extension MoodboardCanvasView {
         nextDoc.nodes[idx].kind = .assetRef(assetID: assetID, crop: crop, weight: weight >= 2 ? 1 : 2, autoplayLoop: autoplay)
         nextDoc.nodes[idx].updatedAt = Date()
         withAnimation(CanvasMotion.accessible(CanvasMotion.moveOnScreen, reduced: reduceMotion)) {
-            callbacks.onCommitDocument(nextDoc)
+            commitBoard(nextDoc, actionName: "切换主图权重")
         }
     }
 
@@ -209,7 +210,7 @@ extension MoodboardCanvasView {
         nextDoc.nodes[idx].kind = .assetRef(assetID: assetID, crop: nil, weight: weight, autoplayLoop: autoplay)
         nextDoc.nodes[idx].updatedAt = Date()
         withAnimation(CanvasMotion.accessible(CanvasMotion.moveOnScreen, reduced: reduceMotion)) {
-            callbacks.onCommitDocument(nextDoc)
+            commitBoard(nextDoc, actionName: "还原完整画面")
         }
     }
 
@@ -427,7 +428,39 @@ extension MoodboardCanvasView {
         nextDoc.nodes.append(node)
         selectedNodeIDs = [node.id]
         selectedConnectorID = nil
+        editingNoteID = node.id
+        isNewlyCreatedEditingNote = true
         commitBoard(nextDoc, actionName: "新建便签")
+    }
+
+    func finishNoteEditing(
+        nodeID: UUID,
+        finalTitle: String?,
+        finalText: String,
+        style: NoteStyle,
+        fontSize: Double,
+        deleteIfEmpty: Bool
+    ) {
+        editingNoteID = nil
+        isNewlyCreatedEditingNote = false
+        guard var latest = liveDocRef.document, latest.id == document.id else { return }
+        if deleteIfEmpty {
+            let cleaned = BoardCommands.delete(latest, ids: [nodeID])
+            if cleaned != latest {
+                selectedNodeIDs.remove(nodeID)
+                commitBoard(cleaned, actionName: "取消空白便签")
+            }
+            return
+        }
+        guard let idx = latest.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        let clampedFont = max(12.0, min(96.0, fontSize))
+        let nextKind = BoardNodeKind.note(title: finalTitle, text: finalText, style: style, fontSize: clampedFont)
+        if latest.nodes[idx].kind != nextKind {
+            latest.nodes[idx].kind = nextKind
+            latest.nodes[idx].updatedAt = Date()
+            commitBoard(latest, actionName: "编辑便签", coalescingKey: "note-\(nodeID.uuidString)")
+        }
+        selectedNodeIDs = [nodeID]
     }
 
     func addGroupFrameNode(at worldPoint: BoardPoint? = nil) {

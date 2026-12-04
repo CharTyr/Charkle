@@ -44,6 +44,13 @@ extension MoodboardCanvasView {
     }
 
     func handleEscapeKey() -> Bool {
+        if editingNoteID != nil {
+            NotificationCenter.default.post(name: MoodboardCanvasNotifications.willCheckUnsavedChanges, object: nil)
+            editingNoteID = nil
+            isNewlyCreatedEditingNote = false
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            return true
+        }
         if interaction.pendingConnectorSource != nil {
             interaction.pendingConnectorSource = nil
             interaction.pendingConnectorHoverTargetID = nil
@@ -53,10 +60,7 @@ extension MoodboardCanvasView {
             interaction.freeformMarqueeStart = nil
             interaction.freeformMarqueeCurrent = nil
             interaction.freeformMarqueeBaseSelection = []
-            return true
-        }
-        if editingConnectorLabelID != nil {
-            editingConnectorLabelID = nil
+            interaction.marqueeCandidateIDs = []
             return true
         }
         if activeTool != .select {
@@ -77,6 +81,21 @@ extension MoodboardCanvasView {
     func handleWindowKeyCommand(_ event: NSEvent) -> Bool {
         guard !isAnyLocalModalPresented else { return false }
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+        // Return (36 / 76): enter screen-space editing when a single unlocked note is selected
+        if (event.keyCode == 36 || event.keyCode == 76) && mods.isEmpty {
+            if editingNoteID == nil,
+               selectedNodeIDs.count == 1,
+               let onlyID = selectedNodeIDs.first,
+               let node = document.nodes.first(where: { $0.id == onlyID }),
+               !node.isLocked,
+               case .note = node.kind {
+                editingNoteID = node.id
+                isNewlyCreatedEditingNote = false
+                return true
+            }
+            return false
+        }
 
         // Backspace (51) or Forward Delete (117)
         if (event.keyCode == 51 || event.keyCode == 117) && mods.isEmpty {
@@ -104,6 +123,35 @@ extension MoodboardCanvasView {
                 return nudgeSelection(dx: 0, dy: -step)
             default:
                 break
+            }
+        }
+
+        // Zoom & Fit shortcuts via physical keyCodes (IME-layout independent)
+        if mods == [.command] {
+            switch event.keyCode {
+            case 24, 69: // = / +
+                applyZoom(factor: 1.25, anchorScreenPoint: CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5))
+                persistCameraViewport()
+                return true
+            case 27, 78: // -
+                applyZoom(factor: 0.80, anchorScreenPoint: CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5))
+                persistCameraViewport()
+                return true
+            case 29, 82: // 0
+                setZoomPreset(1.0)
+                return true
+            default:
+                break
+            }
+        }
+        if mods == [.shift] {
+            if event.keyCode == 18 || event.keyCode == 83 { // Shift+1
+                fitBoardToScreen()
+                return true
+            }
+            if event.keyCode == 19 || event.keyCode == 84 { // Shift+2
+                fitSelectionToScreen()
+                return true
             }
         }
 
@@ -380,6 +428,12 @@ extension MoodboardCanvasView {
         return true
     }
 
+    func commitGroupScale(factor: Double, anchor: BoardPoint) {
+        let next = BoardCommands.scale(document, ids: selectedNodeIDs, factor: factor, anchor: anchor)
+        guard next != document else { return }
+        commitBoard(next, actionName: "等比缩放")
+    }
+
     func normalizeDegrees(_ degrees: Double) -> Double {
         var d = degrees.truncatingRemainder(dividingBy: 360.0)
         if d > 180.0 { d -= 360.0 }
@@ -403,7 +457,7 @@ extension MoodboardCanvasView {
         }
         if changed {
             withAnimation(CanvasMotion.accessible(CanvasMotion.settleStrong, reduced: reduceMotion)) {
-                callbacks.onCommitDocument(nextDoc)
+                commitBoard(nextDoc, actionName: "旋转元素")
             }
         }
     }
@@ -421,7 +475,7 @@ extension MoodboardCanvasView {
         }
         if changed {
             withAnimation(CanvasMotion.accessible(CanvasMotion.settleStrong, reduced: reduceMotion)) {
-                callbacks.onCommitDocument(nextDoc)
+                commitBoard(nextDoc, actionName: "重置角度")
             }
         }
     }
@@ -445,7 +499,7 @@ extension MoodboardCanvasView {
         }
         if changed {
             withAnimation(CanvasMotion.accessible(CanvasMotion.settleStrong, reduced: reduceMotion)) {
-                callbacks.onCommitDocument(nextDoc)
+                commitBoard(nextDoc, actionName: horizontal ? "水平翻转" : "垂直翻转")
             }
         }
     }
@@ -526,7 +580,7 @@ extension MoodboardCanvasView {
                             if let idx = nextDoc.nodes.firstIndex(where: { $0.id == node.id }) {
                                 nextDoc.nodes[idx].rotationDegrees = normalizeDegrees(finalAngle)
                                 nextDoc.nodes[idx].updatedAt = Date()
-                                callbacks.onCommitDocument(nextDoc)
+                                commitBoard(nextDoc, actionName: "旋转元素")
                             }
                         }
                     }
@@ -541,91 +595,441 @@ extension MoodboardCanvasView {
         .offset(y: -(height * 0.5 + 18))
     }
 
-    /// Floating Liquid Glass Transform Pill (Rotate ±90°, Reset Angle, Flip Horizontal / Vertical)
-    /// shown cleanly above the bottom tool dock whenever ≥1 unlocked node is selected.
-    var selectedTransformBar: some View {
-        let targets = selectedUnlockedNodes
-        let single = targets.count == 1 ? targets.first : nil
-        let anyFlippedH = targets.contains(where: \.flipHorizontal)
-        let anyFlippedV = targets.contains(where: \.flipVertical)
+    /// Quiet, context-sensitive bottom action bar (strictly ≤5 top-level slots, zero card-top clutter).
+    /// Replaces both the old transform-only bar and the drifting root connector popover.
+    @ViewBuilder
+    var contextualSelectionHUD: some View {
+        if let connID = selectedConnectorID,
+           let connector = document.connectors.first(where: { $0.id == connID }) {
+            selectedConnectorContextualBar(connector: connector)
+        } else if selectedNodeIDs.count >= 2 {
+            multiSelectContextualBar
+        } else if let onlyID = selectedNodeIDs.first,
+                  let node = document.nodes.first(where: { $0.id == onlyID }) {
+            singleNodeContextualBar(node: node)
+        }
+    }
+
+    private var hudHairlineDivider: some View {
+        Rectangle()
+            .fill(CanvasSurface.hairline(for: colorScheme))
+            .frame(width: CanvasSurface.hairlineWidth, height: 15)
+            .padding(.horizontal, 2)
+    }
+
+    private var multiSelectContextualBar: some View {
+        let targets = document.nodes.filter { selectedNodeIDs.contains($0.id) }
+        let unlocked = targets.filter { !$0.isLocked }
+        let anyUnlocked = !unlocked.isEmpty
+        let allLocked = !targets.isEmpty && unlocked.isEmpty
 
         return HStack(spacing: 4) {
-            if targets.count > 1 {
-                Text("已选 \(targets.count) 项")
-                    .font(CanvasSurface.text(.caption, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 6)
-                Divider().frame(height: 16)
-            }
+            Text("已选 \(targets.count) 项")
+                .font(CanvasSurface.text(.caption, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 6)
 
-            transformPillButton(icon: "rotate.left", label: "逆时针旋转 90°") {
-                rotateSelectedNodes(by: -90)
-            }
-            transformPillButton(icon: "rotate.right", label: "顺时针旋转 90°") {
-                rotateSelectedNodes(by: 90)
-            }
+            hudHairlineDivider
 
-            if let single, abs(single.rotationDegrees) > 0.1 {
-                Button {
-                    resetRotation(for: Set(targets.map(\.id)))
-                } label: {
-                    HStack(spacing: 3) {
-                        Text("\(Int(single.rotationDegrees.rounded()))°")
-                            .font(CanvasSurface.text(.caption, weight: .semibold))
-                            .monospacedDigit()
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 10.5, weight: .semibold))
-                    }
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
+            // Slot 1: Align & Distribute menu
+            Menu {
+                Button { _ = alignSelection(to: .left) } label: { Label("左对齐", systemImage: "align.horizontal.left") }
+                Button { _ = alignSelection(to: .centerX) } label: { Label("水平居中", systemImage: "align.horizontal.center") }
+                Button { _ = alignSelection(to: .right) } label: { Label("右对齐", systemImage: "align.horizontal.right") }
+                Divider()
+                Button { _ = alignSelection(to: .top) } label: { Label("顶部对齐", systemImage: "align.vertical.top") }
+                Button { _ = alignSelection(to: .centerY) } label: { Label("垂直居中", systemImage: "align.vertical.center") }
+                Button { _ = alignSelection(to: .bottom) } label: { Label("底部对齐", systemImage: "align.vertical.bottom") }
+                if unlocked.count >= 3 {
+                    Divider()
+                    Button { _ = distributeSelection(axis: .horizontal) } label: { Label("水平等距分布", systemImage: "distribute.horizontal.center") }
+                    Button { _ = distributeSelection(axis: .vertical) } label: { Label("垂直等距分布", systemImage: "distribute.vertical.center") }
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重置角度")
-                .charkleTooltip("重置角度", group: "moodboard-transform", edge: .top)
-            } else if targets.count > 1 && targets.contains(where: { abs($0.rotationDegrees) > 0.1 }) {
-                Button {
-                    resetRotation(for: Set(targets.map(\.id)))
-                } label: {
-                    HStack(spacing: 3) {
-                        Text("归零")
-                            .font(CanvasSurface.text(.caption, weight: .semibold))
-                        Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 10.5, weight: .semibold))
-                    }
-                    .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "align.horizontal.left")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Text("对齐")
+                        .font(CanvasSurface.text(.caption, weight: .medium))
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("全部角度归零")
-                .charkleTooltip("全部角度归零", group: "moodboard-transform", edge: .top)
+                .foregroundStyle(anyUnlocked ? .primary : .secondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .disabled(!anyUnlocked)
+            .charkleTooltip("对齐与等距分布", group: "moodboard-transform", edge: .top)
+
+            // Slot 2: Group
+            transformPillButton(icon: "rectangle.dashed", label: "编组分框 (⌘G)") {
+                _ = groupSelection()
             }
 
-            Divider().frame(height: 16).padding(.horizontal, 2)
+            // Slot 3: Tidy selected
+            transformPillButton(icon: "sparkles.rectangle.stack", label: "整理所选元素") {
+                tidyFreeformNodes()
+            }
 
+            // Slot 4: Lock / Unlock
             transformPillButton(
-                icon: "arrow.left.and.right.righttriangle.left.righttriangle.right",
-                label: "水平翻转",
-                isActive: anyFlippedH
+                icon: allLocked ? "lock.open" : "lock",
+                label: allLocked ? "解锁所选 (⌘L)" : "锁定所选 (⌘L)",
+                isActive: allLocked
             ) {
-                flipSelectedNodes(horizontal: true)
+                _ = toggleLockSelection()
             }
 
-            transformPillButton(
-                icon: "arrow.up.and.down.righttriangle.up.righttriangle.down",
-                label: "垂直翻转",
-                isActive: anyFlippedV
-            ) {
-                flipSelectedNodes(horizontal: false)
-            }
+            // Slot 5: Overflow (Rotate / Flip / Layer / Duplicate / Delete)
+            selectionMoreMenu(nodes: targets)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 5)
         .canvasLiquidGlass(in: Capsule(style: .continuous))
+    }
+
+    @ViewBuilder
+    private func singleNodeContextualBar(node: BoardNode) -> some View {
+        switch node.kind {
+        case .assetRef(let assetID, _, _, _):
+            HStack(spacing: 4) {
+                transformPillButton(
+                    icon: node.isLocked ? "lock.open" : "lock",
+                    label: node.isLocked ? "解锁位置 (⌘L)" : "锁定位置 (⌘L)",
+                    isActive: node.isLocked
+                ) {
+                    toggleLock(nodeID: node.id)
+                }
+
+                transformPillButton(icon: "scope", label: "在素材库中定位") {
+                    callbacks.onRevealInLibrary(assetID)
+                }
+
+                transformPillButton(
+                    icon: "arrow.triangle.2.circlepath",
+                    label: "替换素材",
+                    isActive: swappingNodeID == node.id
+                ) {
+                    callbacks.onSelectSwapTarget(swappingNodeID == node.id ? nil : node.id)
+                }
+
+                if abs(node.rotationDegrees) > 0.1 && !node.isLocked {
+                    Button {
+                        resetRotation(for: [node.id])
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text("\(Int(node.rotationDegrees.rounded()))°")
+                                .font(CanvasSurface.text(.caption, weight: .semibold))
+                                .monospacedDigit()
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 10, weight: .semibold))
+                        }
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule(style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .charkleTooltip("重置角度", group: "moodboard-transform", edge: .top)
+                }
+
+                selectionMoreMenu(nodes: [node])
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .canvasLiquidGlass(in: Capsule(style: .continuous))
+
+        case .note(let title, let text, let style, let fontSize):
+            HStack(spacing: 4) {
+                if !node.isLocked {
+                    HStack(spacing: 2) {
+                        ForEach(NoteStyle.allCases, id: \.self) { candidate in
+                            let c = NoteStylePalette.colors(for: candidate)
+                            Button {
+                                updateNote(
+                                    boardID: document.id,
+                                    nodeID: node.id,
+                                    title: title,
+                                    text: text,
+                                    style: candidate,
+                                    fontSize: fontSize,
+                                    actionName: "更改便签主题"
+                                )
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(c.background)
+                                        .frame(width: 12, height: 12)
+                                        .overlay(
+                                            Circle().strokeBorder(
+                                                candidate == style ? Color.accentColor : c.foreground.opacity(0.32),
+                                                lineWidth: candidate == style ? 1.6 : CanvasSurface.hairlineWidth
+                                            )
+                                        )
+                                }
+                                .frame(width: 18, height: 18)
+                                .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(NoteStylePalette.label(for: candidate))
+                            .charkleTooltip(NoteStylePalette.label(for: candidate), group: "moodboard-transform", edge: .top)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+
+                    hudHairlineDivider
+
+                    transformPillButton(icon: "pencil", label: "编辑便签 (Return)") {
+                        editingNoteID = node.id
+                        isNewlyCreatedEditingNote = false
+                    }
+                }
+
+                transformPillButton(
+                    icon: node.isLocked ? "lock.open" : "lock",
+                    label: node.isLocked ? "解锁位置 (⌘L)" : "锁定位置 (⌘L)",
+                    isActive: node.isLocked
+                ) {
+                    toggleLock(nodeID: node.id)
+                }
+
+                selectionMoreMenu(nodes: [node])
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .canvasLiquidGlass(in: Capsule(style: .continuous))
+
+        case .groupFrame(let title, let tint):
+            HStack(spacing: 4) {
+                if !node.isLocked {
+                    HStack(spacing: 2) {
+                        ForEach(GroupTint.allCases, id: \.self) { candidate in
+                            Button {
+                                updateGroupFrame(boardID: document.id, nodeID: node.id, title: title, tint: candidate)
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(GroupTintPalette.accent(for: candidate))
+                                        .frame(width: 11, height: 11)
+                                        .overlay(
+                                            Circle().strokeBorder(
+                                                candidate == tint ? Color.accentColor : Color.clear,
+                                                lineWidth: 1.6
+                                            )
+                                        )
+                                }
+                                .frame(width: 18, height: 18)
+                                .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(GroupTintPalette.label(for: candidate))
+                            .charkleTooltip(GroupTintPalette.label(for: candidate), group: "moodboard-transform", edge: .top)
+                        }
+                    }
+                    .padding(.horizontal, 2)
+
+                    hudHairlineDivider
+
+                    transformPillButton(icon: "rectangle.3.group", label: "整理框内素材") {
+                        reflowGroupFrameNow(nodeID: node.id)
+                    }
+                }
+
+                transformPillButton(
+                    icon: node.isLocked ? "lock.open" : "lock",
+                    label: node.isLocked ? "解锁分组 (⌘L)" : "锁定分组 (⌘L)",
+                    isActive: node.isLocked
+                ) {
+                    toggleLock(nodeID: node.id)
+                }
+
+                selectionMoreMenu(nodes: [node])
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .canvasLiquidGlass(in: Capsule(style: .continuous))
+
+        case .paletteStrip(_, let autoSync):
+            HStack(spacing: 4) {
+                transformPillButton(
+                    icon: "arrow.triangle.2.circlepath",
+                    label: autoSync ? "已自动同步画板配色" : "开启自动同步画板配色",
+                    isActive: autoSync
+                ) {
+                    togglePaletteAutoSync(nodeID: node.id)
+                }
+
+                transformPillButton(
+                    icon: node.isLocked ? "lock.open" : "lock",
+                    label: node.isLocked ? "解锁位置 (⌘L)" : "锁定位置 (⌘L)",
+                    isActive: node.isLocked
+                ) {
+                    toggleLock(nodeID: node.id)
+                }
+
+                selectionMoreMenu(nodes: [node])
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .canvasLiquidGlass(in: Capsule(style: .continuous))
+        }
+    }
+
+    private func selectionMoreMenu(nodes: [BoardNode]) -> some View {
+        let ids = Set(nodes.map(\.id))
+        let hasUnlocked = nodes.contains { !$0.isLocked }
+        let singleGroup: Bool = nodes.count == 1 && {
+            if case .groupFrame = nodes[0].kind { return true }
+            return false
+        }()
+
+        return Menu {
+            if hasUnlocked {
+                Button { rotateNodes(ids, by: 90) } label: { Label("顺时针旋转 90°", systemImage: "rotate.right") }
+                Button { rotateNodes(ids, by: -90) } label: { Label("逆时针旋转 90°", systemImage: "rotate.left") }
+                if nodes.contains(where: { abs($0.rotationDegrees) > 0.1 }) {
+                    Button { resetRotation(for: ids) } label: { Label("重置角度", systemImage: "arrow.uturn.backward") }
+                }
+                Button { flipNodes(ids, horizontal: true) } label: { Label("水平翻转", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right") }
+                Button { flipNodes(ids, horizontal: false) } label: { Label("垂直翻转", systemImage: "arrow.up.and.down.righttriangle.up.righttriangle.down") }
+                Divider()
+            }
+
+            Button { _ = moveSelectionLayer(.front, ids: ids) } label: { Label("置于顶层", systemImage: "square.3.layers.3d.top.filled") }
+            Button { _ = moveSelectionLayer(.forward, ids: ids) } label: { Label("上移一层", systemImage: "chevron.up.square") }
+            Button { _ = moveSelectionLayer(.backward, ids: ids) } label: { Label("下移一层", systemImage: "chevron.down.square") }
+            Button { _ = moveSelectionLayer(.back, ids: ids) } label: { Label("置于底层", systemImage: "square.3.layers.3d.bottom.filled") }
+
+            Divider()
+
+            Button { _ = duplicateSelection(ids: ids) } label: { Label("复制副本", systemImage: "plus.square.on.square") }
+            if singleGroup {
+                Button { _ = ungroupSelection(ids: ids) } label: { Label("解散分组框", systemImage: "rectangle.on.rectangle.slash") }
+                    .disabled(!hasUnlocked)
+            } else {
+                Button { _ = groupSelection(ids: ids) } label: { Label("编组分框", systemImage: "rectangle.dashed") }
+            }
+
+            Divider()
+
+            Button(role: .destructive) {
+                deleteCurrentSelection()
+            } label: {
+                Label("移除所选", systemImage: "trash")
+            }
+            .disabled(!hasUnlocked)
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.primary.opacity(0.84))
+                .frame(width: 28, height: 26)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("更多操作")
+        .charkleTooltip("更多操作", group: "moodboard-transform", edge: .top)
+    }
+
+    private func selectedConnectorContextualBar(connector: BoardConnector) -> some View {
+        let styleBinding = Binding<ConnectorStyle>(
+            get: { connector.style },
+            set: { nextStyle in
+                _ = updateSelectedConnector(actionName: "更改连线样式") { $0.style = nextStyle }
+            }
+        )
+
+        return HStack(spacing: 6) {
+            Picker("", selection: styleBinding) {
+                Text("曲线").tag(ConnectorStyle.curved)
+                Text("折线").tag(ConnectorStyle.elbow)
+                Text("直线").tag(ConnectorStyle.straight)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 112)
+
+            Button {
+                _ = updateSelectedConnector(actionName: "切换虚线") { $0.dashed.toggle() }
+            } label: {
+                Text("虚线")
+                    .font(CanvasSurface.text(.caption, weight: .medium))
+                    .foregroundStyle(connector.dashed ? Color.accentColor : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(
+                        connector.dashed ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06),
+                        in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous)
+                    )
+            }
+            .buttonStyle(.plain)
+            .charkleTooltip("虚线", group: "moodboard-connector", edge: .top)
+
+            hudHairlineDivider
+
+            HStack(spacing: 2) {
+                ForEach(Self.connectorColorSwatches, id: \.hex) { swatch in
+                    let active = connector.colorHex.caseInsensitiveCompare(swatch.hex) == .orderedSame
+                    Button {
+                        _ = updateSelectedConnector(actionName: "更改连线颜色") { $0.colorHex = swatch.hex }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .fill(Color(charkleHex: swatch.hex))
+                                .frame(width: 12, height: 12)
+                                .overlay(
+                                    Circle().strokeBorder(
+                                        active ? Color.accentColor : Color.white.opacity(0.35),
+                                        lineWidth: active ? 1.8 : CanvasSurface.hairlineWidth
+                                    )
+                                )
+                        }
+                        .frame(width: 18, height: 18)
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(swatch.name)
+                    .charkleTooltip(swatch.name, group: "moodboard-connector", edge: .top)
+                }
+            }
+
+            hudHairlineDivider
+
+            transformPillButton(icon: "arrow.left.arrow.right", label: "调换箭头方向") {
+                _ = reverseSelectedConnector()
+            }
+
+            TextField("连线标签…", text: $connectorLabelDraftInline)
+                .textFieldStyle(.plain)
+                .font(CanvasSurface.text(.caption))
+                .frame(width: 96)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
+                .onSubmit {
+                    commitConnectorInlineLabel()
+                }
+                .onExitCommand {
+                    connectorLabelDraftInline = connector.label ?? ""
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
+
+            transformPillButton(icon: "trash", label: "删除连线") {
+                deleteCurrentSelection()
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .canvasLiquidGlass(in: Capsule(style: .continuous))
+    }
+
+    func commitConnectorInlineLabel() {
+        let trimmed = connectorLabelDraftInline.trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = updateSelectedConnector(actionName: "编辑连线标签") {
+            $0.label = trimmed.isEmpty ? nil : trimmed
+        }
+        NSApp.keyWindow?.makeFirstResponder(nil)
     }
 
     func transformPillButton(
@@ -733,9 +1137,13 @@ extension MoodboardCanvasView {
     }
 
     func clearCanvasSelection() {
+        if editingNoteID != nil {
+            NotificationCenter.default.post(name: MoodboardCanvasNotifications.willCheckUnsavedChanges, object: nil)
+            editingNoteID = nil
+            isNewlyCreatedEditingNote = false
+        }
         selectedNodeIDs.removeAll()
         selectedConnectorID = nil
-        editingConnectorLabelID = nil
         callbacks.onSelectSwapTarget(nil)
         NSApp.keyWindow?.makeFirstResponder(nil)
     }

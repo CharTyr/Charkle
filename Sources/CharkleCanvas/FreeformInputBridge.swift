@@ -6,32 +6,38 @@ import SwiftUI
 
 struct FreeformInputBridge: NSViewRepresentable {
     let isSuspended: Bool
+    let activeTool: MoodboardTool
     let onPanDelta: (CGFloat, CGFloat) -> Void
     let onPanEnded: () -> Void
     let onZoomDelta: (CGFloat, CGPoint) -> Void
     let onSpacePanStateChanged: (Bool) -> Void
     let onSpaceQuickTap: () -> Void
+    let onRightClickAt: (CGPoint) -> Void
     let onKeyCommand: (NSEvent) -> Bool
 
     func makeNSView(context: Context) -> CanvasInputCatcherView {
         let view = CanvasInputCatcherView()
         view.isSuspended = isSuspended
+        view.activeTool = activeTool
         view.onPanDelta = onPanDelta
         view.onPanEnded = onPanEnded
         view.onZoomDelta = onZoomDelta
         view.onSpacePanStateChanged = onSpacePanStateChanged
         view.onSpaceQuickTap = onSpaceQuickTap
+        view.onRightClickAt = onRightClickAt
         view.onKeyCommand = onKeyCommand
         return view
     }
 
     func updateNSView(_ nsView: CanvasInputCatcherView, context: Context) {
         nsView.isSuspended = isSuspended
+        nsView.activeTool = activeTool
         nsView.onPanDelta = onPanDelta
         nsView.onPanEnded = onPanEnded
         nsView.onZoomDelta = onZoomDelta
         nsView.onSpacePanStateChanged = onSpacePanStateChanged
         nsView.onSpaceQuickTap = onSpaceQuickTap
+        nsView.onRightClickAt = onRightClickAt
         nsView.onKeyCommand = onKeyCommand
     }
 
@@ -48,11 +54,13 @@ final class CanvasInputCatcherView: NSView {
             }
         }
     }
+    var activeTool: MoodboardTool = .select
     var onPanDelta: ((CGFloat, CGFloat) -> Void)?
     var onPanEnded: (() -> Void)?
     var onZoomDelta: ((CGFloat, CGPoint) -> Void)?
     var onSpacePanStateChanged: ((Bool) -> Void)?
     var onSpaceQuickTap: (() -> Void)?
+    var onRightClickAt: ((CGPoint) -> Void)?
     var onKeyCommand: ((NSEvent) -> Bool)?
 
     private var eventMonitor: Any?
@@ -87,6 +95,7 @@ final class CanvasInputCatcherView: NSView {
             .otherMouseDown,
             .otherMouseDragged,
             .otherMouseUp,
+            .rightMouseDown,
             .keyDown,
             .keyUp,
             .leftMouseDown,
@@ -101,8 +110,11 @@ final class CanvasInputCatcherView: NSView {
     }
 
     private func isEditingText(in window: NSWindow) -> Bool {
-        if let responder = window.firstResponder,
-           responder is NSTextView || responder is NSTextField || responder is NSText {
+        guard let responder = window.firstResponder else { return false }
+        if responder is NSTextView || responder is NSTextField || responder is NSText {
+            return true
+        }
+        if let client = responder as? NSTextInputClient, client.hasMarkedText() {
             return true
         }
         return false
@@ -244,6 +256,15 @@ final class CanvasInputCatcherView: NSView {
             onPanEnded?()
             return nil
 
+        case .rightMouseDown:
+            guard window.attachedSheet == nil && NSApp?.modalWindow == nil else { return event }
+            let locInView = convert(event.locationInWindow, from: nil)
+            if bounds.contains(locInView) {
+                let swiftUIPoint = CGPoint(x: locInView.x, y: bounds.height - locInView.y)
+                onRightClickAt?(swiftUIPoint)
+            }
+            return event
+
         case .keyDown:
             guard window.attachedSheet == nil && NSApp?.modalWindow == nil else { return event }
             guard !isEditingText(in: window), !isResponderInExternalListControl(in: window) else { return event }
@@ -259,14 +280,21 @@ final class CanvasInputCatcherView: NSView {
                 return nil
             }
             if event.isARepeat {
+                // Allow continuous arrow-key micro-nudging (`123...126`) to pass through cleanly (coalesced in Undo)
+                if (123...126).contains(event.keyCode) {
+                    if onKeyCommand?(event) == true {
+                        return nil
+                    }
+                    return event
+                }
                 let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
                 if event.keyCode == 51 || event.keyCode == 117 || event.keyCode == 53 {
                     return nil
                 }
                 if let lower = event.charactersIgnoringModifiers?.lowercased(),
                    lower.count == 1,
-                   "acxvhper".contains(lower),
-                   mods.isEmpty || mods == [.command] || mods == [.shift] {
+                   "acxvdglhper[]".contains(lower),
+                   mods.isEmpty || mods == [.command] || mods == [.shift] || mods == [.command, .shift] || mods == [.command, .option] {
                     return nil
                 }
                 return event

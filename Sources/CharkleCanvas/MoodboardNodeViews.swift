@@ -24,9 +24,9 @@ public enum NoteStylePalette {
         switch style {
         case .paper: "纸白"
         case .ink: "墨黑"
-        case .warm: "暖沙"
+        case .warm: "暖米"
         case .sage: "鼠尾草"
-        case .slate: "岩灰"
+        case .slate: "石板蓝"
         }
     }
 }
@@ -46,12 +46,34 @@ public enum GroupTintPalette {
     public static func label(for tint: GroupTint) -> String {
         switch tint {
         case .neutral: "中性灰"
-        case .sand: "暖沙"
-        case .sage: "青苔"
-        case .slate: "板岩"
+        case .sand: "砂岩"
+        case .sage: "苔绿"
+        case .slate: "石青"
         case .terracotta: "陶土"
-        case .ocean: "深海"
+        case .ocean: "海蓝"
         }
+    }
+}
+
+// MARK: - FigJam-Style Hollow Section Hit Shape (Header + Border Ring Only)
+
+/// Even-odd hit shape covering the group frame's top header strip and outer border band,
+/// leaving the interior empty so users can start marquee selections right inside a group frame.
+nonisolated struct GroupFrameHitShape: Shape {
+    var headerHeight: CGFloat = 38
+    var borderWidth: CGFloat = 12
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.addRect(rect)
+        let innerX = rect.minX + borderWidth
+        let innerY = rect.minY + headerHeight
+        let innerW = rect.width - borderWidth * 2
+        let innerH = rect.height - headerHeight - borderWidth
+        if innerW > 4, innerH > 4 {
+            path.addRect(CGRect(x: innerX, y: innerY, width: innerW, height: innerH))
+        }
+        return path
     }
 }
 
@@ -62,6 +84,7 @@ public struct BoardPaletteHeaderStrip: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let colors: [LabColor]
+    public let maxVisibleCount: Int
     public let onCopyHex: (String) -> Void
     public let onSearchColor: (String) -> Void
 
@@ -70,16 +93,19 @@ public struct BoardPaletteHeaderStrip: View {
 
     public init(
         colors: [LabColor],
+        maxVisibleCount: Int = 7,
         onCopyHex: @escaping (String) -> Void,
         onSearchColor: @escaping (String) -> Void
     ) {
         self.colors = colors
+        self.maxVisibleCount = maxVisibleCount
         self.onCopyHex = onCopyHex
         self.onSearchColor = onSearchColor
     }
 
     public var body: some View {
-        if !colors.isEmpty {
+        let visibleSwatches = Array(colors.prefix(max(0, maxVisibleCount)))
+        if !visibleSwatches.isEmpty {
             let chipRadius = CanvasSurface.Radius.chip
             let swatchRadius = CanvasSurface.Radius.concentricInner(outer: chipRadius, padding: 5)
             HStack(spacing: 6) {
@@ -88,7 +114,7 @@ public struct BoardPaletteHeaderStrip: View {
                     .foregroundStyle(.secondary)
                     .padding(.trailing, 2)
 
-                ForEach(Array(colors.prefix(7).enumerated()), id: \.offset) { _, swatch in
+                ForEach(Array(visibleSwatches.enumerated()), id: \.offset) { _, swatch in
                     let hex = swatch.hex.uppercased()
                     let isLight = Color.charkleIsLightHex(hex)
                     Button {
@@ -121,6 +147,7 @@ public struct BoardPaletteHeaderStrip: View {
                             Text(copiedHex == hex ? "已复制" : hex)
                                 .font(CanvasSurface.text(.caption, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.primary.opacity(0.84))
+                                .lineLimit(1)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
@@ -150,7 +177,7 @@ public struct BoardPaletteHeaderStrip: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.vertical, 5)
             .canvasLiquidGlass(in: Capsule(style: .continuous))
             .onDisappear {
                 copyResetTask?.cancel()
@@ -160,7 +187,7 @@ public struct BoardPaletteHeaderStrip: View {
     }
 }
 
-// MARK: - Asset Node Card (Auto Editorial & Freeform)
+// MARK: - Asset Node Card (Tactile Photo Sheet with Calm Hover Etiquette & Semantic LOD)
 
 struct BoardAssetNodeView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -172,10 +199,10 @@ struct BoardAssetNodeView: View {
     let loader: ThumbnailImageLoader
     let isSelected: Bool
     let isSwapTarget: Bool
-    let isAutoEditorial: Bool
     let isHoverSuspended: Bool
+    let lodTier: FreeformZoomLOD
+    let hoverState: FreeformHoverState
     let heroNamespace: Namespace.ID
-    let onToggleHero: () -> Void
     let onTriggerSwap: () -> Void
     let onOpenQuickLook: () -> Void
     let onDoubleClick: () -> Void
@@ -185,6 +212,9 @@ struct BoardAssetNodeView: View {
     let onCopy: () -> Void
     let onCut: () -> Void
     let onPaste: () -> Void
+    let onDuplicate: () -> Void
+    let onGroupSelection: () -> Void
+    let onMoveLayer: (BoardLayerMove) -> Void
     let onRotateBy: (Double) -> Void
     let onResetRotation: () -> Void
     let onFlipHorizontal: () -> Void
@@ -199,6 +229,7 @@ struct BoardAssetNodeView: View {
     let onDelete: () -> Void
 
     @State private var isHovered: Bool = false
+    @State private var hoverDwellTask: Task<Void, Never>?
 
     private var weight: Int {
         if case .assetRef(_, _, let w, _) = node.kind { return w }
@@ -217,18 +248,31 @@ struct BoardAssetNodeView: View {
     }
 
     private var hoverDisabled: Bool {
-        isHoverSuspended || isOverlayInteractionSuspended
+        isHoverSuspended || isOverlayInteractionSuspended || hoverState.isActivelyPanning || lodTier == .far
+    }
+
+    private var resolvedTier: ThumbnailTier {
+        // Request `.preview1400` when zoomed in or when Retina screen long-edge exceeds `520 * 1.15`
+        let longSide = max(node.frame.width, node.frame.height)
+        let retinaPixels = longSide * (lodTier == .near ? 3.6 : 2.0)
+        if weight >= 2 || lodTier == .near || retinaPixels > 598 {
+            return .preview1400
+        }
+        return .grid520
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: outerRadius, style: .continuous)
         let effectiveHovered = isHovered && !hoverDisabled
+        let contactAlpha = colorScheme == .dark ? 0.36 : 0.09
+        let ambientAlpha = colorScheme == .dark ? (isSelected ? 0.38 : 0.24) : (isSelected ? 0.13 : 0.065)
+
         ZStack {
             if let asset {
                 AssetThumbnailSurface(
                     asset: asset,
                     loader: loader,
-                    tier: weight >= 2 ? .preview1400 : .grid520,
+                    tier: resolvedTier,
                     cornerRadius: outerRadius,
                     isHovered: effectiveHovered,
                     crop: crop,
@@ -255,36 +299,32 @@ struct BoardAssetNodeView: View {
                 .clipShape(shape)
             }
 
-            // Hover quick controls (clean, restrained, never permanent clutter)
+            // Quiet persistent lock mark (hidden only in far overview LOD)
+            if node.isLocked && lodTier != .far && !effectiveHovered && !isSwapTarget {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(5)
+                            .background(Color.black.opacity(0.46), in: Circle())
+                        Spacer()
+                    }
+                    .padding(badgeInset)
+                }
+                .allowsHitTesting(false)
+            }
+
+            // Calm dwell hover controls (never flash during pan or fast cursor sweeps)
             if effectiveHovered || isSwapTarget {
                 VStack {
                     HStack(spacing: 6) {
-                        if weight >= 2 || isAutoEditorial {
-                            Button(action: onToggleHero) {
-                                HStack(spacing: 3) {
-                                    Image(systemName: weight >= 2 ? "star.fill" : "star")
-                                        .font(.system(size: 9.5, weight: .semibold))
-                                    Text(weight >= 2 ? "主图 2×" : "设为主图")
-                                        .font(CanvasSurface.text(.caption, weight: .semibold))
-                                }
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(
-                                    weight >= 2 ? Color.accentColor : Color.black.opacity(0.58),
-                                    in: RoundedRectangle(cornerRadius: innerBadgeRadius, style: .continuous)
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .charkleTooltip("主图 2× 权重", group: "moodboard-node-actions", edge: .top)
-                        }
-
                         Spacer(minLength: 4)
-
                         Button(action: onTriggerSwap) {
                             HStack(spacing: 3) {
                                 Image(systemName: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold))
                                 Text("替换")
                                     .font(CanvasSurface.text(.caption, weight: .semibold))
                             }
@@ -297,6 +337,7 @@ struct BoardAssetNodeView: View {
                             )
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("替换素材")
                         .charkleTooltip("替换素材", group: "moodboard-node-actions", edge: .top)
                     }
                     .padding(badgeInset)
@@ -306,16 +347,16 @@ struct BoardAssetNodeView: View {
                     HStack {
                         if node.isLocked {
                             Image(systemName: "lock.fill")
-                                .font(.system(size: 9))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.white)
                                 .padding(5)
-                                .background(Color.black.opacity(0.52), in: Circle())
+                                .background(Color.black.opacity(0.54), in: Circle())
                         }
                         if let crop, crop != .full {
                             Button(action: onResetCrop) {
                                 HStack(spacing: 3) {
                                     Image(systemName: "viewfinder")
-                                        .font(.system(size: 9, weight: .semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                     Text("还原取景")
                                         .font(CanvasSurface.text(.caption, weight: .semibold))
                                 }
@@ -325,13 +366,14 @@ struct BoardAssetNodeView: View {
                                 .background(Color.black.opacity(0.58), in: RoundedRectangle(cornerRadius: innerBadgeRadius, style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("还原完整画面")
                             .charkleTooltip("还原完整画面", group: "moodboard-node-actions", edge: .top)
                         }
                         Spacer()
                         if asset != nil {
                             Button(action: onOpenQuickLook) {
                                 Image(systemName: asset?.isExternalWebLink == true ? "safari" : "arrow.up.left.and.arrow.down.right")
-                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold))
                                     .foregroundStyle(.white)
                                     .padding(5)
                                     .background(Color.black.opacity(0.54), in: RoundedRectangle(cornerRadius: innerBadgeRadius, style: .continuous))
@@ -350,52 +392,68 @@ struct BoardAssetNodeView: View {
                 .transition(.opacity)
             }
         }
-        .background(CanvasSurface.subtleCard(for: colorScheme), in: shape)
+        .background {
+            // Dual paper shadow placed strictly on the backing shape (ambient layer dropped in far LOD for 120Hz)
+            shape
+                .fill(CanvasSurface.subtleCard(for: colorScheme))
+                .shadow(color: Color.black.opacity(contactAlpha), radius: 1.5, y: 0.75)
+                .shadow(
+                    color: lodTier == .far ? .clear : Color.black.opacity(ambientAlpha),
+                    radius: isSelected ? 12 : 6,
+                    y: isSelected ? 5 : 2.5
+                )
+        }
         .overlay {
             if isSwapTarget {
-                shape.strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2.5, dash: [6, 4]))
-            } else if isSelected {
-                shape.strokeBorder(Color.accentColor, lineWidth: 2.5)
-            } else {
+                shape.strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            } else if !isSelected {
                 shape.strokeBorder(CanvasSurface.hairline(for: colorScheme), lineWidth: CanvasSurface.hairlineWidth)
             }
         }
-        .shadow(
-            color: Color.black.opacity(colorScheme == .dark ? 0.26 : 0.075),
-            radius: isSelected ? 10 : 4,
-            y: isSelected ? 4 : 2
-        )
         .contentShape(shape)
         .onHover { hovering in
-            let next = hoverDisabled ? false : hovering
-            guard isHovered != next else { return }
-            withAnimation(CanvasMotion.accessible(CanvasMotion.hoverPress, reduced: reduceMotion)) {
-                isHovered = next
+            hoverDwellTask?.cancel()
+            hoverDwellTask = nil
+            if !hovering || hoverDisabled {
+                if isHovered {
+                    withAnimation(CanvasMotion.accessible(CanvasMotion.exitSm, reduced: reduceMotion)) {
+                        isHovered = false
+                    }
+                }
+                return
+            }
+            // Brief 130ms dwell so briskly sweeping the pointer across the board never flashes badges
+            hoverDwellTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(130))
+                guard !Task.isCancelled, !hoverDisabled else { return }
+                withAnimation(CanvasMotion.accessible(CanvasMotion.hoverPress, reduced: reduceMotion)) {
+                    isHovered = true
+                }
             }
         }
         .onChange(of: hoverDisabled) { _, disabled in
-            if disabled && isHovered {
-                isHovered = false
+            if disabled {
+                hoverDwellTask?.cancel()
+                hoverDwellTask = nil
+                if isHovered { isHovered = false }
             }
+        }
+        .onDisappear {
+            hoverDwellTask?.cancel()
+            hoverDwellTask = nil
         }
         .contextMenu {
             if let asset {
-                Button {
-                    onOpenQuickLook()
-                } label: {
+                Button(action: onOpenQuickLook) {
                     Label(
                         asset.isExternalWebLink ? "在浏览器中打开" : "快速预览",
                         systemImage: asset.isExternalWebLink ? "safari" : "eye"
                     )
                 }
-                Button {
-                    onRevealInLibrary()
-                } label: {
+                Button(action: onRevealInLibrary) {
                     Label("在素材库中定位", systemImage: "scope")
                 }
-                Button {
-                    onRevealInFinder()
-                } label: {
+                Button(action: onRevealInFinder) {
                     Label("在访达中显示", systemImage: "folder")
                 }
                 Button(action: onOpenWithDefaultApp) {
@@ -404,45 +462,31 @@ struct BoardAssetNodeView: View {
                 Divider()
             }
 
-            Button {
-                onTriggerSwap()
-            } label: {
+            Button(action: onTriggerSwap) {
                 Label("替换素材…", systemImage: "arrow.triangle.2.circlepath")
             }
 
             if asset != nil {
                 Menu {
-                    Button {
-                        onSmartFocusSubject()
-                    } label: {
+                    Button(action: onSmartFocusSubject) {
                         Label("聚焦主体", systemImage: "viewfinder")
                     }
-                    Button {
-                        onSemanticCropPrompt()
-                    } label: {
+                    Button(action: onSemanticCropPrompt) {
                         Label("语义裁切…", systemImage: "text.viewfinder")
                     }
-                    Button {
-                        onVisualMatchCrop()
-                    } label: {
+                    Button(action: onVisualMatchCrop) {
                         Label("按参考图裁切…", systemImage: "photo.on.rectangle.angled")
                     }
-                    Button {
-                        onCleanContentCrop()
-                    } label: {
+                    Button(action: onCleanContentCrop) {
                         Label("自动裁净", systemImage: "crop")
                     }
                     Divider()
-                    Button {
-                        onPinpointAnnotate()
-                    } label: {
+                    Button(action: onPinpointAnnotate) {
                         Label("指向批注…", systemImage: "scope")
                     }
                     if let crop, crop != .full {
                         Divider()
-                        Button {
-                            onResetCrop()
-                        } label: {
+                        Button(action: onResetCrop) {
                             Label("还原完整画面", systemImage: "arrow.uturn.backward")
                         }
                     }
@@ -452,27 +496,19 @@ struct BoardAssetNodeView: View {
             }
 
             Menu {
-                Button {
-                    onRotateBy(90)
-                } label: {
+                Button { onRotateBy(90) } label: {
                     Label("顺时针旋转 90°", systemImage: "rotate.right")
                 }
-                Button {
-                    onRotateBy(-90)
-                } label: {
+                Button { onRotateBy(-90) } label: {
                     Label("逆时针旋转 90°", systemImage: "rotate.left")
                 }
                 if abs(node.rotationDegrees) > 0.1 {
-                    Button {
-                        onResetRotation()
-                    } label: {
+                    Button(action: onResetRotation) {
                         Label("重置角度", systemImage: "arrow.counterclockwise")
                     }
                 }
                 Divider()
-                Button {
-                    onFlipHorizontal()
-                } label: {
+                Button(action: onFlipHorizontal) {
                     Label(
                         "水平翻转",
                         systemImage: node.flipHorizontal
@@ -480,9 +516,7 @@ struct BoardAssetNodeView: View {
                             : "arrow.left.and.right.righttriangle.left.righttriangle.right"
                     )
                 }
-                Button {
-                    onFlipVertical()
-                } label: {
+                Button(action: onFlipVertical) {
                     Label(
                         "垂直翻转",
                         systemImage: node.flipVertical
@@ -494,58 +528,53 @@ struct BoardAssetNodeView: View {
                 Label("变换", systemImage: "rotate.right")
             }
 
+            Menu {
+                Button { onMoveLayer(.front) } label: { Label("置于顶层", systemImage: "square.3.layers.3d.top.filled") }
+                Button { onMoveLayer(.forward) } label: { Label("上移一层", systemImage: "chevron.up.square") }
+                Button { onMoveLayer(.backward) } label: { Label("下移一层", systemImage: "chevron.down.square") }
+                Button { onMoveLayer(.back) } label: { Label("置于底层", systemImage: "square.3.layers.3d.bottom.filled") }
+            } label: {
+                Label("图层层级", systemImage: "square.3.layers.3d")
+            }
+
             Divider()
 
-            if asset != nil {
-                Button {
-                    onCopy()
-                } label: {
-                    Label("拷贝", systemImage: "doc.on.doc")
-                }
-                Button {
-                    onCut()
-                } label: {
-                    Label("剪切", systemImage: "scissors")
-                }
+            Button(action: onCopy) {
+                Label("拷贝", systemImage: "doc.on.doc")
             }
-            Button {
-                onPaste()
-            } label: {
+            Button(action: onCut) {
+                Label("剪切", systemImage: "scissors")
+            }
+            Button(action: onDuplicate) {
+                Label("复制副本", systemImage: "plus.square.on.square")
+            }
+            Button(action: onPaste) {
                 Label("粘贴", systemImage: "doc.on.clipboard")
             }
 
             Divider()
 
-            Button {
-                onToggleHero()
-            } label: {
-                Label("主图 2× 权重", systemImage: weight >= 2 ? "checkmark" : "star")
+            Button(action: onGroupSelection) {
+                Label("编组分框", systemImage: "rectangle.dashed")
             }
-            Button {
-                onToggleLock()
-            } label: {
+            Button(action: onToggleLock) {
                 Label(node.isLocked ? "解锁位置" : "锁定位置", systemImage: node.isLocked ? "lock.open" : "lock")
             }
 
             Divider()
 
-            Button(role: .destructive) {
-                onDelete()
-            } label: {
+            Button(role: .destructive, action: onDelete) {
                 Label("从情绪板移除", systemImage: "trash")
             }
+            .disabled(node.isLocked)
         }
     }
 }
 
-// MARK: - Editable Note Card Node (5 Calm Themes)
+// MARK: - Object-First Note Card Node (Pure Vector Text at Rest, Screen-Space Overlay on Edit)
 
 struct BoardNoteNodeView: View {
-    private enum FocusField: Hashable {
-        case title
-        case body
-    }
-
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.charkleOverlayInteractionSuspended) private var isOverlayInteractionSuspended
 
@@ -555,164 +584,126 @@ struct BoardNoteNodeView: View {
     let style: NoteStyle
     let fontSize: Double
     let isSelected: Bool
+    let isBeingEdited: Bool
     let isHoverSuspended: Bool
-    let onUpdate: (String?, String, NoteStyle, Double) -> Void
+    let lodTier: FreeformZoomLOD
+    let hoverState: FreeformHoverState
+    let onBeginEditing: () -> Void
+    let onUpdateStyle: (NoteStyle, Double) -> Void
+    let onCopy: () -> Void
+    let onCut: () -> Void
+    let onDuplicate: () -> Void
+    let onMoveLayer: (BoardLayerMove) -> Void
+    let onToggleLock: () -> Void
     let onDelete: () -> Void
 
-    private var hoverDisabled: Bool {
-        isHoverSuspended || isOverlayInteractionSuspended
-    }
-
-    @State private var draftTitle: String = ""
-    @State private var draftText: String = ""
-    @State private var lastCommittedTitle: String? = nil
-    @State private var lastCommittedText: String? = nil
     @State private var isHovered: Bool = false
-    @State private var commitTask: Task<Void, Never>?
-    @FocusState private var focusedField: FocusField?
 
-    private func scheduleTextCommit() {
-        commitTask?.cancel()
-        commitTask = Task {
-            try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled else { return }
-            flushDraftIfDirty()
-        }
-    }
-
-    private func flushDraftIfDirty() {
-        commitTask?.cancel()
-        commitTask = nil
-        let normalizedTitle = draftTitle.isEmpty ? nil : draftTitle
-        if normalizedTitle != title || draftText != text {
-            lastCommittedTitle = normalizedTitle
-            lastCommittedText = draftText
-            onUpdate(normalizedTitle, draftText, style, fontSize)
-        }
-    }
-
-    private func commitStyleChange(style nextStyle: NoteStyle, fontSize nextSize: Double) {
-        commitTask?.cancel()
-        commitTask = nil
-        let normalizedTitle = draftTitle.isEmpty ? nil : draftTitle
-        lastCommittedTitle = normalizedTitle
-        lastCommittedText = draftText
-        onUpdate(normalizedTitle, draftText, nextStyle, nextSize)
+    private var hoverDisabled: Bool {
+        isHoverSuspended || isOverlayInteractionSuspended || hoverState.isActivelyPanning || lodTier == .far
     }
 
     var body: some View {
         let palette = NoteStylePalette.colors(for: style)
         let shape = RoundedRectangle(cornerRadius: CanvasSurface.Radius.cardOuter, style: .continuous)
+        let safeBodyFont = max(12.0, fontSize)
+        let safeTitleFont = max(13.0, fontSize + 1)
+        let trimmedTitle = (title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isEmpty = trimmedTitle.isEmpty && trimmedText.isEmpty
+        let contactAlpha = colorScheme == .dark ? 0.34 : 0.08
+        let ambientAlpha = colorScheme == .dark ? 0.28 : 0.08
 
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                TextField("标题", text: $draftTitle)
-                    .textFieldStyle(.plain)
-                    .focused($focusedField, equals: .title)
-                    .font(.system(size: max(13, fontSize), weight: .semibold))
-                    .foregroundStyle(palette.foreground)
-                    .frame(minWidth: 64)
-                    .layoutPriority(1)
-                    .onChange(of: draftTitle) { _, newValue in
-                        if newValue != (title ?? "") {
-                            scheduleTextCommit()
-                        }
+            if !trimmedTitle.isEmpty || ((isHovered && !hoverDisabled) || isSelected) {
+                HStack(spacing: 6) {
+                    if !trimmedTitle.isEmpty {
+                        Text(trimmedTitle)
+                            .font(.system(size: safeTitleFont, weight: .semibold))
+                            .foregroundStyle(palette.foreground)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Spacer(minLength: 0)
                     }
 
-                if (isHovered && !hoverDisabled) || isSelected {
-                    HStack(spacing: 3) {
-                        ForEach(NoteStyle.allCases, id: \.self) { candidate in
-                            let c = NoteStylePalette.colors(for: candidate)
-                            Button {
-                                commitStyleChange(style: candidate, fontSize: fontSize)
-                            } label: {
-                                Circle()
-                                    .fill(c.background)
-                                    .frame(width: 10, height: 10)
-                                    .overlay(
-                                        Circle()
-                                            .strokeBorder(
-                                                candidate == style ? Color.accentColor : c.foreground.opacity(0.3),
-                                                lineWidth: candidate == style ? 1.5 : CanvasSurface.hairlineWidth
-                                            )
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel(NoteStylePalette.label(for: candidate))
-                            .charkleTooltip(NoteStylePalette.label(for: candidate), group: "moodboard-note-style", edge: .top)
-                        }
+                    if node.isLocked && lodTier != .far {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(palette.foreground.opacity(0.55))
                     }
-                    .fixedSize()
-                    .transition(.opacity)
+
+                    if ((isHovered && !hoverDisabled) || isSelected) && !node.isLocked {
+                        HStack(spacing: 1) {
+                            ForEach(NoteStyle.allCases, id: \.self) { candidate in
+                                let c = NoteStylePalette.colors(for: candidate)
+                                Button {
+                                    onUpdateStyle(candidate, safeBodyFont)
+                                } label: {
+                                    ZStack {
+                                        Circle()
+                                            .fill(c.background)
+                                            .frame(width: 11, height: 11)
+                                            .overlay(
+                                                Circle()
+                                                    .strokeBorder(
+                                                        candidate == style ? Color.accentColor : c.foreground.opacity(0.32),
+                                                        lineWidth: candidate == style ? 1.5 : CanvasSurface.hairlineWidth
+                                                    )
+                                            )
+                                    }
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel(NoteStylePalette.label(for: candidate))
+                                .charkleTooltip(NoteStylePalette.label(for: candidate), group: "moodboard-note-style", edge: .top)
+                            }
+                        }
+                        .fixedSize()
+                        .transition(.opacity)
+                    }
                 }
             }
 
-            Divider()
-                .overlay(palette.foreground.opacity(0.10))
+            if !trimmedTitle.isEmpty {
+                Divider()
+                    .overlay(palette.foreground.opacity(0.10))
+            }
 
-            TextEditor(text: $draftText)
-                .focused($focusedField, equals: .body)
-                .font(.system(size: max(11, fontSize - 1)))
-                .foregroundStyle(palette.foreground.opacity(0.90))
-                .scrollContentBackground(.hidden)
-                .scrollIndicators(.hidden)
-                .background(Color.clear)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .onChange(of: draftText) { _, newValue in
-                    if newValue != text {
-                        scheduleTextCommit()
-                    }
-                }
+            if isEmpty {
+                Text("双击输入")
+                    .font(.system(size: safeBodyFont))
+                    .foregroundStyle(palette.foreground.opacity(0.38))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                Text(text)
+                    .font(.system(size: safeBodyFont))
+                    .lineSpacing(safeBodyFont * 0.28)
+                    .foregroundStyle(palette.foreground.opacity(0.90))
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .clipped()
+            }
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(palette.background, in: shape)
-        .overlay(
-            shape.strokeBorder(
-                isSelected ? Color.accentColor : palette.border,
-                lineWidth: isSelected ? 2 : CanvasSurface.hairlineWidth
-            )
-        )
-        .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
-        .onAppear {
-            draftTitle = title ?? ""
-            draftText = text
-            lastCommittedTitle = title
-            lastCommittedText = text
+        .opacity(isBeingEdited ? 0.08 : 1.0)
+        .background {
+            shape
+                .fill(palette.background)
+                .shadow(color: Color.black.opacity(contactAlpha), radius: 1.5, y: 0.75)
+                .shadow(color: lodTier == .far ? .clear : Color.black.opacity(ambientAlpha), radius: 8, y: 3)
         }
-        .onDisappear {
-            flushDraftIfDirty()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: MoodboardCanvasNotifications.willCheckUnsavedChanges)) { _ in
-            flushDraftIfDirty()
-        }
-        .onChange(of: focusedField) { _, nextFocus in
-            if nextFocus == nil {
-                flushDraftIfDirty()
+        .overlay {
+            if !isSelected {
+                shape.strokeBorder(palette.border, lineWidth: CanvasSurface.hairlineWidth)
             }
         }
-        .onChange(of: title) { _, newVal in
-            let target = newVal ?? ""
-            if newVal != lastCommittedTitle {
-                // External mutation (Undo/Redo/reload): cancel any pending stale debounce commit
-                commitTask?.cancel()
-                commitTask = nil
-                lastCommittedTitle = newVal
-                if draftTitle != target { draftTitle = target }
-            } else if commitTask == nil && draftTitle != target {
-                draftTitle = target
-            }
-        }
-        .onChange(of: text) { _, newVal in
-            if newVal != lastCommittedText {
-                // External mutation (Undo/Redo/reload): cancel any pending stale debounce commit
-                commitTask?.cancel()
-                commitTask = nil
-                lastCommittedText = newVal
-                if draftText != newVal { draftText = newVal }
-            } else if commitTask == nil && draftText != newVal {
-                draftText = newVal
-            }
+        .contentShape(shape)
+        .onTapGesture(count: 2) {
+            guard !node.isLocked else { return }
+            onBeginEditing()
         }
         .onHover { hovering in
             let next = hoverDisabled ? false : hovering
@@ -722,54 +713,76 @@ struct BoardNoteNodeView: View {
             }
         }
         .onChange(of: hoverDisabled) { _, disabled in
-            if disabled && isHovered {
-                isHovered = false
-            }
+            if disabled && isHovered { isHovered = false }
         }
         .contextMenu {
-            Menu {
-                ForEach(NoteStyle.allCases, id: \.self) { s in
-                    Button {
-                        commitStyleChange(style: s, fontSize: fontSize)
-                    } label: {
-                        if s == style {
-                            Label(NoteStylePalette.label(for: s), systemImage: "checkmark")
-                        } else {
-                            Text(NoteStylePalette.label(for: s))
+            if !node.isLocked {
+                Button(action: onBeginEditing) {
+                    Label("编辑便签", systemImage: "pencil")
+                }
+                Menu {
+                    ForEach(NoteStyle.allCases, id: \.self) { s in
+                        Button {
+                            onUpdateStyle(s, safeBodyFont)
+                        } label: {
+                            if s == style {
+                                Label(NoteStylePalette.label(for: s), systemImage: "checkmark")
+                            } else {
+                                Text(NoteStylePalette.label(for: s))
+                            }
                         }
                     }
+                } label: {
+                    Label("主题", systemImage: "paintpalette")
                 }
-            } label: {
-                Label("主题", systemImage: "paintpalette")
-            }
-            Menu {
-                ForEach([12.0, 14.0, 16.0, 20.0], id: \.self) { size in
-                    Button {
-                        commitStyleChange(style: style, fontSize: size)
-                    } label: {
-                        if abs(fontSize - size) < 0.5 {
-                            Label("\(Int(size)) pt", systemImage: "checkmark")
-                        } else {
-                            Text("\(Int(size)) pt")
+                Menu {
+                    ForEach([12.0, 14.0, 16.0, 20.0], id: \.self) { size in
+                        Button {
+                            onUpdateStyle(style, size)
+                        } label: {
+                            if abs(safeBodyFont - size) < 0.5 {
+                                Label("\(Int(size)) pt", systemImage: "checkmark")
+                            } else {
+                                Text("\(Int(size)) pt")
+                            }
                         }
                     }
+                } label: {
+                    Label("字号", systemImage: "textformat.size")
                 }
-            } label: {
-                Label("字号", systemImage: "textformat.size")
+                Divider()
             }
+
+            Menu {
+                Button { onMoveLayer(.front) } label: { Label("置于顶层", systemImage: "square.3.layers.3d.top.filled") }
+                Button { onMoveLayer(.forward) } label: { Label("上移一层", systemImage: "chevron.up.square") }
+                Button { onMoveLayer(.backward) } label: { Label("下移一层", systemImage: "chevron.down.square") }
+                Button { onMoveLayer(.back) } label: { Label("置于底层", systemImage: "square.3.layers.3d.bottom.filled") }
+            } label: {
+                Label("图层层级", systemImage: "square.3.layers.3d")
+            }
+
+            Button(action: onCopy) { Label("拷贝", systemImage: "doc.on.doc") }
+            Button(action: onCut) { Label("剪切", systemImage: "scissors") }
+            Button(action: onDuplicate) { Label("复制副本", systemImage: "plus.square.on.square") }
+
             Divider()
-            Button(role: .destructive) {
-                commitTask?.cancel()
-                commitTask = nil
-                onDelete()
-            } label: {
+
+            Button(action: onToggleLock) {
+                Label(node.isLocked ? "解锁位置" : "锁定位置", systemImage: node.isLocked ? "lock.open" : "lock")
+            }
+
+            Divider()
+
+            Button(role: .destructive, action: onDelete) {
                 Label("删除便签", systemImage: "trash")
             }
+            .disabled(node.isLocked)
         }
     }
 }
 
-// MARK: - Smart Auto-Layout Group Frame Node
+// MARK: - Smart Auto-Layout Group Frame Node (FigJam Section Hit Zone)
 
 struct BoardGroupFrameView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -779,14 +792,21 @@ struct BoardGroupFrameView: View {
     let title: String
     let tint: GroupTint
     let itemCount: Int
+    let isLocked: Bool
     let isSelected: Bool
     let isHoverSuspended: Bool
+    let lodTier: FreeformZoomLOD
+    let hoverState: FreeformHoverState
     let onUpdate: (String, GroupTint) -> Void
     let onReflowInside: () -> Void
-    let onDelete: () -> Void
+    let onCopy: () -> Void
+    let onDuplicate: () -> Void
+    let onMoveLayer: (BoardLayerMove) -> Void
+    let onToggleLock: () -> Void
+    let onUngroup: () -> Void
 
     private var hoverDisabled: Bool {
-        isHoverSuspended || isOverlayInteractionSuspended
+        isHoverSuspended || isOverlayInteractionSuspended || hoverState.isActivelyPanning || lodTier == .far
     }
 
     @State private var draftTitle: String = ""
@@ -795,11 +815,18 @@ struct BoardGroupFrameView: View {
     @State private var commitTask: Task<Void, Never>?
     @FocusState private var isEditingTitle: Bool
 
+    private func hasActiveIME() -> Bool {
+        if let client = NSApp.keyWindow?.firstResponder as? NSTextInputClient {
+            return client.hasMarkedText()
+        }
+        return false
+    }
+
     private func scheduleTitleCommit() {
         commitTask?.cancel()
         commitTask = Task {
             try? await Task.sleep(for: .milliseconds(450))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !hasActiveIME() else { return }
             flushTitleIfDirty()
         }
     }
@@ -826,8 +853,8 @@ struct BoardGroupFrameView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: "square.grid.2x2")
-                    .font(.system(size: 10, weight: .semibold))
+                Image(systemName: isLocked ? "lock.fill" : "square.grid.2x2")
+                    .font(.system(size: 10.5, weight: .semibold))
                     .foregroundStyle(accent)
 
                 if itemCount > 0 {
@@ -838,26 +865,33 @@ struct BoardGroupFrameView: View {
                         .padding(.trailing, 2)
                 }
 
-                TextField("分组名称", text: $draftTitle)
-                    .textFieldStyle(.plain)
-                    .focused($isEditingTitle)
-                    .font(CanvasSurface.text(.caption, weight: .semibold))
-                    .foregroundStyle(accent.opacity(colorScheme == .dark ? 0.96 : 0.92))
-                    .onChange(of: draftTitle) { _, newValue in
-                        if newValue != title {
-                            scheduleTitleCommit()
+                if isLocked {
+                    Text(title.isEmpty ? "分组" : title)
+                        .font(CanvasSurface.text(.caption, weight: .semibold))
+                        .foregroundStyle(accent.opacity(colorScheme == .dark ? 0.96 : 0.92))
+                        .lineLimit(1)
+                } else {
+                    TextField("分组名称", text: $draftTitle)
+                        .textFieldStyle(.plain)
+                        .focused($isEditingTitle)
+                        .font(CanvasSurface.text(.caption, weight: .semibold))
+                        .foregroundStyle(accent.opacity(colorScheme == .dark ? 0.96 : 0.92))
+                        .onChange(of: draftTitle) { _, newValue in
+                            if newValue != title {
+                                scheduleTitleCommit()
+                            }
                         }
-                    }
+                }
 
                 Spacer()
 
-                if (isHovered && !hoverDisabled) || isSelected {
-                    HStack(spacing: 6) {
+                if ((isHovered && !hoverDisabled) || isSelected) && !isLocked {
+                    HStack(spacing: 4) {
                         if itemCount > 0 {
                             Button(action: onReflowInside) {
                                 HStack(spacing: 3) {
                                     Image(systemName: "rectangle.3.group")
-                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                     Text("整理")
                                         .font(CanvasSurface.text(.caption, weight: .semibold))
                                 }
@@ -867,20 +901,25 @@ struct BoardGroupFrameView: View {
                                 .background(accent.opacity(0.14), in: Capsule(style: .continuous))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("整理框内素材")
                             .charkleTooltip("整理框内素材", group: "moodboard-group-actions", edge: .top)
                         }
 
-                        HStack(spacing: 4) {
+                        HStack(spacing: 1) {
                             ForEach(GroupTint.allCases, id: \.self) { candidate in
                                 Button {
                                     commitTintChange(candidate)
                                 } label: {
-                                    Circle()
-                                        .fill(GroupTintPalette.accent(for: candidate))
-                                        .frame(width: 9, height: 9)
-                                        .overlay(
-                                            Circle().strokeBorder(Color.white.opacity(candidate == tint ? 0.9 : 0.0), lineWidth: 1.5)
-                                        )
+                                    ZStack {
+                                        Circle()
+                                            .fill(GroupTintPalette.accent(for: candidate))
+                                            .frame(width: 10, height: 10)
+                                            .overlay(
+                                                Circle().strokeBorder(Color.white.opacity(candidate == tint ? 0.9 : 0.0), lineWidth: 1.5)
+                                            )
+                                    }
+                                    .frame(width: 18, height: 18)
+                                    .contentShape(Circle())
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(GroupTintPalette.label(for: candidate))
@@ -892,19 +931,22 @@ struct BoardGroupFrameView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .frame(height: 36)
             .background(accent.opacity(colorScheme == .dark ? 0.12 : 0.07))
 
             Spacer()
         }
         .background(accent.opacity(colorScheme == .dark ? 0.05 : 0.03), in: shape)
         .clipShape(shape)
-        .overlay(
-            shape.strokeBorder(
-                isSelected ? Color.accentColor : accent.opacity(0.62),
-                lineWidth: isSelected ? 1.8 : 1.15
-            )
-        )
+        .overlay {
+            if !isSelected {
+                shape.strokeBorder(accent.opacity(0.62), lineWidth: 1.15)
+                    .allowsHitTesting(false)
+            }
+        }
+        // Hollow interior hit-testing: header + outer border drag/select the group;
+        // empty interior passes drags cleanly through to start canvas marquee selection!
+        .contentShape(GroupFrameHitShape(headerHeight: 38, borderWidth: 12), eoFill: true)
         .onAppear {
             draftTitle = title
             lastCommittedTitle = title
@@ -934,41 +976,59 @@ struct BoardGroupFrameView: View {
             }
         }
         .onChange(of: hoverDisabled) { _, disabled in
-            if disabled && isHovered {
-                isHovered = false
-            }
+            if disabled && isHovered { isHovered = false }
         }
         .contextMenu {
-            if itemCount > 0 {
-                Button {
-                    onReflowInside()
-                } label: {
+            if itemCount > 0 && !isLocked {
+                Button(action: onReflowInside) {
                     Label("整理框内素材", systemImage: "rectangle.3.group")
                 }
             }
-            Menu {
-                ForEach(GroupTint.allCases, id: \.self) { t in
-                    Button {
-                        commitTintChange(t)
-                    } label: {
-                        if t == tint {
-                            Label(GroupTintPalette.label(for: t), systemImage: "checkmark")
-                        } else {
-                            Text(GroupTintPalette.label(for: t))
+            if !isLocked {
+                Menu {
+                    ForEach(GroupTint.allCases, id: \.self) { t in
+                        Button {
+                            commitTintChange(t)
+                        } label: {
+                            if t == tint {
+                                Label(GroupTintPalette.label(for: t), systemImage: "checkmark")
+                            } else {
+                                Text(GroupTintPalette.label(for: t))
+                            }
                         }
                     }
+                } label: {
+                    Label("分组颜色", systemImage: "paintpalette")
                 }
-            } label: {
-                Label("分组颜色", systemImage: "paintpalette")
             }
+
+            Menu {
+                Button { onMoveLayer(.front) } label: { Label("置于分组顶层", systemImage: "square.3.layers.3d.top.filled") }
+                Button { onMoveLayer(.forward) } label: { Label("上移一层", systemImage: "chevron.up.square") }
+                Button { onMoveLayer(.backward) } label: { Label("下移一层", systemImage: "chevron.down.square") }
+                Button { onMoveLayer(.back) } label: { Label("置于分组底层", systemImage: "square.3.layers.3d.bottom.filled") }
+            } label: {
+                Label("分组层级", systemImage: "square.3.layers.3d")
+            }
+
             Divider()
+
+            Button(action: onCopy) { Label("拷贝分组", systemImage: "doc.on.doc") }
+            Button(action: onDuplicate) { Label("复制分组副本", systemImage: "plus.square.on.square") }
+            Button(action: onToggleLock) {
+                Label(isLocked ? "解锁分组" : "锁定分组", systemImage: isLocked ? "lock.open" : "lock")
+            }
+
+            Divider()
+
             Button(role: .destructive) {
                 commitTask?.cancel()
                 commitTask = nil
-                onDelete()
+                onUngroup()
             } label: {
-                Label("解散分组框", systemImage: "trash")
+                Label("解散分组框", systemImage: "rectangle.on.rectangle.slash")
             }
+            .disabled(isLocked)
         }
     }
 }
@@ -977,18 +1037,33 @@ struct BoardGroupFrameView: View {
 
 struct BoardPaletteStripNodeView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    let nodeWidth: Double
     let colors: [LabColor]
     let autoSync: Bool
+    let isLocked: Bool
     let isSelected: Bool
+    let lodTier: FreeformZoomLOD
     let onCopyHex: (String) -> Void
     let onSearchColor: (String) -> Void
     let onToggleAutoSync: () -> Void
+    let onCopy: () -> Void
+    let onDuplicate: () -> Void
+    let onMoveLayer: (BoardLayerMove) -> Void
+    let onToggleLock: () -> Void
     let onDelete: () -> Void
+
+    @State private var copiedHex: String?
+    @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: CanvasSurface.Radius.cardOuter, style: .continuous)
-        let swatches = colors.isEmpty ? [LabColor.fromHex("#8B95A1"), LabColor.fromHex("#C8B8A6"), LabColor.fromHex("#4F5D6B")] : colors
+        let swatches = colors.isEmpty ? [LabColor.fromHex("#C8B8A6"), LabColor.fromHex("#5C6B73"), LabColor.fromHex("#253237"), LabColor.fromHex("#E0D6CC")] : colors
+        let perSwatchWidth = nodeWidth / Double(max(1, swatches.count))
+        let showHexLabels = perSwatchWidth >= 66 && lodTier != .far
+        let contactAlpha = colorScheme == .dark ? 0.34 : 0.08
+        let ambientAlpha = colorScheme == .dark ? 0.26 : 0.08
 
         HStack(spacing: 0) {
             ForEach(Array(swatches.enumerated()), id: \.offset) { _, swatch in
@@ -996,72 +1071,100 @@ struct BoardPaletteStripNodeView: View {
                 let isLight = Color.charkleIsLightHex(hex)
                 Button {
                     onCopyHex(hex)
+                    withAnimation(CanvasMotion.accessible(CanvasMotion.hoverPress, reduced: reduceMotion)) {
+                        copiedHex = hex
+                    }
+                    resetTask?.cancel()
+                    resetTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(1.2))
+                        guard !Task.isCancelled else { return }
+                        if copiedHex == hex { copiedHex = nil }
+                    }
                 } label: {
                     ZStack(alignment: .bottomLeading) {
                         Color(charkleHex: hex)
-                        Text(hex)
-                            .font(CanvasSurface.text(.caption, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(isLight ? Color.black.opacity(0.76) : Color.white.opacity(0.88))
-                            .padding(8)
+                        if showHexLabels {
+                            Text(copiedHex == hex ? "已复制" : hex)
+                                .font(CanvasSurface.text(.caption, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(isLight ? Color.black.opacity(0.76) : Color.white.opacity(0.88))
+                                .lineLimit(1)
+                                .padding(8)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .buttonStyle(.plain)
                 .contextMenu {
-                    Button {
-                        onCopyHex(hex)
-                    } label: {
-                        Label("复制 \(hex)", systemImage: "doc.on.doc")
-                    }
-                    Button {
-                        onSearchColor(hex)
-                    } label: {
-                        Label("按此色筛选", systemImage: "line.3.horizontal.decrease.circle")
+                    Button { onCopyHex(hex) } label: { Label("复制 \(hex)", systemImage: "doc.on.doc") }
+                    Button { onSearchColor(hex) } label: { Label("按此色筛选", systemImage: "line.3.horizontal.decrease.circle") }
+                    Divider()
+                    Button(action: onToggleAutoSync) {
+                        if autoSync { Label("自动同步画板配色", systemImage: "checkmark") }
+                        else { Text("自动同步画板配色") }
                     }
                     Divider()
-                    Button {
-                        onToggleAutoSync()
-                    } label: {
-                        if autoSync {
-                            Label("自动同步画板配色", systemImage: "checkmark")
-                        } else {
-                            Text("自动同步画板配色")
-                        }
+                    Button(action: onToggleLock) {
+                        Label(isLocked ? "解锁位置" : "锁定位置", systemImage: isLocked ? "lock.open" : "lock")
                     }
-                    Divider()
-                    Button(role: .destructive) {
-                        onDelete()
-                    } label: {
+                    Button(role: .destructive, action: onDelete) {
                         Label("移除色卡条", systemImage: "trash")
                     }
+                    .disabled(isLocked)
                 }
                 .charkleTooltip("复制 \(hex)", group: "moodboard-palette", edge: .top)
             }
         }
+        .overlay(alignment: .topTrailing) {
+            if isLocked && lodTier != .far {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(4)
+                    .background(Color.black.opacity(0.45), in: Circle())
+                    .padding(6)
+                    .allowsHitTesting(false)
+            }
+        }
         .clipShape(shape)
-        .overlay(
-            shape.strokeBorder(
-                isSelected ? Color.accentColor : CanvasSurface.hairline(for: colorScheme),
-                lineWidth: isSelected ? 2.5 : CanvasSurface.hairlineWidth
-            )
-        )
-        .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
+        .background {
+            shape
+                .fill(CanvasSurface.elevated(for: colorScheme))
+                .shadow(color: Color.black.opacity(contactAlpha), radius: 1.5, y: 0.75)
+                .shadow(color: lodTier == .far ? .clear : Color.black.opacity(ambientAlpha), radius: 8, y: 3)
+        }
+        .overlay {
+            if !isSelected {
+                shape.strokeBorder(CanvasSurface.hairline(for: colorScheme), lineWidth: CanvasSurface.hairlineWidth)
+            }
+        }
+        .onDisappear {
+            resetTask?.cancel()
+            resetTask = nil
+        }
         .contextMenu {
-            Button {
-                onToggleAutoSync()
+            Button(action: onToggleAutoSync) {
+                if autoSync { Label("自动同步画板配色", systemImage: "checkmark") }
+                else { Text("自动同步画板配色") }
+            }
+            Menu {
+                Button { onMoveLayer(.front) } label: { Label("置于顶层", systemImage: "square.3.layers.3d.top.filled") }
+                Button { onMoveLayer(.forward) } label: { Label("上移一层", systemImage: "chevron.up.square") }
+                Button { onMoveLayer(.backward) } label: { Label("下移一层", systemImage: "chevron.down.square") }
+                Button { onMoveLayer(.back) } label: { Label("置于底层", systemImage: "square.3.layers.3d.bottom.filled") }
             } label: {
-                if autoSync {
-                    Label("自动同步画板配色", systemImage: "checkmark")
-                } else {
-                    Text("自动同步画板配色")
-                }
+                Label("图层层级", systemImage: "square.3.layers.3d")
             }
             Divider()
-            Button(role: .destructive) {
-                onDelete()
-            } label: {
+            Button(action: onCopy) { Label("拷贝", systemImage: "doc.on.doc") }
+            Button(action: onDuplicate) { Label("复制副本", systemImage: "plus.square.on.square") }
+            Button(action: onToggleLock) {
+                Label(isLocked ? "解锁位置" : "锁定位置", systemImage: isLocked ? "lock.open" : "lock")
+            }
+            Divider()
+            Button(role: .destructive, action: onDelete) {
                 Label("移除色卡条", systemImage: "trash")
             }
+            .disabled(isLocked)
         }
     }
 }

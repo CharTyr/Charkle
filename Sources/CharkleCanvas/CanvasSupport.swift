@@ -916,9 +916,10 @@ public struct CanvasLiquidGlassModifier<S: InsettableShape>: ViewModifier {
 
     public func body(content: Content) -> some View {
         if reduceTransparency {
+            let borderStrong = colorScheme == .dark ? Color.white.opacity(0.16) : Color.black.opacity(0.14)
             content
                 .background(CanvasSurface.elevated(for: colorScheme), in: shape)
-                .overlay(shape.strokeBorder(CanvasSurface.hairline(for: colorScheme), lineWidth: 1))
+                .overlay(shape.strokeBorder(borderStrong, lineWidth: 1))
                 .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.32 : 0.08), radius: 14, y: 6)
         } else if #available(macOS 26, *) {
             let glass: Glass = interactive ? .regular.interactive() : .regular

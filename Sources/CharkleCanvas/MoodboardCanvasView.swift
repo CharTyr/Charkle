@@ -169,13 +169,16 @@ public struct MoodboardCanvasView: View {
     @State var panStartCenter: CGPoint?
     @State var isSpaceKeyPanning: Bool = false
 
-    // Connector style & label popover
+    // Screen-space note editing & context menu world anchor
+    @State var editingNoteID: UUID?
+    @State var isNewlyCreatedEditingNote: Bool = false
+    @State var lastContextMenuWorldPoint: BoardPoint?
+    @AppStorage("charkle.moodboard.showDotGrid") var showDotGrid: Bool = true
+
+    // Connector style & inline contextual editor draft
     @State var connectorStyle: ConnectorStyle = .curved
     @State var connectorDashed: Bool = false
-    @State var editingConnectorLabelID: UUID?
-    @State var connectorLabelDraft: String = ""
-    @State var connectorStyleDraft: ConnectorStyle = .curved
-    @State var connectorDashedDraft: Bool = false
+    @State var connectorLabelDraftInline: String = ""
 
     // Freehand Ink Pen options
     @State var inkColorHex: String = "#D95D48"
@@ -198,6 +201,15 @@ public struct MoodboardCanvasView: View {
         ("青苔", "#4D7C5F"),
         ("赭黄", "#C7933B"),
         ("粉白", "#EFECE6")
+    ]
+
+    static let connectorColorSwatches: [(name: String, hex: String)] = [
+        ("雾灰", "#5C6672"),
+        ("墨炭", "#2C3038"),
+        ("钴蓝", "#2A60E0"),
+        ("苔绿", "#4D7C5F"),
+        ("陶红", "#BA6B55"),
+        ("赭黄", "#C7933B")
     ]
 
     public init(
@@ -235,12 +247,48 @@ public struct MoodboardCanvasView: View {
         }
     }
 
+    var activeHUDToolOptions: MoodboardHUDToolOptions? {
+        switch activeTool {
+        case .pen: return .pen
+        case .connector: return selectedConnectorID == nil ? .connector : nil
+        default: return nil
+        }
+    }
+
+    var activeHUDSelectionKind: MoodboardHUDSelectionKind? {
+        guard editingNoteID == nil else { return nil }
+        if selectedConnectorID != nil && (activeTool == .select || activeTool == .connector) {
+            return .connector
+        }
+        guard activeTool == .select, !selectedNodeIDs.isEmpty else { return nil }
+        if selectedNodeIDs.count >= 2 { return .multi }
+        guard let onlyID = selectedNodeIDs.first,
+              let node = document.nodes.first(where: { $0.id == onlyID }) else { return nil }
+        switch node.kind {
+        case .assetRef: return .image
+        case .note: return .note
+        case .groupFrame: return .group
+        case .paletteStrip: return .palette
+        }
+    }
+
+    var hudLayout: MoodboardHUDLayout {
+        MoodboardHUDLayout.solve(MoodboardHUDInput(
+            viewportWidth: viewportSize.width,
+            showsUnsavedBanner: showsSaveStatusBanner,
+            toolOptions: activeHUDToolOptions,
+            selection: activeHUDSelectionKind,
+            paletteCount: showTopPaletteStrip ? document.extractedPalette.count : 0
+        ))
+    }
+
     public var body: some View {
         buildCanvasRoot()
     }
 
     func buildCanvasRoot() -> some View {
         liveDocRef.update(document)
+        let layout = hudLayout
         // Use an infinitely flexible Color.clear base so fixed-size inner canvas stages
         // can NEVER inflate the root HStack height or clip the bottom of the app window.
         return Color.clear
@@ -268,53 +316,89 @@ public struct MoodboardCanvasView: View {
 
                     if document.nodes.isEmpty && document.inkStrokes.isEmpty {
                         emptyBoardPlaceholder
-                            .allowsHitTesting(false)
                     }
 
-                    // Top floating Board Palette Strip (positioned below window top chrome, clear of trailing controls)
+                    // Screen-space unscaled, unrotated Note Editor Overlay (crisp at 300%+ zoom, IME anchored)
+                    if let editID = editingNoteID,
+                       let editingNode = document.nodes.first(where: { $0.id == editID }),
+                       case .note(let noteTitle, let noteText, let noteStyle, let noteFontSize) = editingNode.kind {
+                        NoteEditOverlay(
+                            boardID: document.id,
+                            node: editingNode,
+                            initialTitle: noteTitle ?? "",
+                            initialText: noteText,
+                            style: noteStyle,
+                            fontSize: noteFontSize,
+                            isNewlyCreated: isNewlyCreatedEditingNote,
+                            camera: camera,
+                            viewportSize: viewportSize,
+                            onCommitDraft: { nextTitle, nextText, nextStyle, nextFont, _ in
+                                updateNote(
+                                    boardID: document.id,
+                                    nodeID: editingNode.id,
+                                    title: nextTitle,
+                                    text: nextText,
+                                    style: nextStyle,
+                                    fontSize: nextFont
+                                )
+                            },
+                            onFinishEditing: { finalTitle, finalText, deleteIfEmpty in
+                                finishNoteEditing(
+                                    nodeID: editingNode.id,
+                                    finalTitle: finalTitle,
+                                    finalText: finalText,
+                                    style: noteStyle,
+                                    fontSize: noteFontSize,
+                                    deleteIfEmpty: deleteIfEmpty
+                                )
+                            }
+                        )
+                        .id(editingNode.id)
+                    }
+
+                    // Top floating Board Palette Strip (width-negotiated via MoodboardHUDLayout, aligned at 10pt)
                     VStack {
-                        if showTopPaletteStrip && !document.extractedPalette.isEmpty {
-                            let trailingClearance: CGFloat = showsSaveStatusBanner
-                                ? (viewportSize.width < 1180 ? 276 : 14)
-                                : (viewportSize.width < 920 ? 124 : 14)
+                        if layout.visiblePaletteCount > 0 {
                             BoardPaletteHeaderStrip(
                                 colors: document.extractedPalette,
+                                maxVisibleCount: layout.visiblePaletteCount,
                                 onCopyHex: callbacks.onCopyColorHex,
                                 onSearchColor: callbacks.onSearchByColorHex
                             )
-                            .padding(.top, 12)
-                            .padding(.leading, 14)
-                            .padding(.trailing, trailingClearance)
-                            .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                            .padding(.top, 10)
+                            .padding(.leading, MoodboardHUDMetrics.horizontalMargin)
+                            .padding(.trailing, layout.topTrailingClearance)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
                         }
                         Spacer(minLength: 0)
                     }
 
-                    // Unified Responsive Bottom HUD (Transform Pill + Tool Options + Tool Dock + Zoom Controls)
-                    // Adapts cleanly across wide, medium, and narrow window sizes with zero clipping or overlap.
-                    VStack(spacing: 8) {
+                    // Unified Width-Negotiated Bottom HUD (Contextual Bar / Tool Options + Tool Dock + Zoom Controls)
+                    VStack(spacing: MoodboardHUDMetrics.interSlotGap) {
                         Spacer(minLength: 0)
 
-                        if !selectedUnlockedNodes.isEmpty && activeTool == .select {
-                            selectedTransformBar
-                                .transition(
-                                    .opacity
-                                        .combined(with: .scale(scale: 0.94, anchor: .bottom))
-                                        .combined(with: .offset(y: 6))
-                                )
-                        }
-
-                        if !shouldInlineToolOptions && (activeTool == .pen || activeTool == .connector) {
+                        if layout.showsSelectionBar {
+                            FreeformHUDInteractionHider(interaction: interaction, hoverState: hoverState) {
+                                contextualSelectionHUD
+                            }
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity
+                                        .combined(with: .scale(scale: 0.96, anchor: .bottom))
+                                        .combined(with: .offset(y: 4))
+                            )
+                        } else if layout.showsFloatingToolOptionsBar {
                             floatingContextualToolOptionsBar
-                                .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .bottom)))
+                                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96, anchor: .bottom)))
                         }
 
-                        adaptiveBottomDockAndZoomRow
+                        adaptiveBottomDockAndZoomRow(layout: layout)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, MoodboardHUDMetrics.horizontalMargin)
                     .padding(.bottom, 16)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-                    .animation(CanvasMotion.accessible(CanvasMotion.settleStrong, reduced: reduceMotion), value: selectedNodeIDs)
+                    .animation(CanvasMotion.accessible(CanvasMotion.settleStrong, reduced: reduceMotion), value: activeHUDSelectionKind)
                     .animation(CanvasMotion.accessible(CanvasMotion.settleStrong, reduced: reduceMotion), value: activeTool)
 
                     // External drop highlight border
@@ -337,12 +421,29 @@ public struct MoodboardCanvasView: View {
                 liveDocRef.update(document)
                 selectedNodeIDs.removeAll()
                 selectedConnectorID = nil
-                editingConnectorLabelID = nil
+                editingNoteID = nil
+                isNewlyCreatedEditingNote = false
+                connectorLabelDraftInline = ""
                 activeTool = .select
                 interaction.resetAll()
                 syncCameraFromDocument()
                 ensureFreeformModeIfLegacy()
                 prefetchBoardThumbnails()
+            }
+            .onChange(of: selectedConnectorID) { _, nextID in
+                if let nextID, let conn = document.connectors.first(where: { $0.id == nextID }) {
+                    connectorLabelDraftInline = conn.label ?? ""
+                } else {
+                    connectorLabelDraftInline = ""
+                }
+            }
+            .onChange(of: activeTool) { _, nextTool in
+                if nextTool != .select, editingNoteID != nil {
+                    NotificationCenter.default.post(name: MoodboardCanvasNotifications.willCheckUnsavedChanges, object: nil)
+                    editingNoteID = nil
+                    isNewlyCreatedEditingNote = false
+                    NSApp.keyWindow?.makeFirstResponder(nil)
+                }
             }
             .onChange(of: document.mode.isAutoEditorial) { _, isAuto in
                 if isAuto {
@@ -384,7 +485,7 @@ public struct MoodboardCanvasView: View {
                 deleteCurrentSelection()
                 return .handled
             }
-            .onKeyPress(characters: CharacterSet(charactersIn: "acxvdglhper[]ACXVDGLHPER")) { press in
+            .onKeyPress(characters: CharacterSet(charactersIn: "acxvdglhper[]+-=012ACXVDGLHPER")) { press in
                 guard !isAnyLocalModalPresented, !isEditingTextInWindow else { return .ignored }
                 let lower = press.characters.lowercased()
                 let mods = press.modifiers.intersection([.command, .option, .control, .shift])
@@ -413,8 +514,29 @@ public struct MoodboardCanvasView: View {
                         return moveSelectionLayer(.forward) ? .handled : .ignored
                     case "[":
                         return moveSelectionLayer(.backward) ? .handled : .ignored
+                    case "=", "+":
+                        applyZoom(factor: 1.25, anchorScreenPoint: CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5))
+                        persistCameraViewport()
+                        return .handled
+                    case "-":
+                        applyZoom(factor: 0.80, anchorScreenPoint: CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5))
+                        persistCameraViewport()
+                        return .handled
+                    case "0":
+                        setZoomPreset(1.0)
+                        return .handled
                     default:
                         return .ignored
+                    }
+                }
+                if mods == [.shift] {
+                    if lower == "1" {
+                        fitBoardToScreen()
+                        return .handled
+                    }
+                    if lower == "2" {
+                        fitSelectionToScreen()
+                        return .handled
                     }
                 }
                 if mods == [.command, .shift], lower == "g" {
@@ -453,12 +575,6 @@ public struct MoodboardCanvasView: View {
                 default: return .ignored
                 }
             }
-        .popover(isPresented: Binding(
-            get: { editingConnectorLabelID != nil },
-            set: { if !$0 { editingConnectorLabelID = nil } }
-        )) {
-            connectorLabelEditorPopover
-        }
         .sheet(isPresented: Binding(
             get: { semanticCropTarget != nil },
             set: { if !$0 { semanticCropTarget = nil } }
@@ -486,7 +602,6 @@ public struct MoodboardCanvasView: View {
             || semanticCropTarget != nil
             || visualMatchTarget != nil
             || pinpointAnnotateTarget != nil
-            || editingConnectorLabelID != nil
     }
 
     var freeformInfiniteStage: some View {
@@ -494,19 +609,22 @@ public struct MoodboardCanvasView: View {
             let lGroup = if case .groupFrame = lhs.kind { true } else { false }
             let rGroup = if case .groupFrame = rhs.kind { true } else { false }
             if lGroup != rGroup { return lGroup }
-            return lhs.zIndex < rhs.zIndex
+            if lhs.zIndex != rhs.zIndex { return lhs.zIndex < rhs.zIndex }
+            return lhs.id.uuidString < rhs.id.uuidString
         }
         let nodesByID = Dictionary(uniqueKeysWithValues: document.nodes.map { ($0.id, $0) })
         let groupChildCounts = computeGroupChildCounts(nodes: sortedNodes)
         let allowNodeHitTesting = !isAnyLocalModalPresented && activeTool != .pen && activeTool != .eraser && activeTool != .pan && !isSpaceKeyPanning
+        let selectedNodesList = sortedNodes.filter { selectedNodeIDs.contains($0.id) }
 
         return ZStack {
-            // 1. GPU-tiled architectural dot grid (1 cached CGImage tile + GPU offset, zero Path loop)
-            FreeformDotGridLayer(camera: camera, viewportSize: viewportSize)
+            // 1. Phase-locked architectural dot grid (respects dot-grid toggle & fades quietly at overview zoom)
+            FreeformDotGridLayer(camera: camera, viewportSize: viewportSize, isVisible: showDotGrid)
 
             // 2. Native macOS trackpad scroll-pan, Option/Cmd zoom, Middle-mouse drag pan, Hold-Space pan & focus-safe shortcuts
             FreeformInputBridge(
                 isSuspended: isAnyLocalModalPresented,
+                activeTool: activeTool,
                 onPanDelta: { dx, dy in
                     hoverState.markPanningActivity()
                     camera.panBy(screenDX: dx, screenDY: dy)
@@ -524,6 +642,9 @@ public struct MoodboardCanvasView: View {
                 onSpaceQuickTap: {
                     _ = openQuickLookForSelectedNode()
                 },
+                onRightClickAt: { screenPt in
+                    lastContextMenuWorldPoint = BoardPoint(screenToWorld(screenPt))
+                },
                 onKeyCommand: { event in
                     handleWindowKeyCommand(event)
                 }
@@ -535,22 +656,41 @@ public struct MoodboardCanvasView: View {
                 .contentShape(Rectangle())
                 .gesture(canvasBackgroundGesture)
                 .contextMenu {
+                    let spawnPoint = lastContextMenuWorldPoint ?? BoardPoint(camera.center)
                     Button {
-                        callbacks.onPasteIntoBoard(BoardPoint(camera.center), nil)
+                        pasteIntoBoard(at: spawnPoint, importMode: nil)
                     } label: {
-                        Label("粘贴", systemImage: "doc.on.clipboard")
+                        Label("粘贴到此位置", systemImage: "doc.on.clipboard")
                     }
                     Divider()
                     Button {
-                        addNoteNode()
+                        addNoteNode(at: spawnPoint)
                     } label: {
                         Label("新建便签", systemImage: "note.text.badge.plus")
                     }
                     Button {
-                        addGroupFrameNode()
+                        addGroupFrameNode(at: spawnPoint)
                     } label: {
                         Label("新建分组框", systemImage: "rectangle.dashed")
                     }
+                    Button {
+                        addPaletteStripNode(at: spawnPoint)
+                    } label: {
+                        Label("新建色卡条", systemImage: "paintpalette")
+                    }
+                    Divider()
+                    Button {
+                        fitBoardToScreen()
+                    } label: {
+                        Label("适合全部内容", systemImage: "arrow.up.left.and.down.right.magnifyingglass")
+                    }
+                    Button {
+                        selectedNodeIDs = Set(document.nodes.map(\.id))
+                        selectedConnectorID = nil
+                    } label: {
+                        Label("全选画布元素", systemImage: "selection.pin.in.out")
+                    }
+                    .disabled(document.nodes.isEmpty)
                 }
 
             // 4. Single GPU-transformed world layer: panning/zooming updates ONLY one scaleEffect+offset transform
@@ -572,10 +712,15 @@ public struct MoodboardCanvasView: View {
                     },
                     nodeBuilder: { node in
                         renderNodeBody(node: node, isAutoMode: false, groupChildCounts: groupChildCounts)
-                            .contentShape(Rectangle())
                             .simultaneousGesture(
                                 TapGesture(count: 1).onEnded {
                                     if activeTool == .select && !isSpaceKeyPanning {
+                                        // Release any lingering text field responder when selecting a canvas node
+                                        NSApp.keyWindow?.makeFirstResponder(nil)
+                                        if let editID = editingNoteID, editID != node.id {
+                                            editingNoteID = nil
+                                            isNewlyCreatedEditingNote = false
+                                        }
                                         let mods = NSEvent.modifierFlags
                                         if mods.contains(.command) || mods.contains(.shift) {
                                             if selectedNodeIDs.contains(node.id) {
@@ -606,6 +751,8 @@ public struct MoodboardCanvasView: View {
                 inkStrokes: document.inkStrokes,
                 inkColorHex: inkColorHex,
                 inkWidth: inkWidth,
+                pendingConnectorStyle: connectorStyle,
+                pendingConnectorDashed: connectorDashed,
                 selectedConnectorID: selectedConnectorID
             )
 
@@ -633,11 +780,26 @@ public struct MoodboardCanvasView: View {
                             sortedNodes: sortedNodes
                         )
                     }
-                    if isSelected && !node.isLocked && activeTool == .select && !isSpaceKeyPanning {
+                    if isSelected && !node.isLocked && activeTool == .select && !isSpaceKeyPanning && editingNoteID != node.id {
                         resizeHandlesOverlay(node: node, width: screenW, height: screenH, currentRotation: currentRotation)
                         rotationHandleOverlay(node: node, screenCenter: screenCenter, height: screenH, currentRotation: currentRotation)
                     }
                 }
+            }
+
+            // 6b. Multi-select unified bounding box & proportional similarity scaling handles
+            if selectedNodesList.count >= 2 && activeTool == .select && !isSpaceKeyPanning && editingNoteID == nil {
+                FreeformMultiSelectionBoxOverlay(
+                    camera: camera,
+                    interaction: interaction,
+                    viewportSize: viewportSize,
+                    selectedNodes: selectedNodesList,
+                    selectedNodeIDs: selectedNodeIDs,
+                    allNodes: document.nodes,
+                    onCommitGroupScale: { factor, anchor in
+                        commitGroupScale(factor: factor, anchor: anchor)
+                    }
+                )
             }
 
             // 7. Interactive connector midpoint labels (only instantiated when connectors exist)
@@ -654,18 +816,35 @@ public struct MoodboardCanvasView: View {
                     onSelectConnector: { connector in
                         selectedConnectorID = connector.id
                         selectedNodeIDs.removeAll()
-                        connectorLabelDraft = connector.label ?? ""
-                        connectorStyleDraft = connector.style
-                        connectorDashedDraft = connector.dashed
-                        editingConnectorLabelID = connector.id
+                        connectorLabelDraftInline = connector.label ?? ""
                     }
                 )
             }
 
-            // 8. Isolated Freeform rubber-band marquee overlay (never invalidates node tree while dragging)
-            FreeformMarqueeOverlay(interaction: interaction)
+            // 8. Isolated Freeform rubber-band marquee overlay + candidate outlines
+            FreeformMarqueeOverlay(
+                camera: camera,
+                interaction: interaction,
+                viewportSize: viewportSize,
+                nodesByID: nodesByID
+            )
         }
         .coordinateSpace(name: "charkle-freeform-stage")
         .clipped()
+    }
+}
+
+/// Isolated 0ms visibility wrapper so hiding the contextual HUD during 120Hz drags/pans
+/// never invalidates `MoodboardCanvasView.body`.
+private struct FreeformHUDInteractionHider<Content: View>: View {
+    let interaction: FreeformInteractionState
+    let hoverState: FreeformHoverState
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        let hide = interaction.isActivelyInteracting || hoverState.isActivelyPanning
+        content()
+            .opacity(hide ? 0 : 1)
+            .allowsHitTesting(!hide)
     }
 }

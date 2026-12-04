@@ -36,6 +36,14 @@ internal enum MoodboardResizeCorner: CaseIterable {
     }
 }
 
+/// Hysteresis-bucketed semantic zoom Level-of-Detail tier so world-space node trees
+/// never observe continuous `camera.zoom` ticks during 120Hz pinch gestures.
+public enum FreeformZoomLOD: Equatable, Sendable {
+    case far
+    case normal
+    case near
+}
+
 /// Decoupled `@Observable` live-gesture state so 60-120Hz dragging, resizing, rotating,
 /// ink drawing, connector dragging, and marquee selection ONLY invalidate the exact layer
 /// that consumes those properties (never `MoodboardCanvasView.body` or toolbars).
@@ -44,6 +52,7 @@ internal final class FreeformInteractionState {
     var activeNodeDragID: UUID?
     var activeNodeDragDelta: CGSize = .zero
     var activeGroupChildIDs: Set<UUID> = []
+    var isOptionDuplicating: Bool = false
     @ObservationIgnored var cachedDragSnapOtherRects: [BoardRect] = []
     var snapGuidesX: [CGFloat] = []
     var snapGuidesY: [CGFloat] = []
@@ -56,6 +65,14 @@ internal final class FreeformInteractionState {
     @ObservationIgnored var cachedGroupReflowPlan: EditorialLayoutSolver.GroupReflowPlan?
     var liveGroupReflowFrames: [UUID: BoardRect] = [:]
     var resizingSideEdge: Int = 0 // -1 leading, +1 trailing, 0 corner
+
+    // Multi-select proportional similarity scaling
+    var isGroupScaling: Bool = false
+    var groupScaleCorner: MoodboardResizeCorner?
+    var groupScaleStartBounds: BoardRect?
+    var groupScaleAnchor: BoardPoint = .zero
+    var groupScaleFactor: Double = 1.0
+    var groupScaleMemberIDs: Set<UUID> = []
 
     var rotatingNodeID: UUID?
     var rotationStartDegrees: Double = 0
@@ -73,8 +90,37 @@ internal final class FreeformInteractionState {
     var freeformMarqueeStart: CGPoint?
     var freeformMarqueeCurrent: CGPoint?
     var freeformMarqueeBaseSelection: Set<UUID> = []
+    /// Isolated marquee preview candidates — committed to `selectedNodeIDs` once on mouse-up
+    /// so 120Hz marquee drags NEVER re-sort `sortedNodes` or animate the bottom dock.
+    var marqueeCandidateIDs: Set<UUID> = []
+
+    var isActivelyInteracting: Bool {
+        activeNodeDragID != nil
+            || resizingNodeID != nil
+            || isGroupScaling
+            || rotatingNodeID != nil
+            || pendingConnectorSource != nil
+            || !activeInkPoints.isEmpty
+            || !pendingErasedStrokeIDs.isEmpty
+            || !pendingErasedConnectorIDs.isEmpty
+            || freeformMarqueeStart != nil
+    }
+
+    func isNodeActivelyDragged(_ node: BoardNode, selectedNodeIDs: Set<UUID>) -> Bool {
+        guard let dragID = activeNodeDragID, !node.isLocked else { return false }
+        return node.id == dragID || selectedNodeIDs.contains(node.id) || activeGroupChildIDs.contains(node.id)
+    }
 
     func effectiveFrame(for node: BoardNode, selectedNodeIDs: Set<UUID>) -> BoardRect {
+        if isGroupScaling, !node.isLocked, groupScaleMemberIDs.contains(node.id) {
+            let s = groupScaleFactor
+            let anchor = groupScaleAnchor
+            let newMidX = anchor.x + (node.frame.midX - anchor.x) * s
+            let newMidY = anchor.y + (node.frame.midY - anchor.y) * s
+            let newW = node.frame.width * s
+            let newH = node.frame.height * s
+            return BoardRect(x: newMidX - newW * 0.5, y: newMidY - newH * 0.5, width: newW, height: newH)
+        }
         // Gate `liveResizeFrame` and `liveGroupReflowFrames` behind `resizingNodeID != nil` and
         // `liveGroupReflowChildIDs.contains(node.id)` so 120Hz group resizing ONLY invalidates
         // the resizing group and its enclosed children (zero invalidations for stationary nodes).
@@ -111,6 +157,7 @@ internal final class FreeformInteractionState {
         activeNodeDragID = nil
         activeNodeDragDelta = .zero
         activeGroupChildIDs = []
+        isOptionDuplicating = false
         cachedDragSnapOtherRects = []
         snapGuidesX = []
         snapGuidesY = []
@@ -122,6 +169,12 @@ internal final class FreeformInteractionState {
         cachedGroupReflowPlan = nil
         liveGroupReflowFrames = [:]
         resizingSideEdge = 0
+        isGroupScaling = false
+        groupScaleCorner = nil
+        groupScaleStartBounds = nil
+        groupScaleAnchor = .zero
+        groupScaleFactor = 1.0
+        groupScaleMemberIDs = []
         rotatingNodeID = nil
         rotationStartDegrees = 0
         rotationDragStartAngle = 0
@@ -135,6 +188,7 @@ internal final class FreeformInteractionState {
         freeformMarqueeStart = nil
         freeformMarqueeCurrent = nil
         freeformMarqueeBaseSelection = []
+        marqueeCandidateIDs = []
     }
 }
 
@@ -149,7 +203,11 @@ internal final class FreeformCameraState {
     var cullBucketX: Int = 2
     var cullBucketY: Int = 1
     var cullZoomBucket: Int = 6
+    /// Hysteresis-bucketed LOD tier (`far < 0.35 / exit >= 0.40`, `near >= 1.8 / exit <= 1.6`).
+    var lodTier: FreeformZoomLOD = .normal
 
+    static let minZoom: CGFloat = 0.05
+    static let maxZoom: CGFloat = 8.0
     private static let bucketWorldStep: CGFloat = 240
     private static let bucketZoomStep: CGFloat = 0.15
     private static let maxWorldCoord: CGFloat = 1_000_000
@@ -163,7 +221,7 @@ internal final class FreeformCameraState {
 
     private static func sanitizedZoom(_ value: CGFloat, fallback: CGFloat = 1.0) -> CGFloat {
         guard value.isFinite, value > 0 else { return fallback }
-        return max(0.2, min(3.0, value))
+        return max(minZoom, min(maxZoom, value))
     }
 
     func set(center: CGPoint, zoom: CGFloat) {
@@ -231,7 +289,7 @@ internal final class FreeformCameraState {
     func bucketedVisibleWorldRect(viewportSize: CGSize, overscan: CGFloat) -> CGRect {
         let approxCenterX = (CGFloat(cullBucketX) + 0.5) * Self.bucketWorldStep
         let approxCenterY = (CGFloat(cullBucketY) + 0.5) * Self.bucketWorldStep
-        let approxZoom = max(0.2, CGFloat(cullZoomBucket) * Self.bucketZoomStep)
+        let approxZoom = max(Self.minZoom, CGFloat(cullZoomBucket) * Self.bucketZoomStep)
         let halfW = (viewportSize.width * 0.5 + overscan) / approxZoom + Self.bucketWorldStep
         let halfH = (viewportSize.height * 0.5 + overscan) / approxZoom + Self.bucketWorldStep
         return CGRect(
@@ -252,6 +310,26 @@ internal final class FreeformCameraState {
         if bx != cullBucketX { cullBucketX = bx }
         if by != cullBucketY { cullBucketY = by }
         if bz != cullZoomBucket { cullZoomBucket = bz }
+
+        // Hysteresis LOD transitions so boundary oscillation never causes thrashing
+        let nextLOD: FreeformZoomLOD
+        switch lodTier {
+        case .far:
+            if safeZ >= 1.8 { nextLOD = .near }
+            else if safeZ >= 0.40 { nextLOD = .normal }
+            else { nextLOD = .far }
+        case .normal:
+            if safeZ < 0.35 { nextLOD = .far }
+            else if safeZ >= 1.8 { nextLOD = .near }
+            else { nextLOD = .normal }
+        case .near:
+            if safeZ < 0.35 { nextLOD = .far }
+            else if safeZ <= 1.6 { nextLOD = .normal }
+            else { nextLOD = .near }
+        }
+        if nextLOD != lodTier {
+            lodTier = nextLOD
+        }
     }
 }
 
@@ -322,111 +400,51 @@ internal final class FreeformHoverState {
     }
 }
 
-private final class DotGridTileCache {
-    private final class TileBox {
-        let image: CGImage
-        init(_ image: CGImage) { self.image = image }
-    }
-
-    static let shared = DotGridTileCache()
-    private let cache: NSCache<NSNumber, TileBox> = {
-        let c = NSCache<NSNumber, TileBox>()
-        c.countLimit = 64
-        c.totalCostLimit = 4 * 1024 * 1024
-        return c
-    }()
-
-    private init() {}
-
-    func tile(step: CGFloat, isDark: Bool, isDimmed: Bool, dotRadius: CGFloat) -> CGImage? {
-        let stepKey = Int((step * 2).rounded()) & 0xFFFF
-        let radiusKey = Int((dotRadius * 10).rounded()) & 0xFF
-        let flags = (isDark ? 1 : 0) | (isDimmed ? 2 : 0)
-        let packedKey = NSNumber(value: (stepKey << 10) | (radiusKey << 2) | flags)
-        if let existing = cache.object(forKey: packedKey) {
-            return existing.image
-        }
-
-        let scale: CGFloat = 2.0
-        let pixelSize = max(16, Int((step * scale).rounded()))
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let ctx = CGContext(
-            data: nil,
-            width: pixelSize,
-            height: pixelSize,
-            bitsPerComponent: 8,
-            bytesPerRow: 0,
-            space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else {
-            return nil
-        }
-        ctx.scaleBy(x: scale, y: scale)
-        ctx.setAllowsAntialiasing(true)
-        ctx.setShouldAntialias(true)
-
-        let alpha: CGFloat = isDimmed ? 0.05 : 0.10
-        let shade: CGFloat = isDark ? 1.0 : 0.0
-        ctx.setFillColor(CGColor(red: shade, green: shade, blue: shade, alpha: alpha))
-
-        let logicalSize = CGFloat(pixelSize) / scale
-        let center = logicalSize * 0.5
-        let dotRect = CGRect(
-            x: center - dotRadius,
-            y: center - dotRadius,
-            width: dotRadius * 2,
-            height: dotRadius * 2
-        )
-        ctx.fillEllipse(in: dotRect)
-
-        guard let img = ctx.makeImage() else { return nil }
-        let cost = max(1, max(img.bytesPerRow * img.height, img.width * img.height * 4))
-        cache.setObject(TileBox(img), forKey: packedKey, cost: cost)
-        return img
-    }
-}
-
-/// GPU-tiled dot grid: 1 cached CGImage tile + 1 GPU offset instead of 2,000+ per-frame Path fills.
+/// World-phase-locked whisper-light architectural dot grid: zero zoom drift or 2pt jump,
+/// quietly fades out below 35% overview zoom, and respects the user's dot-grid toggle.
 struct FreeformDotGridLayer: View {
     @Environment(\.colorScheme) private var colorScheme
     let camera: FreeformCameraState
     let viewportSize: CGSize
+    let isVisible: Bool
 
     var body: some View {
         let zoom = camera.zoom
-        let quantizedStep: CGFloat = {
-            var worldStep: CGFloat = 28
-            while worldStep * zoom < 16 { worldStep *= 2 }
-            while worldStep * zoom > 56 { worldStep *= 0.5 }
-            // Quantize to 2pt buckets so smooth zoom gestures maintain ~100% DotGridTileCache hit rate
-            return max(16, min(64, ((worldStep * zoom) / 2).rounded() * 2))
-        }()
-        let dotRadius: CGFloat = zoom < 0.7 ? 0.9 : (zoom < 1.3 ? 1.15 : 1.4)
+        if isVisible && zoom >= 0.28 {
+            let fadeFactor: CGFloat = min(1.0, max(0.0, (zoom - 0.28) / 0.16))
+            let baseAlpha: CGFloat = (colorScheme == .dark ? 0.085 : 0.095) * fadeFactor
+            let dotColor = (colorScheme == .dark ? Color.white : Color.black).opacity(baseAlpha)
+            let center = camera.center
 
-        let originX = -camera.center.x * zoom + viewportSize.width * 0.5
-        let originY = -camera.center.y * zoom + viewportSize.height * 0.5
-        let phaseX = positiveMod(originX, quantizedStep)
-        let phaseY = positiveMod(originY, quantizedStep)
+            Canvas { context, size in
+                var worldStep: CGFloat = 28
+                while worldStep * zoom < 20 { worldStep *= 2 }
+                while worldStep * zoom > 56 { worldStep *= 0.5 }
+                let screenStep = worldStep * zoom
+                guard screenStep >= 12 else { return }
 
-        if let cgTile = DotGridTileCache.shared.tile(
-            step: quantizedStep,
-            isDark: colorScheme == .dark,
-            isDimmed: zoom < 0.35,
-            dotRadius: dotRadius
-        ) {
-            Image(decorative: cgTile, scale: 2.0)
-                .resizable(resizingMode: .tile)
-                .frame(
-                    width: viewportSize.width + quantizedStep * 3,
-                    height: viewportSize.height + quantizedStep * 3
-                )
-                .offset(
-                    x: phaseX - quantizedStep * 1.5,
-                    y: phaseY - quantizedStep * 1.5
-                )
-                .frame(width: viewportSize.width, height: viewportSize.height, alignment: .topLeading)
-                .clipped()
-                .allowsHitTesting(false)
+                let dotRadius: CGFloat = zoom < 0.75 ? 0.9 : (zoom < 1.5 ? 1.1 : 1.35)
+                let diameter = dotRadius * 2
+
+                let originX = -center.x * zoom + size.width * 0.5
+                let originY = -center.y * zoom + size.height * 0.5
+                let startX = positiveMod(originX, screenStep)
+                let startY = positiveMod(originY, screenStep)
+
+                var path = Path()
+                var y = startY
+                while y <= size.height + screenStep {
+                    var x = startX
+                    while x <= size.width + screenStep {
+                        path.addEllipse(in: CGRect(x: x - dotRadius, y: y - dotRadius, width: diameter, height: diameter))
+                        x += screenStep
+                    }
+                    y += screenStep
+                }
+                context.fill(path, with: .color(dotColor))
+            }
+            .frame(width: viewportSize.width, height: viewportSize.height)
+            .allowsHitTesting(false)
         }
     }
 
@@ -463,6 +481,7 @@ struct FreeformCameraViewport<Content: View>: View {
 /// strictly to the moving node(s), so stationary nodes and `FreeformWorldNodesLayer` do ZERO
 /// work during high-frequency gestures.
 private struct FreeformNodeTransformShell<Content: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let node: BoardNode
     let interaction: FreeformInteractionState
     let selectedNodeIDs: Set<UUID>
@@ -475,9 +494,13 @@ private struct FreeformNodeTransformShell<Content: View>: View {
         let worldW = max(24, CGFloat(worldRect.width))
         let worldH = max(24, CGFloat(worldRect.height))
         let rot = interaction.effectiveRotation(for: node)
+        let isGroup: Bool = if case .groupFrame = node.kind { true } else { false }
+        let isDraggingThis = !isGroup && interaction.isNodeActivelyDragged(node, selectedNodeIDs: selectedNodeIDs)
 
         content
             .frame(width: worldW, height: worldH)
+            .scaleEffect(isDraggingThis && !reduceMotion ? 1.010 : 1.0)
+            .animation(reduceMotion ? nil : .spring(duration: 0.16, bounce: 0), value: isDraggingThis)
             .onHover { hovering in
                 onHoverChanged(node.id, hovering)
             }
@@ -601,11 +624,26 @@ struct FreeformSelectionHandlesLayer<HandleContent: View>: View {
                         let isSelected = selectedNodeIDs.contains(node.id)
                         let isHovered = hovered == node.id
                         let rot = interaction.effectiveRotation(for: node)
+                        let isMultiSelection = selectedNodeIDs.count >= 2 && isSelected
 
-                        overlayBuilder(node, worldRect, screenCenter, screenW, screenH, rot, isSelected, isHovered)
-                            .frame(width: screenW + 44, height: screenH + 88)
-                            .rotationEffect(.degrees(rot))
-                            .position(screenCenter)
+                        ZStack {
+                            // Constant-width screen-space selection border (crisp at 5% and 800% zoom)
+                            if isSelected {
+                                RoundedRectangle(cornerRadius: max(4, CanvasSurface.Radius.cardOuter * min(1.0, zoom)), style: .continuous)
+                                    .strokeBorder(
+                                        Color.accentColor.opacity(isMultiSelection ? 0.55 : 0.95),
+                                        lineWidth: isMultiSelection ? 1.0 : 1.75
+                                    )
+                                    .frame(width: screenW, height: screenH)
+                                    .allowsHitTesting(false)
+                            }
+                            if !isMultiSelection {
+                                overlayBuilder(node, worldRect, screenCenter, screenW, screenH, rot, isSelected, isHovered)
+                            }
+                        }
+                        .frame(width: screenW + 44, height: screenH + 88)
+                        .rotationEffect(.degrees(rot))
+                        .position(screenCenter)
                     }
                 }
             }
@@ -624,6 +662,8 @@ struct FreeformVectorOverlay: View {
     let inkStrokes: [InkStroke]
     let inkColorHex: String
     let inkWidth: Double
+    let pendingConnectorStyle: ConnectorStyle
+    let pendingConnectorDashed: Bool
     let selectedConnectorID: UUID?
 
     var body: some View {
@@ -802,12 +842,34 @@ struct FreeformVectorOverlay: View {
                     let c2 = CGPoint(x: e.x - (e.x - c1.x) * 0.35, y: e.y - (e.y - c1.y) * 0.35)
                     var p = Path()
                     p.move(to: s)
-                    p.addCurve(to: e, control1: c1, control2: c2)
+                    let tangentSrc: CGPoint
+                    switch pendingConnectorStyle {
+                    case .curved:
+                        p.addCurve(to: e, control1: c1, control2: c2)
+                        tangentSrc = c2
+                    case .elbow:
+                        let midX = (s.x + e.x) * 0.5
+                        p.addLine(to: CGPoint(x: midX, y: s.y))
+                        p.addLine(to: CGPoint(x: midX, y: e.y))
+                        p.addLine(to: e)
+                        tangentSrc = CGPoint(x: midX, y: e.y)
+                    case .straight:
+                        p.addLine(to: e)
+                        tangentSrc = s
+                    }
                     context.stroke(
                         p,
-                        with: .color(Color.accentColor.opacity(0.85)),
-                        style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [5, 4])
+                        with: .color(Color.accentColor.opacity(0.88)),
+                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: pendingConnectorDashed ? [6, 4] : [])
                     )
+                    let angle = atan2(e.y - tangentSrc.y, e.x - tangentSrc.x)
+                    let arrowLen: CGFloat = 9
+                    let spread: CGFloat = .pi / 6.5
+                    var head = Path()
+                    head.move(to: CGPoint(x: e.x - arrowLen * cos(angle - spread), y: e.y - arrowLen * sin(angle - spread)))
+                    head.addLine(to: e)
+                    head.addLine(to: CGPoint(x: e.x - arrowLen * cos(angle + spread), y: e.y - arrowLen * sin(angle + spread)))
+                    context.stroke(head, with: .color(Color.accentColor.opacity(0.88)), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
                 }
 
                 // 3. Ink strokes (zero per-frame array allocations: streams directly into Path)
@@ -953,7 +1015,9 @@ struct FreeformConnectorLabelsLayer: View {
     ) -> some View {
         let isSel = selectedConnectorID == connector.id
         let hasLabel = !(connector.label ?? "").isEmpty
-        if !erasedConnectors.contains(connector.id),
+        let hiddenByFarLOD = camera.lodTier == .far && !isSel && activeTool != .connector
+        if !hiddenByFarLOD,
+           !erasedConnectors.contains(connector.id),
            (hasLabel || isSel || activeTool == .connector),
            let fromNode = nodesByID[connector.fromNodeID],
            let toNode = nodesByID[connector.toNodeID] {
@@ -982,7 +1046,7 @@ struct FreeformConnectorLabelsLayer: View {
                 } label: {
                     if let label = connector.label, !label.isEmpty {
                         Text(label)
-                            .font(.system(size: max(9, 11 * min(1.2, zoom)), weight: .medium))
+                            .font(CanvasSurface.text(.caption, weight: .medium))
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
@@ -997,13 +1061,13 @@ struct FreeformConnectorLabelsLayer: View {
                     } else {
                         Circle()
                             .fill(CanvasSurface.elevated(for: colorScheme))
-                            .frame(width: 14, height: 14)
+                            .frame(width: 18, height: 18)
                             .overlay(
                                 Image(systemName: "tag")
-                                    .font(.system(size: 7))
-                                    .foregroundStyle(.secondary)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(isSel ? Color.accentColor : .secondary)
                             )
-                            .overlay(Circle().strokeBorder(Color.accentColor.opacity(0.6), lineWidth: 1))
+                            .overlay(Circle().strokeBorder(Color.accentColor.opacity(0.65), lineWidth: 1))
                     }
                 }
                 .buttonStyle(.plain)
@@ -1014,24 +1078,177 @@ struct FreeformConnectorLabelsLayer: View {
     }
 }
 
-/// Isolated marquee selection box so dragging a selection rectangle never re-evaluates MoodboardCanvasView.body.
+/// Isolated marquee selection box + screen-space candidate outlines so dragging a marquee
+/// NEVER re-evaluates MoodboardCanvasView.body or re-sorts `sortedNodes`.
 struct FreeformMarqueeOverlay: View {
+    let camera: FreeformCameraState
     let interaction: FreeformInteractionState
+    let viewportSize: CGSize
+    let nodesByID: [UUID: BoardNode]
 
     var body: some View {
         if let s = interaction.freeformMarqueeStart, let c = interaction.freeformMarqueeCurrent {
             let rect = CGRect(x: min(s.x, c.x), y: min(s.y, c.y), width: abs(c.x - s.x), height: abs(c.y - s.y))
-            if rect.width > 3 || rect.height > 3 {
-                RoundedRectangle(cornerRadius: CanvasSurface.Radius.xs, style: .continuous)
-                    .fill(Color.accentColor.opacity(0.11))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: CanvasSurface.Radius.xs, style: .continuous)
-                            .strokeBorder(Color.accentColor.opacity(0.68), lineWidth: 1)
-                    )
-                    .frame(width: rect.width, height: rect.height)
-                    .position(x: rect.midX, y: rect.midY)
-                    .allowsHitTesting(false)
+            ZStack {
+                if !interaction.marqueeCandidateIDs.isEmpty {
+                    let zoom = camera.zoom
+                    ForEach(Array(interaction.marqueeCandidateIDs), id: \.self) { id in
+                        if let node = nodesByID[id] {
+                            let screenCenter = camera.worldToScreen(CGPoint(x: node.frame.midX, y: node.frame.midY), viewportSize: viewportSize)
+                            let w = max(12, CGFloat(node.frame.width) * zoom)
+                            let h = max(12, CGFloat(node.frame.height) * zoom)
+                            RoundedRectangle(cornerRadius: max(4, CanvasSurface.Radius.cardOuter * min(1, zoom)), style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.75)
+                                .frame(width: w, height: h)
+                                .rotationEffect(.degrees(node.rotationDegrees))
+                                .position(screenCenter)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                }
+                if rect.width > 3 || rect.height > 3 {
+                    RoundedRectangle(cornerRadius: CanvasSurface.Radius.xs, style: .continuous)
+                        .fill(Color.accentColor.opacity(0.11))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: CanvasSurface.Radius.xs, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.68), lineWidth: 1)
+                        )
+                        .frame(width: rect.width, height: rect.height)
+                        .position(x: rect.midX, y: rect.midY)
+                        .allowsHitTesting(false)
+                }
             }
+        }
+    }
+}
+
+/// Unified screen-space bounding box for multi-select (`>= 2` nodes) with proportional similarity
+/// corner handles (hold ⌥ to scale around center; default anchors opposite corner).
+struct FreeformMultiSelectionBoxOverlay: View {
+    let camera: FreeformCameraState
+    let interaction: FreeformInteractionState
+    let viewportSize: CGSize
+    let selectedNodes: [BoardNode]
+    let selectedNodeIDs: Set<UUID>
+    let allNodes: [BoardNode]
+    let onCommitGroupScale: (Double, BoardPoint) -> Void
+
+    var body: some View {
+        let liveSelected: [BoardNode] = selectedNodes.map { node in
+            var copy = node
+            copy.frame = interaction.effectiveFrame(for: node, selectedNodeIDs: selectedNodeIDs)
+            copy.rotationDegrees = interaction.effectiveRotation(for: node)
+            return copy
+        }
+        let hasUnlocked = selectedNodes.contains { !$0.isLocked }
+        if let union = BoardGeometry.unionBoundingBox(of: liveSelected) {
+            let zoom = camera.zoom
+            let screenCenter = camera.worldToScreen(CGPoint(x: union.midX, y: union.midY), viewportSize: viewportSize)
+            let screenW = max(24, CGFloat(union.width) * zoom)
+            let screenH = max(24, CGFloat(union.height) * zoom)
+
+            ZStack {
+                // Constant-width screen-space bounding outline
+                RoundedRectangle(cornerRadius: CanvasSurface.Radius.xs, style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(0.9), lineWidth: 1.5)
+                    .frame(width: screenW, height: screenH)
+                    .allowsHitTesting(false)
+
+                if hasUnlocked && !interaction.isActivelyInteracting || interaction.isGroupScaling {
+                    ForEach(MoodboardResizeCorner.allCases, id: \.self) { corner in
+                        let isActive = interaction.isGroupScaling && interaction.groupScaleCorner == corner
+                        ZStack {
+                            Circle()
+                                .fill(isActive ? Color.accentColor : Color.white)
+                                .frame(width: isActive ? 12 : 10, height: isActive ? 12 : 10)
+                                .overlay(Circle().strokeBorder(Color.accentColor, lineWidth: 1.75))
+                                .shadow(color: .black.opacity(0.22), radius: 3, y: 1)
+                        }
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                        .overlay(alignment: .bottom) {
+                            if isActive {
+                                Text("\(Int(union.width.rounded())) × \(Int(union.height.rounded()))")
+                                    .font(CanvasSurface.text(.caption, weight: .semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(Color.black.opacity(0.76), in: Capsule(style: .continuous))
+                                    .offset(y: 26)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .offset(
+                            x: CGFloat(corner.signX) * screenW * 0.5,
+                            y: CGFloat(corner.signY) * screenH * 0.5
+                        )
+                        .highPriorityGesture(
+                            DragGesture(minimumDistance: 1, coordinateSpace: .named("charkle-freeform-stage"))
+                                .onChanged { value in
+                                    if !interaction.isGroupScaling {
+                                        guard let startBounds = BoardGeometry.unionBoundingBox(of: selectedNodes) else { return }
+                                        var members = Set(selectedNodes.filter { !$0.isLocked }.map(\.id))
+                                        for node in selectedNodes where !node.isLocked {
+                                            if case .groupFrame = node.kind {
+                                                members.formUnion(BoardGeometry.groupMembers(for: node, in: allNodes, includeLocked: false))
+                                            }
+                                        }
+                                        interaction.isGroupScaling = true
+                                        interaction.groupScaleCorner = corner
+                                        interaction.groupScaleStartBounds = startBounds
+                                        interaction.groupScaleMemberIDs = members
+                                    }
+                                    guard let start = interaction.groupScaleStartBounds else { return }
+                                    let optionCenter = NSEvent.modifierFlags.contains(.option)
+                                    let anchor: BoardPoint
+                                    if optionCenter {
+                                        anchor = BoardPoint(x: start.midX, y: start.midY)
+                                    } else {
+                                        anchor = BoardPoint(
+                                            x: corner.signX > 0 ? start.minX : start.maxX,
+                                            y: corner.signY > 0 ? start.minY : start.maxY
+                                        )
+                                    }
+                                    let startCorner = BoardPoint(
+                                        x: corner.signX > 0 ? start.maxX : start.minX,
+                                        y: corner.signY > 0 ? start.maxY : start.minY
+                                    )
+                                    let cursorWorld = camera.screenToWorld(value.location, viewportSize: viewportSize)
+                                    let baseDX = startCorner.x - anchor.x
+                                    let baseDY = startCorner.y - anchor.y
+                                    let curDX = Double(cursorWorld.x) - anchor.x
+                                    let curDY = Double(cursorWorld.y) - anchor.y
+                                    let denom = baseDX * baseDX + baseDY * baseDY
+                                    let rawFactor = denom > 1e-6 ? ((curDX * baseDX + curDY * baseDY) / denom) : 1.0
+
+                                    // Uniform minimum factor across all scaling members
+                                    var minFactor = 0.05
+                                    for node in allNodes where interaction.groupScaleMemberIDs.contains(node.id) {
+                                        let req = max(24.0 / max(1, node.frame.width), 24.0 / max(1, node.frame.height))
+                                        if req > minFactor { minFactor = req }
+                                    }
+                                    interaction.groupScaleAnchor = anchor
+                                    interaction.groupScaleFactor = max(minFactor, min(12.0, rawFactor))
+                                }
+                                .onEnded { _ in
+                                    let factor = interaction.groupScaleFactor
+                                    let anchor = interaction.groupScaleAnchor
+                                    interaction.isGroupScaling = false
+                                    interaction.groupScaleCorner = nil
+                                    interaction.groupScaleStartBounds = nil
+                                    interaction.groupScaleMemberIDs = []
+                                    interaction.groupScaleFactor = 1.0
+                                    if abs(factor - 1.0) > 1e-4 {
+                                        onCommitGroupScale(factor, anchor)
+                                    }
+                                }
+                        )
+                        .charkleTooltip("等比缩放选区（按住 ⌥ 居中）", group: "moodboard-handles", edge: .top)
+                    }
+                }
+            }
+            .position(screenCenter)
         }
     }
 }
@@ -1054,63 +1271,81 @@ struct FreeformZoomControlsPill: View {
     let camera: FreeformCameraState
     let reduceMotion: Bool
     var compact: Bool = false
+    let showDotGrid: Bool
+    let hasSelection: Bool
     let onZoomStep: (CGFloat) -> Void
-    let onResetZoom: () -> Void
+    let onSetZoomPreset: (CGFloat) -> Void
     let onFitBoard: () -> Void
+    let onFitSelection: () -> Void
+    let onToggleDotGrid: () -> Void
 
     var body: some View {
-        let btnSide: CGFloat = compact ? 22 : 24
+        let btnSide: CGFloat = compact ? 24 : 26
+        let fixedWidth = compact ? MoodboardHUDMetrics.zoomPillCompactWidth : MoodboardHUDMetrics.zoomPillFullWidth
         HStack(spacing: compact ? 2 : 4) {
             Button {
-                onZoomStep(0.82)
+                onZoomStep(0.80)
             } label: {
                 Image(systemName: "minus")
-                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                    .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("缩小")
-            .charkleTooltip("缩小", group: "moodboard-dock", edge: .top)
+            .charkleTooltip("缩小", shortcut: "⌘-", group: "moodboard-dock", edge: .top)
 
-            Button {
-                onResetZoom()
+            Menu {
+                Button("25%") { onSetZoomPreset(0.25) }
+                Button("50%") { onSetZoomPreset(0.50) }
+                Button("100%（实际大小）") { onSetZoomPreset(1.0) }
+                Button("200%") { onSetZoomPreset(2.0) }
+                Divider()
+                Button("适合全部内容（⇧1）") { onFitBoard() }
+                Button("适合选中内容（⇧2）") { onFitSelection() }
+                    .disabled(!hasSelection)
+                Divider()
+                Toggle("显示网格点阵", isOn: Binding(get: { showDotGrid }, set: { _ in onToggleDotGrid() }))
             } label: {
                 Text("\(Int((camera.zoom * 100).rounded()))%")
                     .font(CanvasSurface.text(.caption, weight: .semibold))
                     .monospacedDigit()
-                    .frame(minWidth: compact ? 36 : 42)
+                    .frame(minWidth: compact ? 38 : 44)
             }
+            .menuStyle(.button)
             .buttonStyle(.plain)
-            .charkleTooltip("重置缩放", group: "moodboard-dock", edge: .top)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("缩放预设与网格")
+            .charkleTooltip("缩放比例与网格", shortcut: "⌘0", group: "moodboard-dock", edge: .top)
 
             Button {
-                onZoomStep(1.22)
+                onZoomStep(1.25)
             } label: {
                 Image(systemName: "plus")
-                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                    .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("放大")
-            .charkleTooltip("放大", group: "moodboard-dock", edge: .top)
+            .charkleTooltip("放大", shortcut: "⌘+", group: "moodboard-dock", edge: .top)
 
             Rectangle()
                 .fill(CanvasSurface.hairline(for: colorScheme))
-                .frame(width: 1, height: compact ? 12 : 14)
+                .frame(width: CanvasSurface.hairlineWidth, height: compact ? 12 : 14)
 
             Button {
                 onFitBoard()
             } label: {
                 Image(systemName: "arrow.up.left.and.down.right.magnifyingglass")
-                    .font(.system(size: compact ? 10 : 11, weight: .semibold))
+                    .font(.system(size: compact ? 10.5 : 11, weight: .semibold))
                     .frame(width: btnSide, height: btnSide)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("适合画布")
-            .charkleTooltip("适合画布", group: "moodboard-dock", edge: .top)
+            .charkleTooltip("适合全部内容", shortcut: "⇧1", group: "moodboard-dock", edge: .top)
         }
         .padding(.horizontal, compact ? 6 : 8)
-        .padding(.vertical, compact ? 4 : 5)
+        .padding(.vertical, 4)
+        .frame(width: fixedWidth)
         .canvasLiquidGlass(in: Capsule(style: .continuous))
     }
 }

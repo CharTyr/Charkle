@@ -9,6 +9,8 @@ extension MoodboardCanvasView {
     @ViewBuilder
     func renderNodeBody(node: BoardNode, isAutoMode: Bool, groupChildCounts: [UUID: Int]) -> some View {
         let isSelected = selectedNodeIDs.contains(node.id)
+        let lod = camera.lodTier
+        let targetIDs = effectiveNodeIDs(including: node.id)
         switch node.kind {
         case .assetRef(let assetID, _, _, _):
             BoardAssetNodeView(
@@ -17,10 +19,10 @@ extension MoodboardCanvasView {
                 loader: loader,
                 isSelected: isSelected,
                 isSwapTarget: swappingNodeID == node.id,
-                isAutoEditorial: isAutoMode,
                 isHoverSuspended: isAnyLocalModalPresented,
+                lodTier: lod,
+                hoverState: hoverState,
                 heroNamespace: heroNamespace,
-                onToggleHero: { toggleHeroWeight(nodeID: node.id) },
                 onTriggerSwap: { callbacks.onSelectSwapTarget(swappingNodeID == node.id ? nil : node.id) },
                 onOpenQuickLook: {
                     if let asset = assetsByID[assetID] {
@@ -42,18 +44,27 @@ extension MoodboardCanvasView {
                     callbacks.onOpenWithDefaultApp(effectiveAssetIDs(including: node.id, fallbackAssetID: assetID))
                 },
                 onCopy: {
-                    callbacks.onCopyAssets(effectiveAssetIDs(including: node.id, fallbackAssetID: assetID))
+                    _ = copySelectedNodes(ids: targetIDs)
                 },
                 onCut: {
-                    cutBoardNodes(effectiveNodeIDs(including: node.id))
+                    cutBoardNodes(targetIDs)
                 },
                 onPaste: {
-                    callbacks.onPasteIntoBoard(defaultPasteLocation(), nil)
+                    pasteIntoBoard(at: lastContextMenuWorldPoint ?? defaultPasteLocation(), importMode: nil)
                 },
-                onRotateBy: { delta in rotateNodes([node.id], by: delta) },
-                onResetRotation: { resetRotation(for: [node.id]) },
-                onFlipHorizontal: { flipNodes([node.id], horizontal: true) },
-                onFlipVertical: { flipNodes([node.id], horizontal: false) },
+                onDuplicate: {
+                    _ = duplicateSelection(ids: targetIDs)
+                },
+                onGroupSelection: {
+                    _ = groupSelection(ids: targetIDs)
+                },
+                onMoveLayer: { move in
+                    _ = moveSelectionLayer(move, ids: targetIDs)
+                },
+                onRotateBy: { delta in rotateNodes(targetIDs, by: delta) },
+                onResetRotation: { resetRotation(for: targetIDs) },
+                onFlipHorizontal: { flipNodes(targetIDs, horizontal: true) },
+                onFlipVertical: { flipNodes(targetIDs, horizontal: false) },
                 onSmartFocusSubject: {
                     callbacks.onSmartFocusNode(node.id, assetID, nil)
                 },
@@ -87,10 +98,32 @@ extension MoodboardCanvasView {
                 style: style,
                 fontSize: fontSize,
                 isSelected: isSelected,
+                isBeingEdited: editingNoteID == node.id,
                 isHoverSuspended: isAnyLocalModalPresented,
-                onUpdate: { newTitle, newText, newStyle, newFontSize in
-                    updateNote(boardID: expectedBoardID, nodeID: node.id, title: newTitle, text: newText, style: newStyle, fontSize: newFontSize)
+                lodTier: lod,
+                hoverState: hoverState,
+                onBeginEditing: {
+                    selectedNodeIDs = [node.id]
+                    selectedConnectorID = nil
+                    editingNoteID = node.id
+                    isNewlyCreatedEditingNote = false
                 },
+                onUpdateStyle: { newStyle, newFontSize in
+                    updateNote(
+                        boardID: expectedBoardID,
+                        nodeID: node.id,
+                        title: title,
+                        text: text,
+                        style: newStyle,
+                        fontSize: newFontSize,
+                        actionName: "更改便签样式"
+                    )
+                },
+                onCopy: { _ = copySelectedNodes(ids: targetIDs) },
+                onCut: { cutBoardNodes(targetIDs) },
+                onDuplicate: { _ = duplicateSelection(ids: targetIDs) },
+                onMoveLayer: { move in _ = moveSelectionLayer(move, ids: targetIDs) },
+                onToggleLock: { toggleLock(nodeID: node.id) },
                 onDelete: { removeNode(id: node.id) }
             )
         case .groupFrame(let title, let tint):
@@ -100,111 +133,121 @@ extension MoodboardCanvasView {
                 title: title,
                 tint: tint,
                 itemCount: enclosedCount,
+                isLocked: node.isLocked,
                 isSelected: isSelected,
                 isHoverSuspended: isAnyLocalModalPresented,
+                lodTier: lod,
+                hoverState: hoverState,
                 onUpdate: { newTitle, newTint in
                     updateGroupFrame(boardID: expectedBoardID, nodeID: node.id, title: newTitle, tint: newTint)
                 },
                 onReflowInside: {
                     reflowGroupFrameNow(nodeID: node.id)
                 },
-                onDelete: { removeNode(id: node.id) }
+                onCopy: { _ = copySelectedNodes(ids: targetIDs) },
+                onDuplicate: { _ = duplicateSelection(ids: targetIDs) },
+                onMoveLayer: { move in _ = moveSelectionLayer(move, ids: targetIDs) },
+                onToggleLock: { toggleLock(nodeID: node.id) },
+                onUngroup: { _ = ungroupSelection(ids: [node.id]) }
             )
         case .paletteStrip(let colors, let autoSync):
             BoardPaletteStripNodeView(
+                nodeWidth: node.frame.width,
                 colors: autoSync && !document.extractedPalette.isEmpty ? document.extractedPalette : colors,
                 autoSync: autoSync,
+                isLocked: node.isLocked,
                 isSelected: isSelected,
+                lodTier: lod,
                 onCopyHex: callbacks.onCopyColorHex,
                 onSearchColor: callbacks.onSearchByColorHex,
                 onToggleAutoSync: { togglePaletteAutoSync(nodeID: node.id) },
+                onCopy: { _ = copySelectedNodes(ids: targetIDs) },
+                onDuplicate: { _ = duplicateSelection(ids: targetIDs) },
+                onMoveLayer: { move in _ = moveSelectionLayer(move, ids: targetIDs) },
+                onToggleLock: { toggleLock(nodeID: node.id) },
                 onDelete: { removeNode(id: node.id) }
             )
         }
     }
 
-    // MARK: - Floating Liquid Glass Bottom Tool Dock (Responsive Adaptive Tiers)
-
-    var dockLayoutTier: MoodboardDockLayoutTier {
-        MoodboardDockLayoutTier.resolve(forWidth: viewportSize.width)
-    }
-
-    var shouldInlineToolOptions: Bool {
-        dockLayoutTier == .wide && viewportSize.width >= 960
-    }
+    // MARK: - Floating Liquid Glass Bottom Tool Dock (Width-Negotiated via MoodboardHUDLayout)
 
     @ViewBuilder
-    var adaptiveBottomDockAndZoomRow: some View {
-        let tier = dockLayoutTier
+    func adaptiveBottomDockAndZoomRow(layout: MoodboardHUDLayout) -> some View {
+        let isCompactDock = layout.dockStyle == .compact
+        let isCompactZoom = layout.zoomPillStyle == .compact
         let zoomPill = FreeformZoomControlsPill(
             camera: camera,
             reduceMotion: reduceMotion,
-            compact: tier != .wide,
+            compact: isCompactZoom,
+            showDotGrid: showDotGrid,
+            hasSelection: !selectedNodeIDs.isEmpty,
             onZoomStep: { factor in
                 applyZoom(factor: factor, anchorScreenPoint: CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5))
                 persistCameraViewport()
             },
-            onResetZoom: {
-                withAnimation(CanvasMotion.accessible(CanvasMotion.uiSpring, reduced: reduceMotion)) {
-                    camera.setZoom(1.0)
-                }
-                persistCameraViewport()
+            onSetZoomPreset: { preset in
+                setZoomPreset(preset)
             },
             onFitBoard: {
                 fitBoardToScreen()
+            },
+            onFitSelection: {
+                fitSelectionToScreen()
+            },
+            onToggleDotGrid: {
+                showDotGrid.toggle()
             }
         )
 
-        switch tier {
-        case .wide:
-            ZStack {
-                floatingToolDock(
-                    compact: false,
-                    showExportLabel: true,
-                    includeInlineOptions: shouldInlineToolOptions
-                )
-                HStack {
-                    Spacer(minLength: 0)
-                    zoomPill
-                }
-            }
-            .frame(maxWidth: .infinity)
-
-        case .medium:
-            HStack(spacing: 10) {
-                Spacer(minLength: 0)
-                floatingToolDock(
-                    compact: viewportSize.width < 680,
-                    showExportLabel: viewportSize.width >= 700,
-                    includeInlineOptions: false
-                )
-                Spacer(minLength: 6)
-                zoomPill
-            }
-            .frame(maxWidth: .infinity)
-
-        case .compact:
-            VStack(spacing: 8) {
-                HStack {
-                    Spacer(minLength: 0)
-                    zoomPill
-                }
-                let dockView = floatingToolDock(
-                    compact: true,
-                    showExportLabel: false,
-                    includeInlineOptions: false
-                )
-                if viewportSize.width < 430 {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        dockView
-                            .padding(.horizontal, 2)
+        CanvasGlassContainer(spacing: isCompactDock ? 6 : 10) {
+            if layout.stackZoomAboveDock {
+                VStack(spacing: MoodboardHUDMetrics.interSlotGap) {
+                    HStack {
+                        Spacer(minLength: 0)
+                        zoomPill
                     }
-                    .frame(maxWidth: max(220, viewportSize.width - 28))
-                } else {
-                    dockView
+                    let dockView = floatingToolDock(
+                        compact: true,
+                        showExportLabel: false,
+                        includeInlineOptions: false
+                    )
+                    if layout.dockNeedsHorizontalScroll {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            dockView.padding(.horizontal, 2)
+                        }
+                        .frame(maxWidth: max(220, viewportSize.width - MoodboardHUDMetrics.horizontalMargin * 2))
+                    } else {
+                        dockView
+                    }
                 }
+                .frame(maxWidth: .infinity)
+            } else if layout.centerDockHorizontally {
+                ZStack {
+                    floatingToolDock(
+                        compact: isCompactDock,
+                        showExportLabel: layout.showsExportLabel,
+                        includeInlineOptions: layout.inlineToolOptions
+                    )
+                    HStack {
+                        Spacer(minLength: 0)
+                        zoomPill
+                    }
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                HStack(spacing: MoodboardHUDMetrics.interSlotGap) {
+                    Spacer(minLength: 0)
+                    floatingToolDock(
+                        compact: isCompactDock,
+                        showExportLabel: layout.showsExportLabel,
+                        includeInlineOptions: layout.inlineToolOptions
+                    )
+                    Spacer(minLength: MoodboardHUDMetrics.interSlotGap)
+                    zoomPill
+                }
+                .frame(maxWidth: .infinity)
             }
-            .frame(maxWidth: .infinity)
         }
     }
 
@@ -223,20 +266,24 @@ extension MoodboardCanvasView {
 
     @ViewBuilder
     var penToolOptionsContent: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             ForEach(Self.calmInkSwatches, id: \.hex) { swatch in
                 Button {
                     inkColorHex = swatch.hex
                 } label: {
-                    Circle()
-                        .fill(Color(charkleHex: swatch.hex))
-                        .frame(width: 14, height: 14)
-                        .overlay(
-                            Circle().strokeBorder(
-                                inkColorHex == swatch.hex ? Color.accentColor : Color.white.opacity(0.45),
-                                lineWidth: inkColorHex == swatch.hex ? 2 : CanvasSurface.hairlineWidth
+                    ZStack {
+                        Circle()
+                            .fill(Color(charkleHex: swatch.hex))
+                            .frame(width: 12, height: 12)
+                            .overlay(
+                                Circle().strokeBorder(
+                                    inkColorHex == swatch.hex ? Color.accentColor : Color.white.opacity(0.45),
+                                    lineWidth: inkColorHex == swatch.hex ? 1.8 : CanvasSurface.hairlineWidth
+                                )
                             )
-                        )
+                    }
+                    .frame(width: 18, height: 18)
+                    .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(swatch.name)
@@ -248,7 +295,7 @@ extension MoodboardCanvasView {
                 Text("粗").tag(6.5)
             }
             .pickerStyle(.segmented)
-            .frame(width: 84)
+            .frame(width: 76)
         }
     }
 
@@ -261,7 +308,7 @@ extension MoodboardCanvasView {
                 Text("直线").tag(ConnectorStyle.straight)
             }
             .pickerStyle(.segmented)
-            .frame(width: 120)
+            .frame(width: 114)
 
             Button {
                 connectorDashed.toggle()
@@ -286,7 +333,7 @@ extension MoodboardCanvasView {
         showExportLabel: Bool,
         includeInlineOptions: Bool
     ) -> some View {
-        let itemSpacing: CGFloat = compact ? 4 : 8
+        let itemSpacing: CGFloat = compact ? 3 : 5
         let toolSide: CGFloat = compact ? 26 : 30
         let actionSide: CGFloat = compact ? 25 : 28
         let iconSize: CGFloat = compact ? 12 : 13
@@ -294,8 +341,7 @@ extension MoodboardCanvasView {
         let dockRadius: CGFloat = compact ? CanvasSurface.Radius.popoverOuter : CanvasSurface.Radius.dockOuter
         let dockItemRadius = CanvasSurface.Radius.concentricInner(outer: dockRadius, padding: dockPadding)
 
-        return CanvasGlassContainer(spacing: compact ? 6 : 10) {
-            HStack(spacing: itemSpacing) {
+        return HStack(spacing: itemSpacing) {
                 // Freeform Tool Buttons
                 ForEach(MoodboardTool.allCases, id: \.self) { tool in
                     let active = activeTool == tool
@@ -429,7 +475,6 @@ extension MoodboardCanvasView {
             }
             .padding(dockPadding)
             .canvasLiquidGlass(in: RoundedRectangle(cornerRadius: dockRadius, style: .continuous))
-        }
     }
 
     func dockIconButton(
@@ -458,64 +503,113 @@ extension MoodboardCanvasView {
     var dockDivider: some View {
         Rectangle()
             .fill(CanvasSurface.hairline(for: colorScheme))
-            .frame(width: 1, height: 18)
+            .frame(width: CanvasSurface.hairlineWidth, height: 18)
     }
 
+    /// Quiet studio Miniature UI Vignette empty state (`DESIGN.md §5.2`) — calm paper silhouette + quick start actions.
     var emptyBoardPlaceholder: some View {
-        VStack(spacing: 10) {
-            Image(systemName: "rectangle.3.group.bubble")
-                .font(.system(size: 32, weight: .light))
-                .foregroundStyle(.secondary.opacity(0.6))
-            Text("拖入图片开始排版")
-                .font(CanvasSurface.text(.body, weight: .medium))
-                .foregroundStyle(.secondary)
-        }
-        .multilineTextAlignment(.center)
-        .padding(32)
-    }
+        let cardFill = CanvasSurface.elevated(for: colorScheme)
+        let cardStroke = CanvasSurface.hairline(for: colorScheme)
+        let toneA = colorScheme == .dark ? Color.white.opacity(0.09) : Color.black.opacity(0.06)
+        let toneB = colorScheme == .dark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)
 
-    var connectorLabelEditorPopover: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("连线样式")
-                .font(CanvasSurface.text(.caption, weight: .semibold))
-            TextField("标签文字", text: $connectorLabelDraft)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 240)
-            Picker("线型", selection: $connectorStyleDraft) {
-                Text("曲线").tag(ConnectorStyle.curved)
-                Text("折线").tag(ConnectorStyle.elbow)
-                Text("直线").tag(ConnectorStyle.straight)
+        return VStack(spacing: 16) {
+            ZStack {
+                // Layered miniature studio table composition (160×120)
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(cardFill)
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(cardStroke, lineWidth: CanvasSurface.hairlineWidth))
+                    .frame(width: 74, height: 88)
+                    .overlay(
+                        VStack(spacing: 5) {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(toneA)
+                                .frame(height: 54)
+                            HStack(spacing: 4) {
+                                Circle().fill(Color.accentColor.opacity(0.55)).frame(width: 7, height: 7)
+                                Capsule().fill(toneA).frame(height: 5)
+                            }
+                        }
+                        .padding(7)
+                    )
+                    .rotationEffect(.degrees(-5))
+                    .offset(x: -36, y: 4)
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.06), radius: 6, y: 3)
+
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(cardFill)
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(cardStroke, lineWidth: CanvasSurface.hairlineWidth))
+                    .frame(width: 82, height: 64)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(toneB)
+                            .padding(7)
+                    )
+                    .rotationEffect(.degrees(4))
+                    .offset(x: 34, y: -14)
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.06), radius: 6, y: 3)
+
+                // Warm note swatch chip
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(NoteStylePalette.colors(for: .warm).background.opacity(colorScheme == .dark ? 0.88 : 1.0))
+                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(NoteStylePalette.colors(for: .warm).border, lineWidth: CanvasSurface.hairlineWidth))
+                    .frame(width: 58, height: 42)
+                    .overlay(
+                        VStack(alignment: .leading, spacing: 4) {
+                            Capsule().fill(Color(charkleHex: "#392F22").opacity(0.32)).frame(width: 28, height: 3)
+                            Capsule().fill(Color(charkleHex: "#392F22").opacity(0.18)).frame(width: 38, height: 3)
+                            Capsule().fill(Color(charkleHex: "#392F22").opacity(0.14)).frame(width: 22, height: 3)
+                        }
+                        .padding(8),
+                        alignment: .topLeading
+                    )
+                    .rotationEffect(.degrees(2))
+                    .offset(x: 24, y: 32)
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.24 : 0.07), radius: 5, y: 2)
             }
-            .pickerStyle(.segmented)
-            Toggle("虚线", isOn: $connectorDashedDraft)
-                .font(CanvasSurface.text(.caption))
-            HStack {
-                Button("删除连线", role: .destructive) {
-                    if let id = editingConnectorLabelID {
-                        var nextDoc = document
-                        nextDoc.connectors.removeAll { $0.id == id }
-                        if selectedConnectorID == id { selectedConnectorID = nil }
-                        callbacks.onCommitDocument(nextDoc)
-                    }
-                    editingConnectorLabelID = nil
+            .frame(width: 160, height: 120)
+            .allowsHitTesting(false)
+
+            VStack(spacing: 5) {
+                Text("拖入几张触动你的画面，或按 ⌘V 直接粘贴")
+                    .font(CanvasSurface.text(.body, weight: .medium))
+                    .foregroundStyle(.primary.opacity(0.76))
+                Text("支持从素材库拖放、粘贴截图，或先写下一张灵感便签")
+                    .font(CanvasSurface.text(.caption))
+                    .foregroundStyle(.secondary.opacity(0.85))
+            }
+            .multilineTextAlignment(.center)
+            .allowsHitTesting(false)
+
+            HStack(spacing: 8) {
+                Button {
+                    pasteIntoBoard(at: BoardPoint(camera.center), importMode: nil)
+                } label: {
+                    Label("粘贴剪贴板", systemImage: "doc.on.clipboard")
+                        .font(CanvasSurface.text(.caption, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(cardFill, in: Capsule(style: .continuous))
+                        .overlay(Capsule(style: .continuous).strokeBorder(cardStroke, lineWidth: CanvasSurface.hairlineWidth))
                 }
-                Spacer()
-                Button("保存") {
-                    if let id = editingConnectorLabelID,
-                       let idx = document.connectors.firstIndex(where: { $0.id == id }) {
-                        var nextDoc = document
-                        let trimmed = connectorLabelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        nextDoc.connectors[idx].label = trimmed.isEmpty ? nil : trimmed
-                        nextDoc.connectors[idx].style = connectorStyleDraft
-                        nextDoc.connectors[idx].dashed = connectorDashedDraft
-                        nextDoc.connectors[idx].updatedAt = Date()
-                        callbacks.onCommitDocument(nextDoc)
-                    }
-                    editingConnectorLabelID = nil
+                .buttonStyle(.plain)
+
+                Button {
+                    addNoteNode(at: BoardPoint(camera.center))
+                } label: {
+                    Label("新建便签", systemImage: "note.text.badge.plus")
+                        .font(CanvasSurface.text(.caption, weight: .medium))
+                        .foregroundStyle(.primary.opacity(0.86))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(cardFill, in: Capsule(style: .continuous))
+                        .overlay(Capsule(style: .continuous).strokeBorder(cardStroke, lineWidth: CanvasSurface.hairlineWidth))
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.plain)
             }
         }
-        .padding(14)
+        .padding(24)
+        .fixedSize()
     }
 }

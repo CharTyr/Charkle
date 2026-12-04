@@ -40,6 +40,7 @@ extension MoodboardCanvasView {
                             interaction.freeformMarqueeBaseSelection = (mods.contains(.shift) || mods.contains(.command))
                                 ? selectedNodeIDs
                                 : []
+                            interaction.marqueeCandidateIDs = interaction.freeformMarqueeBaseSelection
                         }
                         interaction.freeformMarqueeCurrent = value.location
                         if let s = interaction.freeformMarqueeStart {
@@ -51,12 +52,13 @@ extension MoodboardCanvasView {
                                 width: abs(w2.x - w1.x),
                                 height: abs(w2.y - w1.y)
                             )
-                            var nextSelection = interaction.freeformMarqueeBaseSelection
+                            var nextCandidates = interaction.freeformMarqueeBaseSelection
                             for node in document.nodes where Self.nodeIntersectsWorldBox(node, worldBox: worldBox) {
-                                nextSelection.insert(node.id)
+                                nextCandidates.insert(node.id)
                             }
-                            if nextSelection != selectedNodeIDs {
-                                selectedNodeIDs = nextSelection
+                            // Only write isolated marquee preview during 120Hz drag; commit once on mouse-up!
+                            if nextCandidates != interaction.marqueeCandidateIDs {
+                                interaction.marqueeCandidateIDs = nextCandidates
                             }
                         }
                     }
@@ -82,9 +84,21 @@ extension MoodboardCanvasView {
                     panStartCenter = nil
                     persistCameraViewport()
                 }
+                let hadMarquee = interaction.freeformMarqueeStart != nil
+                let finalMarqueeSelection = interaction.marqueeCandidateIDs
                 interaction.freeformMarqueeStart = nil
                 interaction.freeformMarqueeCurrent = nil
                 interaction.freeformMarqueeBaseSelection = []
+                interaction.marqueeCandidateIDs = []
+
+                if hadMarquee {
+                    selectedNodeIDs = finalMarqueeSelection
+                    if !finalMarqueeSelection.isEmpty {
+                        selectedConnectorID = nil
+                    }
+                    return
+                }
+
                 if activeTool == .pen && interaction.activeInkPoints.count >= 2 {
                     var nextDoc = document
                     let stroke = InkStroke(
@@ -96,7 +110,7 @@ extension MoodboardCanvasView {
                     )
                     nextDoc.inkStrokes.append(stroke)
                     interaction.activeInkPoints = []
-                    callbacks.onCommitDocument(nextDoc)
+                    commitBoard(nextDoc, actionName: "手绘批注")
                 } else if activeTool == .eraser {
                     commitPendingErasures()
                 } else {
@@ -106,15 +120,9 @@ extension MoodboardCanvasView {
                         let clickWorld = screenToWorld(value.location)
                         if (activeTool == .select || activeTool == .connector),
                            let hitConnector = hitTestConnector(at: clickWorld) {
-                            let wasAlreadySelected = selectedConnectorID == hitConnector.id
                             selectedNodeIDs.removeAll()
                             selectedConnectorID = hitConnector.id
-                            if wasAlreadySelected {
-                                connectorLabelDraft = hitConnector.label ?? ""
-                                connectorStyleDraft = hitConnector.style
-                                connectorDashedDraft = hitConnector.dashed
-                                editingConnectorLabelID = hitConnector.id
-                            }
+                            connectorLabelDraftInline = hitConnector.label ?? ""
                         } else {
                             clearCanvasSelection()
                         }
@@ -226,6 +234,7 @@ extension MoodboardCanvasView {
                 guard !node.isLocked, interaction.resizingNodeID == nil, interaction.rotatingNodeID == nil else { return }
                 if interaction.activeNodeDragID == nil {
                     interaction.activeNodeDragID = node.id
+                    interaction.isOptionDuplicating = NSEvent.modifierFlags.contains(.option)
                     if !selectedNodeIDs.contains(node.id) {
                         selectedNodeIDs = [node.id]
                     }
@@ -238,15 +247,8 @@ extension MoodboardCanvasView {
                     }
                     if !movingGroups.isEmpty {
                         var enclosed = Set<UUID>()
-                        for other in document.nodes where !other.isLocked {
-                            if case .groupFrame = other.kind { continue }
-                            let center = CGPoint(x: other.frame.midX, y: other.frame.midY)
-                            if movingGroups.contains(where: { group in
-                                other.id != group.id
-                                    && ConnectorGeometry.containsPoint(center, in: group.frame.cgRect, rotationDegrees: group.rotationDegrees)
-                            }) {
-                                enclosed.insert(other.id)
-                            }
+                        for group in movingGroups {
+                            enclosed.formUnion(BoardGeometry.groupMembers(for: group, in: document.nodes, includeLocked: false))
                         }
                         interaction.activeGroupChildIDs = enclosed
                     } else {
@@ -295,11 +297,13 @@ extension MoodboardCanvasView {
             }
             .onEnded { _ in
                 let finalDelta = interaction.activeNodeDragDelta
+                let wasOptionDuplicate = interaction.isOptionDuplicating || NSEvent.modifierFlags.contains(.option)
                 let movingSet = selectedNodeIDs.union(interaction.activeGroupChildIDs).union([node.id])
                 defer {
                     interaction.activeNodeDragID = nil
                     interaction.activeNodeDragDelta = .zero
                     interaction.activeGroupChildIDs = []
+                    interaction.isOptionDuplicating = false
                     interaction.cachedDragSnapOtherRects = []
                     interaction.snapGuidesX = []
                     interaction.snapGuidesY = []
@@ -307,13 +311,27 @@ extension MoodboardCanvasView {
                 guard !node.isLocked,
                       abs(finalDelta.width) > 0.5 || abs(finalDelta.height) > 0.5 else { return }
 
+                if wasOptionDuplicate {
+                    let offset = BoardPoint(x: Double(finalDelta.width), y: Double(finalDelta.height))
+                    let (nextDoc, createdIDs) = BoardCommands.duplicate(document, ids: selectedNodeIDs.union([node.id]), offset: offset)
+                    if !createdIDs.isEmpty {
+                        selectedNodeIDs = createdIDs
+                        selectedConnectorID = nil
+                        commitBoard(nextDoc, actionName: "拖出副本")
+                        if nextDoc.referencedAssetIDs != document.referencedAssetIDs {
+                            callbacks.onBoardContentChanged()
+                        }
+                    }
+                    return
+                }
+
                 var nextDoc = document
                 for idx in nextDoc.nodes.indices where movingSet.contains(nextDoc.nodes[idx].id) && !nextDoc.nodes[idx].isLocked {
                     nextDoc.nodes[idx].frame.x += Double(finalDelta.width)
                     nextDoc.nodes[idx].frame.y += Double(finalDelta.height)
                     nextDoc.nodes[idx].updatedAt = Date()
                 }
-                callbacks.onCommitDocument(nextDoc)
+                commitBoard(nextDoc, actionName: "移动元素")
             }
     }
 
@@ -587,7 +605,8 @@ extension MoodboardCanvasView {
                                 nextDoc.connectors.append(conn)
                                 selectedConnectorID = conn.id
                                 selectedNodeIDs.removeAll()
-                                callbacks.onCommitDocument(nextDoc)
+                                connectorLabelDraftInline = ""
+                                commitBoard(nextDoc, actionName: "添加连线")
                             }
                         }
                 )
@@ -693,7 +712,7 @@ extension MoodboardCanvasView {
         if let selConn = selectedConnectorID, erasedConnectors.contains(selConn) {
             selectedConnectorID = nil
         }
-        callbacks.onCommitDocument(nextDoc)
+        commitBoard(nextDoc, actionName: "擦除标注")
     }
 
     func computeGroupChildCounts(nodes: [BoardNode]) -> [UUID: Int] {
