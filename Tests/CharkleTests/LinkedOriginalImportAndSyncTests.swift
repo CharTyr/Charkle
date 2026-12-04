@@ -148,6 +148,24 @@ struct LinkedOriginalImportAndSyncTests {
         #expect(media.originalEntries().isEmpty)
     }
 
+    @Test("Compact drag does not export a thumbnail when the linked original is unavailable")
+    @MainActor
+    func compactDragRequiresOriginal() async throws {
+        let workspace = try BackendFixture.directory()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+        let source = workspace.appending(path: "source.png")
+        try BackendFixture.artwork("#C7933B").write(to: source)
+        let database = try LibraryDatabase()
+        let media = try MediaPipeline(directory: workspace.appending(path: "LibraryData"))
+        let engine = LiveCharkleEngine(database: database, media: media)
+        let store = LibraryStore(engine: engine)
+        let asset = try #require(await store.ingest([.linkedFileURL(source)], targetFolderID: nil, targetBoardID: nil).first)
+        #expect(store.cachedPrimaryDragFileURL(for: asset.id) != nil)
+        try FileManager.default.removeItem(at: source)
+        #expect(engine.cachedThumbnailURL(for: asset.id, tier: .grid520) != nil)
+        #expect(store.cachedPrimaryDragFileURL(for: asset.id) == nil)
+    }
+
     @Test("Local-only sync keeps linked originals in source folder; cloud sync uploads originals without leaking local path")
     func localOnlySkipsCopyWhileCloudSyncUploadsOriginal() async throws {
         let workspace = try BackendFixture.directory()

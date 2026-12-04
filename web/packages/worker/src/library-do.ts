@@ -245,6 +245,9 @@ export class CharkleLibraryDO extends DurableObject<CharkleWorkerEnv> {
 
   constructor(ctx: DurableObjectState, env: CharkleWorkerEnv) {
     super(ctx, env);
+    if (!env.CHARKLE_VAULT_KEY?.trim()) {
+      console.warn('[Charkle] CHARKLE_VAULT_KEY is not configured. Configure it as a Worker secret to protect the vault master key.');
+    }
   }
 
   private async ensureInitialized(): Promise<InitializedRuntime> {

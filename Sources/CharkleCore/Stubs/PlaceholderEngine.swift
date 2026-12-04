@@ -30,8 +30,11 @@ public actor PlaceholderCharkleEngine: CharkleEngineProtocol {
             }
         }
         var result = Array(assets.values).filter { asset in
-            if criteria.onlyTrashed { return asset.isTrashed }
-            if !criteria.includeTrashed && asset.isTrashed { return false }
+            if criteria.onlyTrashed {
+                if !asset.isTrashed { return false }
+            } else if !criteria.includeTrashed && asset.isTrashed {
+                return false
+            }
             if criteria.onlyInbox && asset.folderID != nil { return false }
             if let allowedFolderIDs {
                 guard let fid = asset.folderID, allowedFolderIDs.contains(fid) else { return false }

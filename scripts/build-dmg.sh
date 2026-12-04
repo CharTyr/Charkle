@@ -15,8 +15,16 @@ if [[ ! -d "$APP_BUNDLE" ]]; then
   exit 1
 fi
 
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist" 2>/dev/null || echo "1.6.1")"
-ARCH="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/$APP_NAME" 2>/dev/null | tr ' ' '-' || echo "arm64")"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")"
+BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")"
+EXTENSION_PLIST="$APP_BUNDLE/Contents/PlugIns/CharkleSafariExtension.appex/Contents/Info.plist"
+EXTENSION_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$EXTENSION_PLIST")"
+EXTENSION_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$EXTENSION_PLIST")"
+if [[ "$VERSION" != "$EXTENSION_VERSION" || "$BUILD" != "$EXTENSION_BUILD" ]]; then
+  echo "ERROR: App and embedded Safari extension versions or build numbers differ." >&2
+  exit 1
+fi
+ARCH="$(lipo -archs "$APP_BUNDLE/Contents/MacOS/$APP_NAME" | tr ' ' '-')"
 DMG_NAME="${APP_NAME}-${VERSION}-${ARCH}.dmg"
 FINAL_DMG="$DIST_DIR/$DMG_NAME"
 VOL_NAME="$APP_NAME $VERSION"
@@ -204,17 +212,21 @@ hdiutil detach "$MOUNT_POINT" >/dev/null
 MOUNT_POINT=""
 
 echo "==> Compressing final read-only DMG ($FINAL_DMG)..."
-rm -f "$FINAL_DMG"
-hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$FINAL_DMG" >/dev/null
+CANDIDATE="$WORK_DIR/$DMG_NAME"
+hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$CANDIDATE" >/dev/null
 
 echo "==> Verifying DMG integrity and inner code signature..."
-hdiutil verify "$FINAL_DMG" >/dev/null
+hdiutil verify "$CANDIDATE" >/dev/null
 VERIFY_MOUNT="$WORK_DIR/verify-mount"
 mkdir -p "$VERIFY_MOUNT"
-hdiutil attach "$FINAL_DMG" -readonly -nobrowse -noverify -mountpoint "$VERIFY_MOUNT" >/dev/null
-codesign -v --deep --strict "$VERIFY_MOUNT/$APP_NAME.app"
+hdiutil attach "$CANDIDATE" -readonly -nobrowse -noverify -mountpoint "$VERIFY_MOUNT" >/dev/null
+INNER_APP="$VERIFY_MOUNT/$APP_NAME.app"
+codesign -v --deep --strict "$INNER_APP/Contents/PlugIns/CharkleSafariExtension.appex"
+codesign -v --deep --strict "$INNER_APP"
 hdiutil detach "$VERIFY_MOUNT" >/dev/null
 VERIFY_MOUNT=""
 
-DMG_SIZE="$(du -h "$FINAL_DMG" | awk '{print $1}')"
-echo "==> Done: $FINAL_DMG ($DMG_SIZE)"
+DMG_BYTES="$(stat -f %z "$CANDIDATE")"
+DMG_SHA="$(shasum -a 256 "$CANDIDATE" | cut -d ' ' -f 1)"
+mv -f "$CANDIDATE" "$FINAL_DMG"
+echo "==> Done: $FINAL_DMG ($DMG_BYTES bytes, SHA-256 $DMG_SHA)"

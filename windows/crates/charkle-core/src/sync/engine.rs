@@ -2126,21 +2126,14 @@ impl DriveSyncEngine {
         transport.download_file(&remote, &staged).await?;
 
         let has_override = remote_file_id_override.is_some();
-        if has_override && !asset.content_hash.is_empty() {
-            let actual_hash = MediaPipeline::digests(&staged).map(|d| d.sha256)?;
-            if actual_hash != asset.content_hash {
-                return Err(CoreError::InvalidPayload(
-                    "副后端原件内容与素材记录不一致。".to_string(),
-                ));
-            }
-        }
+        let downloaded_hash = MediaPipeline::digests(&staged)?.sha256;
 
         self.db.install_downloaded_original_tx(
             asset_id,
             &remote,
             has_override,
             |current| self.media.cached_original(current),
-            || MediaPipeline::digests(&staged).map(|d| d.sha256),
+            || Ok(downloaded_hash),
             |current| self.media.install_original(&staged, current, true),
         )
     }

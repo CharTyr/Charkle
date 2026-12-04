@@ -16,8 +16,10 @@ jobs:
           node-version: 22
       - name: Run mechanical repository guardrails
         run: python3 scripts/lint-guardrails.py
+      - name: Test shared release verification
+        run: python3 scripts/test-release-update.py
       - name: Run Browser Extension tests
-        run: node --test Resources/BrowserExtension/tests/extension.test.mjs
+        run: node --test Resources/BrowserExtension/tests/extension.test.mjs web/packages/extension/tests/extension.test.mjs
       - name: Run Figma Plugin bridge tests
         run: node scripts/test-figma-plugin.cjs
 
@@ -29,6 +31,14 @@ jobs:
         run: python3 scripts/lint-guardrails.py
       - name: Strict zero-warning Swift build & test
         run: swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build
+
+  windows-core:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run synchronization and media regressions
+        working-directory: windows
+        run: cargo test --locked -p charkle-core --test audit_sync_and_clips_regression_tests
 
   web:
     runs-on: ubuntu-latest

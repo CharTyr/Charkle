@@ -1671,8 +1671,7 @@ public final class LibraryStore {
            let origURL = engine.cachedOriginalURL(for: asset) {
             return origURL
         }
-        return engine.cachedThumbnailURL(for: effectiveID, tier: .preview1400)
-            ?? engine.cachedThumbnailURL(for: effectiveID, tier: .grid520)
+        return nil
     }
 
     var masonryDragExport: MasonryDragExport {

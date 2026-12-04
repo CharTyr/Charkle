@@ -1,0 +1,11 @@
+{
+  "not_supported_in_web_edition": [
+    "bilibili",
+    "douyin",
+    "instagram",
+    "pixiv",
+    "video",
+    "xiaohongshu",
+    "youtube"
+  ]
+}

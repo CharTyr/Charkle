@@ -3016,16 +3016,27 @@ impl LibraryDatabase {
             if !has_override && current.drive_file_id.as_deref() != Some(remote_id) {
                 return Err(CoreError::NotFound(format_swift_uuid(&asset_id)));
             }
-            if Self::pending_content_asset_ids_conn(conn, 0, Some(asset_id))?.contains(&asset_id) {
+            let pending =
+                Self::pending_content_asset_ids_conn(conn, 0, Some(asset_id))?.contains(&asset_id);
+            if pending {
                 if let Some(cached) = check_cached(&current) {
                     return Ok(cached);
                 }
-                let actual = staged_sha256()?;
-                if actual != current.content_hash {
-                    return Err(CoreError::InvalidOperation(
-                        "待同步的原文件不可用或内容已变化。恢复原文件后请重试同步。".to_string(),
+            }
+            if (pending || !current.content_hash.is_empty())
+                && staged_sha256()? != current.content_hash
+            {
+                if has_override && !current.content_hash.is_empty() {
+                    return Err(CoreError::InvalidPayload(
+                        "副后端原件内容与素材记录不一致。".to_string(),
                     ));
                 }
+                let message = if pending {
+                    "待同步的原文件不可用或内容已变化。恢复原文件后请重试同步。"
+                } else {
+                    "原文件内容与素材记录不一致，请同步素材库后重试。"
+                };
+                return Err(CoreError::InvalidOperation(message.to_string()));
             }
             let path = install_fn(&current)?;
             current.is_local_original_cached = true;

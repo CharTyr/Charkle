@@ -929,6 +929,35 @@ async function createSqliteBackedDoState(options?: { failFirstInit?: boolean }) 
 }
 
 describe('Worker entrypoint routing & CharkleLibraryDO', () => {
+  it('warns once per Durable Object when the vault key is missing or blank', async () => {
+    const { CharkleLibraryDO } = await import('../src/library-do.js');
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const doMock = await createSqliteBackedDoState();
+    const { bucket } = createMockR2Bucket(10);
+    const env = {
+      MEDIA_BUCKET: bucket,
+      ASSETS: { fetch: async () => new Response('ok') },
+      CHARKLE_LIBRARY: {} as DurableObjectNamespace,
+    } as unknown as CharkleWorkerEnv;
+
+    try {
+      const instance = new CharkleLibraryDO(doMock.state, env);
+      expect(warning).toHaveBeenCalledTimes(1);
+      expect(warning).toHaveBeenCalledWith(expect.stringContaining('CHARKLE_VAULT_KEY'));
+      await instance.fetch(new Request('https://charkle.example.com/api/v1/health'));
+      await instance.fetch(new Request('https://charkle.example.com/api/v1/health'));
+      expect(warning).toHaveBeenCalledTimes(1);
+
+      new CharkleLibraryDO(doMock.state, { ...env, CHARKLE_VAULT_KEY: '   ' });
+      expect(warning).toHaveBeenCalledTimes(2);
+      new CharkleLibraryDO(doMock.state, { ...env, CHARKLE_VAULT_KEY: 'configured-key' });
+      expect(warning).toHaveBeenCalledTimes(2);
+    } finally {
+      warning.mockRestore();
+      doMock.close();
+    }
+  });
+
   it('routes /api and /api/* requests to CHARKLE_LIBRARY Durable Object and non-API paths to ASSETS', async () => {
     const workerModule = await import('../src/index.js');
     const handler = workerModule.default;

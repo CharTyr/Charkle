@@ -18,6 +18,91 @@ use tempfile::tempdir;
 use uuid::Uuid;
 
 #[tokio::test]
+async fn primary_original_download_rejects_mismatched_content() {
+    use charkle_core::media::MediaPipeline;
+    use charkle_core::sync::DriveSyncEngine;
+
+    let tmp = tempdir().unwrap();
+    let engine = LiveCharkleEngine::open(tmp.path().join("app")).unwrap();
+    let transport = LocalFolderTransport::new(tmp.path().join("remote"));
+    let root = transport
+        .find_or_create_folder("Mirror", DRIVE_ROOT_ID)
+        .await
+        .unwrap();
+    let remote = transport
+        .upload_data(b"WRONG", "source.png", "image/png", &root.id, None)
+        .await
+        .unwrap();
+    let mut asset = AssetRecord::new("Source", "source.png");
+    asset.content_hash = "expected-content-hash".to_string();
+    asset.drive_file_id = Some(remote.id);
+    engine.database().put_asset(&asset).unwrap();
+
+    let media = MediaPipeline::new(tmp.path().join("app")).unwrap();
+    let sync = DriveSyncEngine::new(engine.database().clone(), media);
+    let result = sync.download_original(asset.id, &transport).await;
+    assert!(
+        result.is_err(),
+        "mismatched primary original must be rejected"
+    );
+    assert!(
+        !engine
+            .database()
+            .asset(asset.id)
+            .unwrap()
+            .unwrap()
+            .is_local_original_cached
+    );
+}
+
+#[test]
+fn pending_content_without_cache_or_hash_rejects_download() {
+    use std::collections::BTreeMap;
+
+    let tmp = tempdir().unwrap();
+    let engine = LiveCharkleEngine::open(tmp.path()).unwrap();
+    let mut asset = AssetRecord::new("Source", "source.png");
+    asset.drive_file_id = Some("remote-id".to_string());
+    engine.database().put_asset(&asset).unwrap();
+    let mut fields = BTreeMap::new();
+    fields.insert("contentHash".to_string(), serde_json::to_vec("").unwrap());
+    engine
+        .database()
+        .record(
+            SyncOperationChange::Asset(AssetChanges {
+                id: asset.id,
+                fields,
+                tags_added: Vec::new(),
+                tags_removed: Vec::new(),
+                video_clip_annotations: None,
+            }),
+            true,
+        )
+        .unwrap();
+
+    let result = engine.database().install_downloaded_original_tx(
+        asset.id,
+        "remote-id",
+        false,
+        |_| None,
+        || Ok("downloaded-hash".to_string()),
+        |_| Ok(tmp.path().join("installed")),
+    );
+    assert!(matches!(
+        result,
+        Err(charkle_core::error::CoreError::InvalidOperation(_))
+    ));
+    assert!(
+        !engine
+            .database()
+            .asset(asset.id)
+            .unwrap()
+            .unwrap()
+            .is_local_original_cached
+    );
+}
+
+#[tokio::test]
 async fn p0_secondary_candidate_claiming_and_legacy_deletion_verify_content_and_target_root() {
     let root = tempdir().unwrap();
     let app_dir = root.path().join("App");
@@ -969,6 +1054,10 @@ async fn c4_persist_remote_media_and_secondary_download_preserve_concurrent_edit
         .download_original_with_override(saved.id, &transport, Some(&tampered.id))
         .await
         .expect_err("mismatched secondary original SHA-256 must be rejected");
+    assert!(matches!(
+        err,
+        charkle_core::error::CoreError::InvalidPayload(_)
+    ));
     assert!(err.to_string().contains("不一致"));
 }
 

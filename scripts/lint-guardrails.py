@@ -35,7 +35,7 @@ FORBIDDEN_TRACKED_PATTERNS = (
     re.compile(r"(^|/)\.dev\.vars(?!\.(?:example|sample|template)$)(\..+)?$", re.I),
     re.compile(r"^android/local\.properties$"),
     re.compile(r"\.(keystore|jks)$", re.I),
-    re.compile(r"^Charkle(-Light)?\.svg$"),
+    re.compile(r"^Charkle[^/]*\.svg$"),
 )
 
 # Keep /Users/ case-sensitive so URL paths like pixiv.net/users/12345 do not false-positive
@@ -116,7 +116,7 @@ def check_repo_purity(changed_only: bool) -> list[str]:
             if any(tok in p.lower() for tok in ("tests/", "__tests__", "_tests.rs")):
                 if any(tok in low for tok in ("test", "fake", "dummy", "mock", "demo", "example")):
                     continue
-            errors.append(f"[purity] Potential personal path or secret in {p}:{lineno}: {m.group(0)}")
+            errors.append(f"[purity] Potential personal path or secret in {p}:{lineno}")
     return errors
 
 
@@ -337,6 +337,35 @@ def check_companion_parity() -> list[str]:
     return errors
 
 
+SPECIAL_KIND_RX = re.compile(r"""\bkind\s*:\s*['"]([a-z][a-z0-9_-]*)['"]""")
+WEB_EXEMPTIONS = REPO_ROOT / "scripts/web-extension-source-exemptions.json"
+NON_SOURCE_KINDS = {"web", "unknown", "unsupported"}
+
+
+def check_web_extension_source_registry() -> list[str]:
+    """Every special source recognized by the shared extension must either be recognized by the
+    Web edition fork (`web/packages/extension`) or be listed as a deliberate exemption."""
+    errors: list[str] = []
+    shared = REPO_ROOT / "Resources/BrowserExtension/lib/url-detect.js"
+    web = REPO_ROOT / "web/packages/extension/lib/url-detect.js"
+    if not (shared.is_file() and web.is_file()):
+        return ["[extension-web] Both shared and Web URL detectors are required"]
+    shared_kinds = set(SPECIAL_KIND_RX.findall(shared.read_text(encoding="utf-8"))) - NON_SOURCE_KINDS
+    web_kinds = set(SPECIAL_KIND_RX.findall(web.read_text(encoding="utf-8"))) - NON_SOURCE_KINDS
+    exempt = set(json.loads(WEB_EXEMPTIONS.read_text(encoding="utf-8"))["not_supported_in_web_edition"]) \
+        if WEB_EXEMPTIONS.is_file() else set()
+    for kind in sorted(shared_kinds - web_kinds - exempt):
+        errors.append(
+            f"[extension-web] Special source '{kind}' exists in Resources/BrowserExtension but not in "
+            f"web/packages/extension; implement it there or add it to scripts/{WEB_EXEMPTIONS.name}"
+        )
+    for kind in sorted(exempt & web_kinds):
+        errors.append(f"[extension-web] '{kind}' is supported by the Web edition; remove its stale exemption")
+    for kind in sorted(exempt - shared_kinds):
+        errors.append(f"[extension-web] Exemption '{kind}' matches no shared special source; remove it")
+    return errors
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Charkle mechanical guardrail linter")
     parser.add_argument("--changed", action="store_true", help="Scope purity scan to git-changed files")
@@ -349,6 +378,7 @@ def main() -> int:
     errors.extend(check_ios_pbxproj_registration())
     errors.extend(check_rust_and_windows_invariants())
     errors.extend(check_companion_parity())
+    errors.extend(check_web_extension_source_registry())
 
     if errors:
         print(f"GUARDRAIL AUDIT FAILED ({len(errors)} violation(s)):", file=sys.stderr)
@@ -356,7 +386,7 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print("GUARDRAIL AUDIT PASSED (0 violations across all 15 mechanical invariants)")
+    print("GUARDRAIL AUDIT PASSED (0 violations)")
     return 0
 
 
