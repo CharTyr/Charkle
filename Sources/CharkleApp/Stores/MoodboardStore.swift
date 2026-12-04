@@ -31,6 +31,8 @@ public final class MoodboardStore {
     public var activeBoard: MoodboardDocument?
     public var candidatePool: [ScoredAsset] = []
     public var swappingNodeID: UUID?
+    public var selectedCanvasNodeIDs: Set<UUID> = []
+    public var lastInsertedSelection: (id: UUID, nodeIDs: Set<UUID>)?
 
     public struct UndoEntry {
         public let snapshot: MoodboardDocument
@@ -1043,24 +1045,43 @@ public final class MoodboardStore {
         return await flushPendingSave()
     }
 
+    public var currentViewportCenter: BoardPoint {
+        guard let board = activeBoard else { return BoardPoint(x: 540, y: 360) }
+        if let override = latestViewportOverride, override.boardID == board.id,
+           override.center.x.isFinite, override.center.y.isFinite {
+            return override.center
+        }
+        if board.viewportCenter.x.isFinite, board.viewportCenter.y.isFinite, board.viewportCenter != .zero {
+            return board.viewportCenter
+        }
+        if let content = BoardGeometry.contentBoundingBox(of: board) {
+            return BoardPoint(x: content.midX, y: content.midY)
+        }
+        return BoardPoint(x: 540, y: 360)
+    }
+
     public func appendAssets(_ assets: [AssetRecord], at worldPoint: BoardPoint? = nil) async {
         guard var board = activeBoard, !assets.isEmpty else { return }
-        let existingMaxZ = board.nodes.map(\.zIndex).max() ?? 0
+        let existingMaxZ = board.nodes.filter {
+            if case .groupFrame = $0.kind { return false }
+            return true
+        }.map(\.zIndex).max() ?? 0
 
-        for (offset, asset) in assets.enumerated() {
-            let ratio = max(0.65, min(1.85, asset.aspectRatio))
+        let sizes: [BoardSize] = assets.map { asset in
+            let ratio = max(0.60, min(1.90, asset.aspectRatio.isFinite && asset.aspectRatio > 0 ? asset.aspectRatio : 1.25))
             let width = 240.0
-            let height = width / ratio
-            let x: Double
-            let y: Double
-            if let pt = worldPoint {
-                x = pt.x - width * 0.5 + Double(offset) * 24
-                y = pt.y - height * 0.5 + Double(offset) * 24
-            } else {
-                let idx = board.nodes.count
-                x = Double((idx % 4) * 260) + 40
-                y = Double((idx / 4) * 240) + 40
-            }
+            return BoardSize(width: width, height: width / ratio)
+        }
+        let anchor = worldPoint ?? currentViewportCenter
+        let occupied: [BoardRect] = board.nodes.compactMap { node in
+            if case .groupFrame = node.kind { return nil }
+            return BoardGeometry.rotatedBoundingBox(of: node)
+        }
+        let placedFrames = BoardGeometry.dealFrames(sizes: sizes, around: anchor, avoiding: occupied, gap: 20)
+
+        var insertedIDs = Set<UUID>()
+        for (offset, asset) in assets.enumerated() {
+            let rect = placedFrames[offset]
             let node = BoardNode(
                 kind: .assetRef(
                     assetID: asset.id,
@@ -1068,14 +1089,16 @@ public final class MoodboardStore {
                     weight: 1,
                     autoplayLoop: asset.mediaKind == .animatedImage || asset.mediaKind == .video
                 ),
-                frame: BoardRect(x: x, y: y, width: width, height: height),
+                frame: rect,
                 zIndex: existingMaxZ + offset + 1,
                 editorialOrder: board.nodes.count
             )
+            insertedIDs.insert(node.id)
             board.nodes.append(node)
         }
 
         commitMutation(board, actionName: "添加素材")
+        lastInsertedSelection = (UUID(), insertedIDs)
         await syncBoardPalette()
         await refreshCandidates(for: swappingNodeID)
     }
@@ -1100,12 +1123,31 @@ public final class MoodboardStore {
             lastError = "目标情绪板已不存在"
             return false
         }
-        let baseZ = doc.nodes.map(\.zIndex).max() ?? 0
+        let baseZ = doc.nodes.filter {
+            if case .groupFrame = $0.kind { return false }
+            return true
+        }.map(\.zIndex).max() ?? 0
+        let sizes: [BoardSize] = assets.map { asset in
+            let ratio = max(0.60, min(1.90, asset.aspectRatio.isFinite && asset.aspectRatio > 0 ? asset.aspectRatio : 1.25))
+            let width = 240.0
+            return BoardSize(width: width, height: width / ratio)
+        }
+        let anchor: BoardPoint = {
+            if doc.viewportCenter.x.isFinite, doc.viewportCenter.y.isFinite, doc.viewportCenter != .zero {
+                return doc.viewportCenter
+            }
+            if let bounds = BoardGeometry.contentBoundingBox(of: doc) {
+                return BoardPoint(x: bounds.midX, y: bounds.midY)
+            }
+            return BoardPoint(x: 540, y: 360)
+        }()
+        let occupied: [BoardRect] = doc.nodes.compactMap { node in
+            if case .groupFrame = node.kind { return nil }
+            return BoardGeometry.rotatedBoundingBox(of: node)
+        }
+        let placedFrames = BoardGeometry.dealFrames(sizes: sizes, around: anchor, avoiding: occupied, gap: 20)
         for (idx, asset) in assets.enumerated() {
             let n = doc.nodes.count
-            let ratio = max(0.65, min(1.85, asset.aspectRatio))
-            let width = 240.0
-            let height = width / ratio
             let node = BoardNode(
                 kind: .assetRef(
                     assetID: asset.id,
@@ -1113,7 +1155,7 @@ public final class MoodboardStore {
                     weight: 1,
                     autoplayLoop: asset.mediaKind == .animatedImage || asset.mediaKind == .video
                 ),
-                frame: BoardRect(x: Double((n % 4) * 260) + 40, y: Double((n / 4) * 260) + 40, width: width, height: height),
+                frame: placedFrames[idx],
                 zIndex: baseZ + idx + 1,
                 editorialOrder: n
             )

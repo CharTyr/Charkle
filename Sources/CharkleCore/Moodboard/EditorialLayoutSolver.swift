@@ -441,7 +441,11 @@ public nonisolated enum EditorialLayoutSolver {
     }
 
     /// Re-tidies either the selected unlocked nodes (around their bounding box origin) or all unlocked nodes
-    /// into crisp editorial alignment while remaining in Freeform mode (zero cumulative drift).
+    /// into crisp spatial alignment while remaining in Freeform mode:
+    /// - Preserves 2D spatial reading order (row-band clustering + left-to-right; never touches `editorialOrder`).
+    /// - Treats unlocked `.groupFrame` nodes as atomic containers (reflowing their interior unlocked children
+    ///   and translating frame + children together, never flattening groups into 60pt strips).
+    /// - Treats locked nodes as immovable obstacles and keeps output anchored at original origin (zero drift).
     public static func tidyNodesInFreeform(
         document: MoodboardDocument,
         selectedNodeIDs: Set<UUID>,
@@ -454,31 +458,189 @@ public nonisolated enum EditorialLayoutSolver {
             : copy.nodes.filter { !$0.isLocked }
         guard !targetNodes.isEmpty else { return copy }
 
-        let minX = targetNodes.map(\.frame.minX).filter(\.isFinite).min() ?? 40
-        let minY = targetNodes.map(\.frame.minY).filter(\.isFinite).min() ?? 40
-        let maxX = targetNodes.map(\.frame.maxX).filter(\.isFinite).max() ?? 1080
-        let width = max(760, min(1440, maxX - minX + 56))
+        let targetIDSet = Set(targetNodes.map(\.id))
 
-        let solved = solve(
-            nodes: targetNodes,
-            config: AutoLayoutConfig(columns: 4, spacing: 16, style: .balanced),
-            containerWidth: width,
-            assetsByID: assetsByID,
-            padding: 0
-        )
+        // 1. Identify unlocked group frames in target set and their enclosed unlocked children.
+        let targetGroups = targetNodes.filter {
+            if case .groupFrame = $0.kind { return true }
+            return false
+        }
+        var ownedByGroup = Set<UUID>()
+        var groupChildrenMap: [UUID: [BoardNode]] = [:]
+        for group in targetGroups {
+            let memberIDs = Set(BoardGeometry.groupMembers(for: group, in: copy.nodes, includeLocked: false))
+            let children = copy.nodes.filter { memberIDs.contains($0.id) && !ownedByGroup.contains($0.id) }
+            groupChildrenMap[group.id] = children
+            for child in children { ownedByGroup.insert(child.id) }
+        }
 
-        let solvedOriginX = solved.frames.values.map(\.minX).min() ?? 0
-        let solvedOriginY = solved.frames.values.map(\.minY).min() ?? 0
+        // Top-level blocks = unlocked target groupFrames + unlocked target non-grouped nodes
+        let topLevelNodes = targetNodes.filter { node in
+            if case .groupFrame = node.kind { return true }
+            return !ownedByGroup.contains(node.id)
+        }
+        guard !topLevelNodes.isEmpty else { return copy }
 
+        let anchorOriginX = topLevelNodes.map(\.frame.minX).filter(\.isFinite).min() ?? 40
+        let anchorOriginY = topLevelNodes.map(\.frame.minY).filter(\.isFinite).min() ?? 40
+        let originalMaxX = topLevelNodes.map(\.frame.maxX).filter(\.isFinite).max() ?? (anchorOriginX + 960)
+        let targetSpanW = max(560, min(1440, originalMaxX - anchorOriginX))
+
+        // 2. Spatial row-band sorting (strict weak order, never reads/writes `editorialOrder`)
+        func sortSpatially(_ items: [BoardNode]) -> [BoardNode] {
+            guard items.count > 1 else { return items }
+            let heights = items.map(\.frame.height).filter { $0.isFinite && $0 > 0 }
+            let avgH = heights.isEmpty ? 180.0 : (heights.reduce(0, +) / Double(heights.count))
+            let yBand = max(48.0, avgH * 0.5)
+
+            // Cluster by sorted minY into deterministic bands so comparison is strictly transitive
+            let byY = items.sorted { lhs, rhs in
+                if abs(lhs.frame.minY - rhs.frame.minY) > 1e-6 { return lhs.frame.minY < rhs.frame.minY }
+                if abs(lhs.frame.minX - rhs.frame.minX) > 1e-6 { return lhs.frame.minX < rhs.frame.minX }
+                return compareUUIDLessThan(lhs.id, rhs.id)
+            }
+            var bands: [[BoardNode]] = []
+            for item in byY {
+                if var last = bands.last, let bandAnchorY = last.first?.frame.minY,
+                   abs(item.frame.minY - bandAnchorY) <= yBand {
+                    last.append(item)
+                    bands[bands.count - 1] = last
+                } else {
+                    bands.append([item])
+                }
+            }
+            return bands.flatMap { band in
+                band.sorted { lhs, rhs in
+                    if abs(lhs.frame.minX - rhs.frame.minX) > 1e-6 { return lhs.frame.minX < rhs.frame.minX }
+                    if abs(lhs.frame.minY - rhs.frame.minY) > 1e-6 { return lhs.frame.minY < rhs.frame.minY }
+                    return compareUUIDLessThan(lhs.id, rhs.id)
+                }
+            }
+        }
+
+        // 3. Prepare atomic blocks: reflow inside each group frame first so groups never flatten
+        struct TidyBlock {
+            let rootID: UUID
+            let isGroup: Bool
+            var width: Double
+            var height: Double
+            var childLocalFrames: [UUID: BoardRect] // relative to block origin (0, 0)
+        }
+
+        let orderedTopLevel = sortSpatially(topLevelNodes)
+        let gap = 18.0
+        var blocks: [TidyBlock] = []
+        blocks.reserveCapacity(orderedTopLevel.count)
+
+        for node in orderedTopLevel {
+            if case .groupFrame = node.kind {
+                let children = groupChildrenMap[node.id] ?? []
+                let groupW = max(320, min(980, node.frame.width.isFinite ? node.frame.width : 480))
+                let headerH = 38.0
+                let pad = 16.0
+                let childSpacing = 12.0
+
+                if children.isEmpty {
+                    let groupH = max(180, node.frame.height.isFinite ? node.frame.height : 240)
+                    blocks.append(TidyBlock(rootID: node.id, isGroup: true, width: groupW, height: groupH, childLocalFrames: [:]))
+                } else {
+                    let sortedChildren = sortSpatially(children)
+                    let innerW = max(180, groupW - pad * 2)
+                    var localChildren: [UUID: BoardRect] = [:]
+                    var curX = pad
+                    var curY = headerH + pad * 0.75
+                    var rowH = 0.0
+
+                    for child in sortedChildren {
+                        let cw = max(80, min(innerW, child.frame.width.isFinite ? child.frame.width : 200))
+                        let ch = max(60, child.frame.height.isFinite ? child.frame.height : 160)
+                        if curX > pad && curX + cw > pad + innerW + 1 {
+                            curX = pad
+                            curY += rowH + childSpacing
+                            rowH = 0
+                        }
+                        localChildren[child.id] = BoardRect(x: curX, y: curY, width: cw, height: ch)
+                        curX += cw + childSpacing
+                        rowH = max(rowH, ch)
+                    }
+                    let totalH = max(180, curY + rowH + pad)
+                    blocks.append(TidyBlock(rootID: node.id, isGroup: true, width: groupW, height: totalH, childLocalFrames: localChildren))
+                }
+            } else {
+                let w = max(80, node.frame.width.isFinite ? node.frame.width : 220)
+                let h = max(60, node.frame.height.isFinite ? node.frame.height : 160)
+                blocks.append(TidyBlock(rootID: node.id, isGroup: false, width: w, height: h, childLocalFrames: [:]))
+            }
+        }
+
+        // 4. Arrange top-level blocks into clean horizontal rows anchored at (anchorOriginX, anchorOriginY),
+        //    stepping clear of locked obstacle bounding boxes.
+        let lockedObstacles: [BoardRect] = copy.nodes
+            .filter { $0.isLocked && !targetIDSet.contains($0.id) }
+            .map { BoardGeometry.rotatedBoundingBox(of: $0) }
+
+        let maxRowW = max(targetSpanW, blocks.map(\.width).max() ?? 560)
+        var cursorX = anchorOriginX
+        var cursorY = anchorOriginY
+        var currentRowH = 0.0
+        var finalFrames: [UUID: BoardRect] = [:]
+
+        for block in blocks {
+            if cursorX > anchorOriginX && cursorX + block.width > anchorOriginX + maxRowW + 1 {
+                cursorX = anchorOriginX
+                cursorY += currentRowH + gap
+                currentRowH = 0
+            }
+
+            var candidate = BoardRect(x: cursorX, y: cursorY, width: block.width, height: block.height)
+            // Keep nudging clear if colliding with any immovable locked obstacle
+            var guardPasses = 0
+            while guardPasses < 16 {
+                guard let hit = lockedObstacles.first(where: { BoardGeometry.intersects(candidate, $0, margin: 12) }) else {
+                    break
+                }
+                if cursorX == anchorOriginX {
+                    // Try shifting right of obstacle if it fits in row, otherwise drop below obstacle
+                    let rightCandidate = BoardRect(x: hit.maxX + gap, y: candidate.y, width: candidate.width, height: candidate.height)
+                    if rightCandidate.maxX <= anchorOriginX + maxRowW + 1
+                        && !lockedObstacles.contains(where: { BoardGeometry.intersects(rightCandidate, $0, margin: 12) }) {
+                        candidate = rightCandidate
+                    } else {
+                        candidate.x = anchorOriginX
+                        candidate.y = hit.maxY + gap
+                        cursorY = candidate.y
+                        currentRowH = 0
+                    }
+                } else {
+                    cursorX = anchorOriginX
+                    cursorY = max(cursorY + currentRowH + gap, hit.maxY + gap)
+                    currentRowH = 0
+                    candidate.x = cursorX
+                    candidate.y = cursorY
+                }
+                guardPasses += 1
+            }
+
+            finalFrames[block.rootID] = candidate
+            for (childID, localRect) in block.childLocalFrames {
+                finalFrames[childID] = BoardRect(
+                    x: candidate.x + localRect.x,
+                    y: candidate.y + localRect.y,
+                    width: localRect.width,
+                    height: localRect.height
+                )
+            }
+
+            cursorX = candidate.maxX + gap
+            currentRowH = max(currentRowH, candidate.height)
+        }
+
+        let now = Date()
         for idx in copy.nodes.indices where !copy.nodes[idx].isLocked {
             let id = copy.nodes[idx].id
-            if let rect = solved.frames[id] {
-                copy.nodes[idx].frame = BoardRect(
-                    x: minX + (rect.x - solvedOriginX),
-                    y: minY + (rect.y - solvedOriginY),
-                    width: rect.width,
-                    height: rect.height
-                )
+            if let rect = finalFrames[id], copy.nodes[idx].frame != rect {
+                copy.nodes[idx].frame = rect
+                copy.nodes[idx].updatedAt = now
             }
         }
         return copy

@@ -35,9 +35,13 @@ public enum MoodboardTool: String, CaseIterable, Sendable {
 
 public struct MoodboardCanvasCallbacks {
     public var onCommitDocument: (MoodboardDocument) -> Void
+    public var onCommitAction: ((MoodboardDocument, String?, String?) -> Void)?
     public var onPersistViewport: (BoardPoint, Double) -> Void
     public var onUndo: () -> Void
     public var onRedo: () -> Void
+    public var onSelectionChanged: (Set<UUID>) -> Void
+    public var onShowNotice: (String, String?) -> Void
+    public var onBoardContentChanged: () -> Void
     public var onSelectSwapTarget: (UUID?) -> Void
     public var onOpenQuickLook: (AssetRecord) -> Void
     public var onDoubleClickAsset: (AssetRecord) -> Void
@@ -64,9 +68,13 @@ public struct MoodboardCanvasCallbacks {
 
     public init(
         onCommitDocument: @escaping (MoodboardDocument) -> Void = { _ in },
+        onCommitAction: ((MoodboardDocument, String?, String?) -> Void)? = nil,
         onPersistViewport: @escaping (BoardPoint, Double) -> Void = { _, _ in },
         onUndo: @escaping () -> Void = {},
         onRedo: @escaping () -> Void = {},
+        onSelectionChanged: @escaping (Set<UUID>) -> Void = { _ in },
+        onShowNotice: @escaping (String, String?) -> Void = { _, _ in },
+        onBoardContentChanged: @escaping () -> Void = {},
         onSelectSwapTarget: @escaping (UUID?) -> Void = { _ in },
         onOpenQuickLook: @escaping (AssetRecord) -> Void = { _ in },
         onDoubleClickAsset: ((AssetRecord) -> Void)? = nil,
@@ -92,9 +100,13 @@ public struct MoodboardCanvasCallbacks {
         onPinpointAnnotateNode: @escaping (UUID, UUID, String, String) -> Void = { _, _, _, _ in }
     ) {
         self.onCommitDocument = onCommitDocument
+        self.onCommitAction = onCommitAction
         self.onPersistViewport = onPersistViewport
         self.onUndo = onUndo
         self.onRedo = onRedo
+        self.onSelectionChanged = onSelectionChanged
+        self.onShowNotice = onShowNotice
+        self.onBoardContentChanged = onBoardContentChanged
         self.onSelectSwapTarget = onSelectSwapTarget
         self.onOpenQuickLook = onOpenQuickLook
         self.onDoubleClickAsset = onDoubleClickAsset ?? onOpenQuickLook
@@ -136,6 +148,7 @@ public struct MoodboardCanvasView: View {
     public let isOverlayPresented: Bool
     public let showsSaveStatusBanner: Bool
     public let pasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)?
+    public let insertedSelectionRequest: (id: UUID, nodeIDs: Set<UUID>)?
     public let heroNamespace: Namespace.ID
     public let callbacks: MoodboardCanvasCallbacks
 
@@ -197,6 +210,7 @@ public struct MoodboardCanvasView: View {
         isOverlayPresented: Bool = false,
         showsSaveStatusBanner: Bool = false,
         pasteAndMoveRequest: (id: UUID, pasteboardChangeCount: Int, mode: LocalImportMode)? = nil,
+        insertedSelectionRequest: (id: UUID, nodeIDs: Set<UUID>)? = nil,
         heroNamespace: Namespace.ID,
         callbacks: MoodboardCanvasCallbacks
     ) {
@@ -209,6 +223,7 @@ public struct MoodboardCanvasView: View {
         self.isOverlayPresented = isOverlayPresented
         self.showsSaveStatusBanner = showsSaveStatusBanner
         self.pasteAndMoveRequest = pasteAndMoveRequest
+        self.insertedSelectionRequest = insertedSelectionRequest
         self.heroNamespace = heroNamespace
         self.callbacks = callbacks
     }
@@ -337,10 +352,21 @@ public struct MoodboardCanvasView: View {
             .onDrop(of: [CharkleDragIdentifiers.internalDragUTType, .fileURL, .url, .image, .plainText], isTargeted: $isDropTargeted) { providers, location in
                 handleCanvasDrop(providers: providers, screenLocation: location)
             }
+            .onChange(of: selectedNodeIDs) { _, ids in
+                callbacks.onSelectionChanged(ids)
+            }
+            .onChange(of: insertedSelectionRequest?.id) {
+                guard let req = insertedSelectionRequest, !req.nodeIDs.isEmpty else { return }
+                let valid = req.nodeIDs.filter { id in document.nodes.contains { $0.id == id } }
+                if !valid.isEmpty {
+                    selectedNodeIDs = valid
+                    selectedConnectorID = nil
+                }
+            }
             .onChange(of: pasteAndMoveRequest?.id) {
                 guard let pasteAndMoveRequest, pasteAndMoveRequest.pasteboardChangeCount == NSPasteboard.general.changeCount,
                       !isAnyLocalModalPresented, !isEditingTextInWindow else { return }
-                callbacks.onPasteIntoBoard(defaultPasteLocation(), pasteAndMoveRequest.mode)
+                pasteIntoBoard(at: defaultPasteLocation(), importMode: pasteAndMoveRequest.mode)
             }
             .focusable()
             .focusEffectDisabled()
@@ -358,7 +384,7 @@ public struct MoodboardCanvasView: View {
                 deleteCurrentSelection()
                 return .handled
             }
-            .onKeyPress(characters: CharacterSet(charactersIn: "acxvhperACXVHPER")) { press in
+            .onKeyPress(characters: CharacterSet(charactersIn: "acxvdglhper[]ACXVDGLHPER")) { press in
                 guard !isAnyLocalModalPresented, !isEditingTextInWindow else { return .ignored }
                 let lower = press.characters.lowercased()
                 let mods = press.modifiers.intersection([.command, .option, .control, .shift])
@@ -369,20 +395,34 @@ public struct MoodboardCanvasView: View {
                         selectedConnectorID = nil
                         return .handled
                     case "c":
-                        let ids = selectedAssetIDs()
-                        guard !ids.isEmpty else { return .ignored }
-                        callbacks.onCopyAssets(ids)
-                        return .handled
+                        return copySelectedNodes() ? .handled : .ignored
                     case "x":
                         guard !selectedNodeIDs.isEmpty else { return .ignored }
                         cutBoardNodes(selectedNodeIDs)
                         return .handled
                     case "v":
-                        callbacks.onPasteIntoBoard(defaultPasteLocation(), nil)
+                        pasteIntoBoard(at: defaultPasteLocation(), importMode: nil)
                         return .handled
+                    case "d":
+                        return duplicateSelection() ? .handled : .ignored
+                    case "g":
+                        return groupSelection() ? .handled : .ignored
+                    case "l":
+                        return toggleLockSelection() ? .handled : .ignored
+                    case "]":
+                        return moveSelectionLayer(.forward) ? .handled : .ignored
+                    case "[":
+                        return moveSelectionLayer(.backward) ? .handled : .ignored
                     default:
                         return .ignored
                     }
+                }
+                if mods == [.command, .shift], lower == "g" {
+                    return ungroupSelection() ? .handled : .ignored
+                }
+                if mods == [.command, .option] {
+                    if lower == "]" { return moveSelectionLayer(.front) ? .handled : .ignored }
+                    if lower == "[" { return moveSelectionLayer(.back) ? .handled : .ignored }
                 }
                 // Transform shortcuts work whenever unlocked nodes are selected
                 if !selectedUnlockedNodes.isEmpty {

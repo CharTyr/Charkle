@@ -3784,16 +3784,29 @@ public struct MainWindowView: View {
                 isOverlayPresented: isMainWorkspaceOverlayPresented,
                 showsSaveStatusBanner: moodboards.showsPersistentUnsavedIndicator,
                 pasteAndMoveRequest: moodboardPasteAndMoveRequest,
+                insertedSelectionRequest: moodboards.lastInsertedSelection,
                 heroNamespace: heroNamespace,
                 callbacks: MoodboardCanvasCallbacks(
                     onCommitDocument: { nextDoc in
                         moodboards.commitMutation(nextDoc)
+                    },
+                    onCommitAction: { nextDoc, actionName, coalescingKey in
+                        moodboards.commitMutation(nextDoc, actionName: actionName, coalescingKey: coalescingKey)
                     },
                     onPersistViewport: { center, zoom in
                         moodboards.persistViewportQuietly(center: center, zoom: zoom)
                     },
                     onUndo: { moodboards.undo() },
                     onRedo: { moodboards.redo() },
+                    onSelectionChanged: { ids in
+                        moodboards.selectedCanvasNodeIDs = ids
+                    },
+                    onShowNotice: { message, icon in
+                        coordinator.showToast(message, icon: icon ?? "info.circle")
+                    },
+                    onBoardContentChanged: {
+                        Task { await moodboards.syncBoardPalette() }
+                    },
                     onSelectSwapTarget: { nodeID in
                         if nodeID != nil && !coordinator.isInspectorVisible {
                             coordinator.isInspectorVisible = true

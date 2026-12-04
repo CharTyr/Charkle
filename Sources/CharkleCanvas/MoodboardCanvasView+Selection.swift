@@ -90,6 +90,34 @@ extension MoodboardCanvasView {
             return handleEscapeKey()
         }
 
+        // Arrow-key micro-nudge (0ms, zero animation; Shift = 10pt, plain = 1pt)
+        if !selectedNodeIDs.isEmpty && (mods.isEmpty || mods == [.shift]) {
+            let step = mods.contains(.shift) ? 10.0 : 1.0
+            switch event.keyCode {
+            case 123: // Left
+                return nudgeSelection(dx: -step, dy: 0)
+            case 124: // Right
+                return nudgeSelection(dx: step, dy: 0)
+            case 125: // Down
+                return nudgeSelection(dx: 0, dy: step)
+            case 126: // Up
+                return nudgeSelection(dx: 0, dy: -step)
+            default:
+                break
+            }
+        }
+
+        // Layer ordering via physical keyCodes `[` (33) and `]` (30) so non-Latin layouts also work
+        if !selectedNodeIDs.isEmpty {
+            if mods == [.command] {
+                if event.keyCode == 30 { return moveSelectionLayer(.forward) }
+                if event.keyCode == 33 { return moveSelectionLayer(.backward) }
+            } else if mods == [.command, .option] {
+                if event.keyCode == 30 { return moveSelectionLayer(.front) }
+                if event.keyCode == 33 { return moveSelectionLayer(.back) }
+            }
+        }
+
         guard let lower = event.charactersIgnoringModifiers?.lowercased(), lower.count == 1 else {
             return false
         }
@@ -101,20 +129,36 @@ extension MoodboardCanvasView {
                 selectedConnectorID = nil
                 return true
             case "c":
-                let ids = selectedAssetIDs()
-                guard !ids.isEmpty else { return false }
-                callbacks.onCopyAssets(ids)
-                return true
+                return copySelectedNodes()
             case "x":
                 guard !selectedNodeIDs.isEmpty else { return false }
                 cutBoardNodes(selectedNodeIDs)
                 return true
             case "v":
-                callbacks.onPasteIntoBoard(defaultPasteLocation(), nil)
+                pasteIntoBoard(at: defaultPasteLocation(), importMode: nil)
                 return true
+            case "d":
+                return duplicateSelection()
+            case "g":
+                return groupSelection()
+            case "l":
+                return toggleLockSelection()
+            case "]":
+                return moveSelectionLayer(.forward)
+            case "[":
+                return moveSelectionLayer(.backward)
             default:
                 return false
             }
+        }
+
+        if mods == [.command, .shift], lower == "g" {
+            return ungroupSelection()
+        }
+
+        if mods == [.command, .option] {
+            if lower == "]" { return moveSelectionLayer(.front) }
+            if lower == "[" { return moveSelectionLayer(.back) }
         }
 
         if !selectedUnlockedNodes.isEmpty {
@@ -145,6 +189,195 @@ extension MoodboardCanvasView {
         case "e": activeTool = .eraser; return true
         default: return false
         }
+    }
+
+    // MARK: - BoardCommands Canvas Bridges
+
+    static let boardFragmentPasteboardType = NSPasteboard.PasteboardType(BoardFragment.pasteboardTypeIdentifier)
+
+    @discardableResult
+    func alignSelection(to alignment: BoardAlignment) -> Bool {
+        let next = BoardCommands.align(document, ids: selectedNodeIDs, to: alignment)
+        guard next != document else { return false }
+        withAnimation(CanvasMotion.accessible(CanvasMotion.moveOnScreen, reduced: reduceMotion)) {
+            commitBoard(next, actionName: "对齐元素")
+        }
+        return true
+    }
+
+    @discardableResult
+    func distributeSelection(axis: BoardAxis) -> Bool {
+        let next = BoardCommands.distribute(document, ids: selectedNodeIDs, axis: axis)
+        guard next != document else { return false }
+        withAnimation(CanvasMotion.accessible(CanvasMotion.moveOnScreen, reduced: reduceMotion)) {
+            commitBoard(next, actionName: axis == .horizontal ? "水平等距分布" : "垂直等距分布")
+        }
+        return true
+    }
+
+    @discardableResult
+    func moveSelectionLayer(_ move: BoardLayerMove, ids overrideIDs: Set<UUID>? = nil) -> Bool {
+        let targetIDs = overrideIDs ?? selectedNodeIDs
+        let next = BoardCommands.moveLayer(document, ids: targetIDs, move)
+        guard next != document else { return false }
+        let label: String = switch move {
+        case .front: "置于顶层"
+        case .forward: "上移一层"
+        case .backward: "下移一层"
+        case .back: "置于底层"
+        }
+        commitBoard(next, actionName: label)
+        return true
+    }
+
+    @discardableResult
+    func nudgeSelection(dx: Double, dy: Double) -> Bool {
+        let next = BoardCommands.nudge(document, ids: selectedNodeIDs, dx: dx, dy: dy)
+        guard next != document else { return false }
+        // High-frequency keyboard micro-nudge MUST stay 0ms with zero animation.
+        commitBoard(next, actionName: "微调位置", coalescingKey: "canvas-nudge")
+        return true
+    }
+
+    @discardableResult
+    func duplicateSelection(ids overrideIDs: Set<UUID>? = nil, offset: BoardPoint = BoardPoint(x: 24, y: 24)) -> Bool {
+        let targetIDs = overrideIDs ?? selectedNodeIDs
+        let (next, createdIDs) = BoardCommands.duplicate(document, ids: targetIDs, offset: offset)
+        guard !createdIDs.isEmpty else { return false }
+        selectedNodeIDs = createdIDs
+        selectedConnectorID = nil
+        commitBoard(next, actionName: "复制元素")
+        if next.referencedAssetIDs != document.referencedAssetIDs {
+            callbacks.onBoardContentChanged()
+        }
+        return true
+    }
+
+    @discardableResult
+    func groupSelection(ids overrideIDs: Set<UUID>? = nil) -> Bool {
+        let targetIDs = overrideIDs ?? selectedNodeIDs
+        guard !targetIDs.isEmpty else { return false }
+        let hasGroup = document.nodes.contains { node in
+            guard targetIDs.contains(node.id) else { return false }
+            if case .groupFrame = node.kind { return true }
+            return false
+        }
+        if hasGroup {
+            callbacks.onShowNotice("分组暂不支持嵌套", "square.dashed")
+            return true
+        }
+        guard let (next, groupID) = BoardCommands.group(document, ids: targetIDs) else { return false }
+        selectedNodeIDs = [groupID]
+        selectedConnectorID = nil
+        commitBoard(next, actionName: "编组分框")
+        return true
+    }
+
+    @discardableResult
+    func ungroupSelection(ids overrideIDs: Set<UUID>? = nil) -> Bool {
+        let targetIDs = overrideIDs ?? selectedNodeIDs
+        let groupIDs = document.nodes.compactMap { node -> UUID? in
+            guard targetIDs.contains(node.id), !node.isLocked else { return nil }
+            if case .groupFrame = node.kind { return node.id }
+            return nil
+        }
+        guard !groupIDs.isEmpty else { return false }
+        var next = document
+        for gid in groupIDs {
+            next = BoardCommands.ungroup(next, groupID: gid)
+        }
+        guard next != document else { return false }
+        selectedNodeIDs.subtract(groupIDs)
+        commitBoard(next, actionName: "解散分组")
+        return true
+    }
+
+    @discardableResult
+    func toggleLockSelection(ids overrideIDs: Set<UUID>? = nil) -> Bool {
+        let targetIDs = overrideIDs ?? selectedNodeIDs
+        let targets = document.nodes.filter { targetIDs.contains($0.id) }
+        guard !targets.isEmpty else { return false }
+        let shouldLock = targets.contains { !$0.isLocked }
+        let next = BoardCommands.setLocked(document, ids: targetIDs, shouldLock)
+        guard next != document else { return false }
+        commitBoard(next, actionName: shouldLock ? "锁定元素" : "解锁元素")
+        return true
+    }
+
+    @discardableResult
+    func copySelectedNodes(ids overrideIDs: Set<UUID>? = nil) -> Bool {
+        let targetIDs = overrideIDs ?? selectedNodeIDs
+        let frag = BoardCommands.fragment(from: document, ids: targetIDs)
+        guard !frag.isEmpty else { return false }
+
+        let assetIDs: [UUID] = {
+            var seen = Set<UUID>()
+            return frag.nodes.compactMap { node in
+                guard let id = node.referencedAssetID, seen.insert(id).inserted else { return nil }
+                return id
+            }
+        }()
+
+        let encoded = frag.encodeData()
+        if !assetIDs.isEmpty {
+            callbacks.onCopyAssets(assetIDs)
+            // Attach full-fidelity BoardFragment onto the pasteboard alongside asset clipboard data
+            // after async `onCopyAssets` finishes writing so pasting inside Moodboard restores all nodes & transforms.
+            if let encoded {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(80))
+                    let pb = NSPasteboard.general
+                    pb.addTypes([Self.boardFragmentPasteboardType], owner: nil)
+                    pb.setData(encoded, forType: Self.boardFragmentPasteboardType)
+                }
+            }
+        } else if let encoded {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.declareTypes([Self.boardFragmentPasteboardType], owner: nil)
+            pb.setData(encoded, forType: Self.boardFragmentPasteboardType)
+            callbacks.onShowNotice("已拷贝 \(frag.nodes.count) 项画布元素", "doc.on.doc")
+        }
+        return true
+    }
+
+    func pasteIntoBoard(at worldPoint: BoardPoint?, importMode: LocalImportMode?) {
+        // When no explicit file-move/link import override is requested, prefer our full-fidelity
+        // BoardFragment payload so notes, groups, palette strips, crops, rotations, and connectors restore cleanly.
+        if importMode == nil,
+           let data = NSPasteboard.general.data(forType: Self.boardFragmentPasteboardType),
+           let frag = BoardFragment.decodeData(data),
+           !frag.isEmpty {
+            let anchor = worldPoint ?? defaultPasteLocation() ?? BoardPoint(x: 540, y: 360)
+            let (next, pastedIDs) = BoardCommands.paste(frag, into: document, around: anchor)
+            guard !pastedIDs.isEmpty else { return }
+            selectedNodeIDs = pastedIDs
+            selectedConnectorID = nil
+            commitBoard(next, actionName: "粘贴元素")
+            if next.referencedAssetIDs != document.referencedAssetIDs {
+                callbacks.onBoardContentChanged()
+            }
+            return
+        }
+        callbacks.onPasteIntoBoard(worldPoint ?? defaultPasteLocation(), importMode)
+    }
+
+    @discardableResult
+    func reverseSelectedConnector() -> Bool {
+        guard let connID = selectedConnectorID else { return false }
+        let next = BoardCommands.reverseConnector(document, id: connID)
+        guard next != document else { return false }
+        commitBoard(next, actionName: "调换连线方向")
+        return true
+    }
+
+    @discardableResult
+    func updateSelectedConnector(actionName: String = "编辑连线", _ mutate: (inout BoardConnector) -> Void) -> Bool {
+        guard let connID = selectedConnectorID else { return false }
+        let next = BoardCommands.updateConnector(document, id: connID, mutate)
+        guard next != document else { return false }
+        commitBoard(next, actionName: actionName)
+        return true
     }
 
     func normalizeDegrees(_ degrees: Double) -> Double {
@@ -313,7 +546,6 @@ extension MoodboardCanvasView {
     var selectedTransformBar: some View {
         let targets = selectedUnlockedNodes
         let single = targets.count == 1 ? targets.first : nil
-        let singleAngle = single?.rotationDegrees ?? 0
         let anyFlippedH = targets.contains(where: \.flipHorizontal)
         let anyFlippedV = targets.contains(where: \.flipVertical)
 
@@ -334,16 +566,16 @@ extension MoodboardCanvasView {
                 rotateSelectedNodes(by: 90)
             }
 
-            if abs(singleAngle) > 0.1 || targets.contains(where: { abs($0.rotationDegrees) > 0.1 }) {
+            if let single, abs(single.rotationDegrees) > 0.1 {
                 Button {
                     resetRotation(for: Set(targets.map(\.id)))
                 } label: {
                     HStack(spacing: 3) {
-                        Text("\(Int(singleAngle.rounded()))°")
+                        Text("\(Int(single.rotationDegrees.rounded()))°")
                             .font(CanvasSurface.text(.caption, weight: .semibold))
                             .monospacedDigit()
                         Image(systemName: "arrow.uturn.backward")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10.5, weight: .semibold))
                     }
                     .foregroundStyle(Color.accentColor)
                     .padding(.horizontal, 7)
@@ -351,7 +583,26 @@ extension MoodboardCanvasView {
                     .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("重置角度")
                 .charkleTooltip("重置角度", group: "moodboard-transform", edge: .top)
+            } else if targets.count > 1 && targets.contains(where: { abs($0.rotationDegrees) > 0.1 }) {
+                Button {
+                    resetRotation(for: Set(targets.map(\.id)))
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("归零")
+                            .font(CanvasSurface.text(.caption, weight: .semibold))
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(Color.accentColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 5)
+                    .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("全部角度归零")
+                .charkleTooltip("全部角度归零", group: "moodboard-transform", edge: .top)
             }
 
             Divider().frame(height: 16).padding(.horizontal, 2)
@@ -437,26 +688,48 @@ extension MoodboardCanvasView {
 
     func cutBoardNodes(_ nodeIDs: Set<UUID>) {
         guard !nodeIDs.isEmpty else { return }
-        var seen = Set<UUID>()
-        var assetIDs: [UUID] = []
-        for node in document.nodes where nodeIDs.contains(node.id) {
-            if let assetID = node.referencedAssetID, seen.insert(assetID).inserted {
-                assetIDs.append(assetID)
-            }
-        }
-        guard !assetIDs.isEmpty else { return }
-        callbacks.onCutAssets(assetIDs)
+        let frag = BoardCommands.fragment(from: document, ids: nodeIDs)
+        guard !frag.isEmpty else { return }
 
-        let removableNodeIDs = Set(document.nodes.filter { nodeIDs.contains($0.id) && !$0.isLocked }.map(\.id))
-        guard !removableNodeIDs.isEmpty else { return }
-        var nextDoc = document
-        nextDoc.nodes.removeAll { removableNodeIDs.contains($0.id) }
-        nextDoc.connectors.removeAll { removableNodeIDs.contains($0.fromNodeID) || removableNodeIDs.contains($0.toNodeID) }
-        selectedNodeIDs.subtract(removableNodeIDs)
-        if let swapID = swappingNodeID, removableNodeIDs.contains(swapID) {
+        let assetIDs: [UUID] = {
+            var seen = Set<UUID>()
+            return frag.nodes.compactMap { node in
+                guard let id = node.referencedAssetID, seen.insert(id).inserted else { return nil }
+                return id
+            }
+        }()
+
+        let encoded = frag.encodeData()
+        if !assetIDs.isEmpty {
+            callbacks.onCutAssets(assetIDs)
+            if let encoded {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(80))
+                    let pb = NSPasteboard.general
+                    pb.addTypes([Self.boardFragmentPasteboardType], owner: nil)
+                    pb.setData(encoded, forType: Self.boardFragmentPasteboardType)
+                }
+            }
+        } else if let encoded {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.declareTypes([Self.boardFragmentPasteboardType], owner: nil)
+            pb.setData(encoded, forType: Self.boardFragmentPasteboardType)
+            callbacks.onShowNotice("已剪切 \(frag.nodes.count) 项画布元素", "scissors")
+        }
+
+        let nextDoc = BoardCommands.delete(document, ids: nodeIDs)
+        guard nextDoc != document else { return }
+        let remainingIDs = Set(nextDoc.nodes.map(\.id))
+        let removedIDs = selectedNodeIDs.subtracting(remainingIDs)
+        selectedNodeIDs.subtract(removedIDs)
+        if let swapID = swappingNodeID, !remainingIDs.contains(swapID) {
             callbacks.onSelectSwapTarget(nil)
         }
-        callbacks.onCommitDocument(nextDoc)
+        commitBoard(nextDoc, actionName: "剪切元素")
+        if nextDoc.referencedAssetIDs != document.referencedAssetIDs {
+            callbacks.onBoardContentChanged()
+        }
     }
 
     func clearCanvasSelection() {

@@ -6,17 +6,20 @@ import UniformTypeIdentifiers
 extension MoodboardCanvasView {
     // MARK: - Camera & Coordinate Helpers
 
+    func commitBoard(_ nextDoc: MoodboardDocument, actionName: String? = nil, coalescingKey: String? = nil) {
+        if let onCommitAction = callbacks.onCommitAction {
+            onCommitAction(nextDoc, actionName, coalescingKey)
+        } else {
+            callbacks.onCommitDocument(nextDoc)
+        }
+    }
+
     func screenToWorld(_ pt: CGPoint) -> CGPoint {
         camera.screenToWorld(pt, viewportSize: viewportSize)
     }
 
     func enclosedChildIDs(in groupNode: BoardNode) -> [UUID] {
-        document.nodes.filter { other in
-            guard other.id != groupNode.id, !other.isLocked else { return false }
-            if case .groupFrame = other.kind { return false }
-            let center = CGPoint(x: other.frame.midX, y: other.frame.midY)
-            return ConnectorGeometry.containsPoint(center, in: groupNode.frame.cgRect, rotationDegrees: groupNode.rotationDegrees)
-        }.map(\.id)
+        BoardGeometry.groupMembers(for: groupNode, in: document.nodes, includeLocked: false)
     }
 
     func updateLiveGroupReflow(for groupRect: BoardRect) {
@@ -99,27 +102,37 @@ extension MoodboardCanvasView {
     }
 
     func fitBoardToScreen() {
-        guard !document.nodes.isEmpty else {
+        guard let bounds = BoardGeometry.contentBoundingBox(of: document) else {
             camera.set(
                 center: CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5),
                 zoom: 1.0
             )
+            persistCameraViewport()
             return
         }
-        let minX = document.nodes.map(\.frame.minX).min() ?? 0
-        let minY = document.nodes.map(\.frame.minY).min() ?? 0
-        let maxX = document.nodes.map(\.frame.maxX).max() ?? 800
-        let maxY = document.nodes.map(\.frame.maxY).max() ?? 600
-        let w = max(200, maxX - minX)
-        let h = max(200, maxY - minY)
+        fitWorldBoundsToScreen(bounds)
+    }
+
+    func fitSelectionToScreen() {
+        let selectedNodes = document.nodes.filter { selectedNodeIDs.contains($0.id) }
+        guard let bounds = BoardGeometry.unionBoundingBox(of: selectedNodes) else {
+            fitBoardToScreen()
+            return
+        }
+        fitWorldBoundsToScreen(bounds)
+    }
+
+    func fitWorldBoundsToScreen(_ bounds: BoardRect) {
+        let w = max(160, bounds.width)
+        let h = max(160, bounds.height)
         let fitZoom = min(
-            (viewportSize.width - 120) / CGFloat(w),
-            (viewportSize.height - 160) / CGFloat(h)
+            max(120, viewportSize.width - 120) / CGFloat(w),
+            max(120, viewportSize.height - 160) / CGFloat(h)
         )
         withAnimation(CanvasMotion.accessible(CanvasMotion.uiSpring, reduced: reduceMotion)) {
             camera.set(
-                center: CGPoint(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5),
-                zoom: max(0.22, min(1.8, fitZoom))
+                center: CGPoint(x: bounds.midX, y: bounds.midY),
+                zoom: max(0.08, min(2.4, fitZoom))
             )
         }
         persistCameraViewport()
@@ -172,8 +185,9 @@ extension MoodboardCanvasView {
             selectedNodeIDs: selectedNodeIDs,
             assetsByID: assetsByID
         )
+        guard tidied != document else { return }
         withAnimation(CanvasMotion.accessible(CanvasMotion.gestureSpring, reduced: reduceMotion)) {
-            callbacks.onCommitDocument(tidied)
+            commitBoard(tidied, actionName: "整理排版")
         }
     }
 
@@ -387,73 +401,103 @@ extension MoodboardCanvasView {
     }
 
     func toggleLock(nodeID: UUID) {
-        var nextDoc = document
-        guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
-        nextDoc.nodes[idx].isLocked.toggle()
-        callbacks.onCommitDocument(nextDoc)
+        let ids = effectiveNodeIDs(including: nodeID)
+        _ = toggleLockSelection(ids: ids)
     }
 
-    func addNoteNode() {
+    func addNoteNode(at worldPoint: BoardPoint? = nil) {
         var nextDoc = document
-        let spawn = camera.center
+        let spawn = worldPoint ?? BoardPoint(camera.center)
+        let occupied = nextDoc.nodes.compactMap { node -> BoardRect? in
+            if case .groupFrame = node.kind { return nil }
+            return BoardGeometry.rotatedBoundingBox(of: node)
+        }
+        let placed = BoardGeometry.dealFrames(
+            sizes: [BoardSize(width: 260, height: 180)],
+            around: spawn,
+            avoiding: worldPoint == nil ? occupied : [],
+            gap: 20
+        ).first ?? BoardRect(x: spawn.x - 130, y: spawn.y - 90, width: 260, height: 180)
         let node = BoardNode(
-            kind: .note(title: "便签", text: "输入便签…", style: .warm, fontSize: 14),
-            frame: BoardRect(x: Double(spawn.x - 130), y: Double(spawn.y - 90), width: 260, height: 180),
+            kind: .note(title: "", text: "", style: .warm, fontSize: 14),
+            frame: placed,
             zIndex: (nextDoc.nodes.map(\.zIndex).max() ?? 0) + 1,
             editorialOrder: nextDoc.nodes.count
         )
         nextDoc.nodes.append(node)
         selectedNodeIDs = [node.id]
-        callbacks.onCommitDocument(nextDoc)
+        selectedConnectorID = nil
+        commitBoard(nextDoc, actionName: "新建便签")
     }
 
-    func addGroupFrameNode() {
+    func addGroupFrameNode(at worldPoint: BoardPoint? = nil) {
         var nextDoc = document
-        let spawn = camera.center
+        let spawn = worldPoint ?? BoardPoint(camera.center)
+        let minGroupZ = nextDoc.nodes.compactMap { node -> Int? in
+            if case .groupFrame = node.kind { return node.zIndex }
+            return nil
+        }.max() ?? -11
         let node = BoardNode(
             kind: .groupFrame(title: "分组", tint: .sand),
-            frame: BoardRect(x: Double(spawn.x - 220), y: Double(spawn.y - 160), width: 440, height: 320),
-            zIndex: -10,
+            frame: BoardRect(x: spawn.x - 220, y: spawn.y - 160, width: 440, height: 320),
+            zIndex: min(minGroupZ + 1, -1),
             editorialOrder: nextDoc.nodes.count
         )
         nextDoc.nodes.append(node)
         selectedNodeIDs = [node.id]
-        callbacks.onCommitDocument(nextDoc)
+        selectedConnectorID = nil
+        commitBoard(nextDoc, actionName: "新建分组框")
     }
 
-    func addPaletteStripNode() {
+    func addPaletteStripNode(at worldPoint: BoardPoint? = nil) {
         var nextDoc = document
-        let spawn = camera.center
+        let spawn = worldPoint ?? BoardPoint(camera.center)
         let colors = nextDoc.extractedPalette.isEmpty
             ? [LabColor.fromHex("#C8B8A6"), LabColor.fromHex("#5C6B73"), LabColor.fromHex("#253237"), LabColor.fromHex("#E0D6CC")]
             : nextDoc.extractedPalette
+        let occupied = nextDoc.nodes.compactMap { node -> BoardRect? in
+            if case .groupFrame = node.kind { return nil }
+            return BoardGeometry.rotatedBoundingBox(of: node)
+        }
+        let placed = BoardGeometry.dealFrames(
+            sizes: [BoardSize(width: 420, height: 84)],
+            around: spawn,
+            avoiding: worldPoint == nil ? occupied : [],
+            gap: 20
+        ).first ?? BoardRect(x: spawn.x - 210, y: spawn.y - 42, width: 420, height: 84)
         let node = BoardNode(
             kind: .paletteStrip(colors: colors, autoSyncWithBoard: true),
-            frame: BoardRect(x: Double(spawn.x - 210), y: Double(spawn.y - 42), width: 420, height: 84),
+            frame: placed,
             zIndex: (nextDoc.nodes.map(\.zIndex).max() ?? 0) + 1,
             editorialOrder: nextDoc.nodes.count
         )
         nextDoc.nodes.append(node)
         selectedNodeIDs = [node.id]
-        callbacks.onCommitDocument(nextDoc)
+        selectedConnectorID = nil
+        commitBoard(nextDoc, actionName: "添加色卡条")
     }
 
-    func updateNote(boardID: UUID, nodeID: UUID, title: String?, text: String, style: NoteStyle, fontSize: Double) {
+    func updateNote(boardID: UUID, nodeID: UUID, title: String?, text: String, style: NoteStyle, fontSize: Double, actionName: String = "编辑便签", coalescingKey: String? = nil) {
         // Always read the latest live document from `liveDocRef` and verify board identity so
-        // 450ms debounced note flushes never overwrite concurrent drags/Undos or a newly switched board.
+        // debounced note flushes never overwrite concurrent drags/Undos or a newly switched board.
         guard var nextDoc = liveDocRef.document, nextDoc.id == boardID else { return }
         guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
-        nextDoc.nodes[idx].kind = .note(title: title, text: text, style: style, fontSize: fontSize)
+        let clampedFont = max(12.0, min(96.0, fontSize))
+        let nextKind = BoardNodeKind.note(title: title, text: text, style: style, fontSize: clampedFont)
+        guard nextDoc.nodes[idx].kind != nextKind else { return }
+        nextDoc.nodes[idx].kind = nextKind
         nextDoc.nodes[idx].updatedAt = Date()
-        callbacks.onCommitDocument(nextDoc)
+        commitBoard(nextDoc, actionName: actionName, coalescingKey: coalescingKey ?? "note-\(nodeID.uuidString)")
     }
 
     func updateGroupFrame(boardID: UUID, nodeID: UUID, title: String, tint: GroupTint) {
         guard var nextDoc = liveDocRef.document, nextDoc.id == boardID else { return }
         guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
-        nextDoc.nodes[idx].kind = .groupFrame(title: title, tint: tint)
+        let nextKind = BoardNodeKind.groupFrame(title: title, tint: tint)
+        guard nextDoc.nodes[idx].kind != nextKind else { return }
+        nextDoc.nodes[idx].kind = nextKind
         nextDoc.nodes[idx].updatedAt = Date()
-        callbacks.onCommitDocument(nextDoc)
+        commitBoard(nextDoc, actionName: "编辑分组框", coalescingKey: "group-\(nodeID.uuidString)")
     }
 
     func togglePaletteAutoSync(nodeID: UUID) {
@@ -461,49 +505,40 @@ extension MoodboardCanvasView {
         guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }),
               case .paletteStrip(let colors, let autoSync) = nextDoc.nodes[idx].kind else { return }
         nextDoc.nodes[idx].kind = .paletteStrip(colors: colors, autoSyncWithBoard: !autoSync)
-        callbacks.onCommitDocument(nextDoc)
+        nextDoc.nodes[idx].updatedAt = Date()
+        commitBoard(nextDoc, actionName: autoSync ? "固定色卡" : "同步全板色板")
     }
 
     func removeNode(id: UUID) {
-        var nextDoc = document
-        nextDoc.nodes.removeAll { $0.id == id }
-        nextDoc.connectors.removeAll { $0.fromNodeID == id || $0.toNodeID == id }
-        selectedNodeIDs.remove(id)
-        if swappingNodeID == id {
+        let targets = effectiveNodeIDs(including: id)
+        let nextDoc = BoardCommands.delete(document, ids: targets)
+        guard nextDoc != document else { return }
+        let remainingIDs = Set(nextDoc.nodes.map(\.id))
+        selectedNodeIDs = selectedNodeIDs.intersection(remainingIDs)
+        if let swapID = swappingNodeID, !remainingIDs.contains(swapID) {
             callbacks.onSelectSwapTarget(nil)
         }
-        callbacks.onCommitDocument(nextDoc)
+        commitBoard(nextDoc, actionName: "移除元素")
+        if nextDoc.referencedAssetIDs != document.referencedAssetIDs {
+            callbacks.onBoardContentChanged()
+        }
     }
 
     func deleteCurrentSelection() {
-        var nextDoc = document
-        var changed = false
-        if !selectedNodeIDs.isEmpty {
-            let removableIDs = Set(
-                nextDoc.nodes
-                    .filter { selectedNodeIDs.contains($0.id) && !$0.isLocked }
-                    .map(\.id)
-            )
-            if !removableIDs.isEmpty {
-                nextDoc.nodes.removeAll { removableIDs.contains($0.id) }
-                nextDoc.connectors.removeAll { removableIDs.contains($0.fromNodeID) || removableIDs.contains($0.toNodeID) }
-                selectedNodeIDs.subtract(removableIDs)
-                if let swapID = swappingNodeID, removableIDs.contains(swapID) {
-                    callbacks.onSelectSwapTarget(nil)
-                }
-                changed = true
-            }
-        }
-        if let connID = selectedConnectorID {
-            let before = nextDoc.connectors.count
-            nextDoc.connectors.removeAll { $0.id == connID }
+        let connSet: Set<UUID> = selectedConnectorID.map { [$0] } ?? []
+        let nextDoc = BoardCommands.delete(document, ids: selectedNodeIDs, connectorIDs: connSet)
+        guard nextDoc != document else { return }
+        let remainingIDs = Set(nextDoc.nodes.map(\.id))
+        selectedNodeIDs = selectedNodeIDs.intersection(remainingIDs)
+        if let connID = selectedConnectorID, !nextDoc.connectors.contains(where: { $0.id == connID }) {
             selectedConnectorID = nil
-            if nextDoc.connectors.count != before {
-                changed = true
-            }
         }
-        if changed {
-            callbacks.onCommitDocument(nextDoc)
+        if let swapID = swappingNodeID, !remainingIDs.contains(swapID) {
+            callbacks.onSelectSwapTarget(nil)
+        }
+        commitBoard(nextDoc, actionName: "删除选中元素")
+        if nextDoc.referencedAssetIDs != document.referencedAssetIDs {
+            callbacks.onBoardContentChanged()
         }
     }
 
