@@ -3984,7 +3984,7 @@ public struct MainWindowView: View {
                         }
                     },
                     onPinpointAnnotateNode: { nodeID, assetID, targetQuery, noteText in
-                        coordinator.showToast("正在定位「\(targetQuery)」并生成指物批注…", icon: "scope")
+                        coordinator.showToast("正在定位「\(targetQuery)」并生成指向批注…", icon: "scope")
                         Task {
                             let res = await moodboards.pinpointAnnotateNode(
                                 nodeID: nodeID,
@@ -3996,7 +3996,7 @@ public struct MainWindowView: View {
                             switch res {
                             case .success(let region):
                                 coordinator.showToast(
-                                    region.found ? "已添加指物批注：\(region.summary)" : region.summary,
+                                    region.found ? "已添加指向批注：\(region.summary)" : region.summary,
                                     icon: region.found ? "scope" : "questionmark.circle",
                                     tone: region.found ? .neutral : .warning
                                 )

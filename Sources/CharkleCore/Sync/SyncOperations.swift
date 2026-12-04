@@ -67,7 +67,8 @@ nonisolated struct BoardChanges: Codable, Sendable {
         strokes = CollectionChanges(value.inkStrokes, diff: previous?.inkStrokes ?? [])
     }
 
-    static let excluded: Set<String> = ["id", "nodes", "connectors", "inkStrokes", "updatedAt", "updatedHLC"]
+    static let localOnly: Set<String> = ["viewportCenter", "viewportZoom"]
+    static let excluded = localOnly.union(["id", "nodes", "connectors", "inkStrokes", "updatedAt", "updatedHLC"])
     var isEmpty: Bool { fields.isEmpty && nodes.isEmpty && connectors.isEmpty && strokes.isEmpty }
 }
 
@@ -256,7 +257,13 @@ extension LibraryDatabase {
         }
         let delta = try BoardChanges(board, diff: self.board(id: board.id))
         if !delta.isEmpty { try record(.board(delta)) }
-        return try self.board(id: board.id) ?? board
+        var stored = try self.board(id: board.id) ?? board
+        if stored.viewportCenter != board.viewportCenter || stored.viewportZoom != board.viewportZoom {
+            stored.viewportCenter = board.viewportCenter
+            stored.viewportZoom = board.viewportZoom
+            try put(stored)
+        }
+        return stored
     }
 
     /// Rebuilds the sync operation queue cleanly from the authoritative local library state when

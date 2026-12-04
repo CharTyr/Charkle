@@ -1057,7 +1057,7 @@ public struct SidebarView: View {
                             }
                         } label: {
                             Label(
-                                "保留整板离线",
+                                "保留本地",
                                 systemImage: board.pinnedOffline ? "checkmark" : "arrow.down.circle"
                             )
                         }

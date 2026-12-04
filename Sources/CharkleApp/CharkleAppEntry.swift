@@ -1318,10 +1318,32 @@ struct CharkleApp: App {
     @FocusedValue(\.pasteAndLink) private var pasteAndLink
     private let runtime = CharkleRuntime.shared
 
+    @State private var textEditorHasFocus = false
+
+    private var isMoodboardDestination: Bool {
+        runtime.coordinator.isViewingMoodboard || runtime.coordinator.selectedDestination == .moodboardsHome
+    }
+
+    private var gallerySelectionUnavailable: Bool {
+        isMoodboardDestination || runtime.coordinator.selectedDestination == .pinterest
+            || (runtime.activeSession?.library.selectedAssetIDs.isEmpty ?? true)
+    }
+
+    private var boardUndoStore: MoodboardStore? {
+        guard runtime.coordinator.isViewingMoodboard, !runtime.coordinator.isModalOverlayPresented,
+              !textEditorHasFocus else { return nil }
+        return runtime.activeSession?.moodboards
+    }
+
     var body: some Scene {
         WindowGroup("Charkle", id: "main") {
             MainWindowSceneHost(runtime: runtime)
                 .frame(minWidth: 800, minHeight: 620)
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didUpdateNotification)) { note in
+                    guard (note.object as? NSWindow)?.isKeyWindow == true else { return }
+                    let editing = Self.isEditingTextInKeyWindow()
+                    if textEditorHasFocus != editing { textEditorHasFocus = editing }
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1360, height: 860)
@@ -1380,15 +1402,23 @@ struct CharkleApp: App {
 
                 Divider()
 
+                Button("保存情绪板") {
+                    guard runtime.coordinator.isViewingMoodboard, let session = runtime.activeSession else { return }
+                    NotificationCenter.default.post(name: AppCoordinatorStore.willCheckMoodboardUnsavedChangesNotification, object: nil)
+                    Task { await session.moodboards.retrySaveNow() }
+                }
+                .keyboardShortcut("s", modifiers: .command)
+                .disabled(!runtime.coordinator.isViewingMoodboard || runtime.activeSession == nil)
+
                 Button("用默认应用打开") {
-                    guard let session = runtime.activeSession else { return }
+                    guard !gallerySelectionUnavailable, let session = runtime.activeSession else { return }
                     let selection = session.library.selectedAssetIDs
                     let ordered = session.library.assets.compactMap { selection.contains($0.id) ? $0.id : nil }
                     let ids = ordered.count == selection.count ? ordered : Array(selection)
                     Task { await session.library.openWithDefaultApp(ids) }
                 }
                 .keyboardShortcut("o", modifiers: .command)
-                .disabled(runtime.activeSession?.library.selectedAssetIDs.isEmpty ?? true)
+                .disabled(gallerySelectionUnavailable)
 
                 Button("导入素材包（.eaglepack / .library / .pur）…") {
                     runtime.presentMaterialPackageImportPanel()
@@ -1411,33 +1441,33 @@ struct CharkleApp: App {
             }
 
             CommandGroup(replacing: .undoRedo) {
-                Button("撤销") {
+                Button(boardUndoStore?.undoActionName.map { "撤销「\($0)」" } ?? "撤销") {
                     if Self.isEditingTextInKeyWindow() {
                         _ = NSApp?.sendAction(Selector(("undo:")), to: nil, from: nil)
                     } else if let session = runtime.activeSession,
                         runtime.coordinator.isViewingMoodboard
-                        && !runtime.coordinator.isModalOverlayPresented
-                        && session.moodboards.canUndo {
+                        && !runtime.coordinator.isModalOverlayPresented {
                         session.moodboards.undo()
                     } else {
                         _ = NSApp?.sendAction(Selector(("undo:")), to: nil, from: nil)
                     }
                 }
                 .keyboardShortcut("z", modifiers: .command)
+                .disabled(boardUndoStore?.canUndo == false)
 
-                Button("重做") {
+                Button(boardUndoStore?.redoActionName.map { "重做「\($0)」" } ?? "重做") {
                     if Self.isEditingTextInKeyWindow() {
                         _ = NSApp?.sendAction(Selector(("redo:")), to: nil, from: nil)
                     } else if let session = runtime.activeSession,
                         runtime.coordinator.isViewingMoodboard
-                        && !runtime.coordinator.isModalOverlayPresented
-                        && session.moodboards.canRedo {
+                        && !runtime.coordinator.isModalOverlayPresented {
                         session.moodboards.redo()
                     } else {
                         _ = NSApp?.sendAction(Selector(("redo:")), to: nil, from: nil)
                     }
                 }
                 .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(boardUndoStore?.canRedo == false)
             }
 
             CommandGroup(after: .pasteboard) {
@@ -1464,7 +1494,8 @@ struct CharkleApp: App {
                         _ = NSApp?.sendAction(#selector(NSResponder.deleteToBeginningOfLine(_:)), to: nil, from: nil)
                         return
                     }
-                    guard let session = runtime.activeSession else { return }
+                    guard !gallerySelectionUnavailable, runtime.coordinator.selectedDestination != .trash,
+                          !runtime.coordinator.isModalOverlayPresented, let session = runtime.activeSession else { return }
                     let selectedSet = session.library.selectedAssetIDs
                     let ordered = session.library.assets.compactMap { selectedSet.contains($0.id) ? $0.id : nil }
                     let ids = ordered.count == selectedSet.count ? ordered : Array(selectedSet)
@@ -1505,8 +1536,7 @@ struct CharkleApp: App {
                 .keyboardShortcut(.delete, modifiers: .command)
                 .disabled(
                     !runtime.isReady
-                        || (runtime.activeSession?.library.selectedAssetIDs.isEmpty ?? true)
-                        || runtime.coordinator.isViewingMoodboard
+                        || gallerySelectionUnavailable
                         || runtime.coordinator.selectedDestination == .trash
                         || runtime.coordinator.isModalOverlayPresented
                 )
@@ -1537,7 +1567,8 @@ struct CharkleApp: App {
                     runtime.coordinator.isVisualFilterBarPresented.toggle()
                 }
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(!runtime.isReady)
+                .disabled(!runtime.isReady || isMoodboardDestination || runtime.coordinator.selectedDestination == .pinterest
+                    || runtime.coordinator.isModalOverlayPresented)
 
                 Button("显示 / 隐藏右侧检查器") {
                     guard runtime.isReady else { return }
@@ -1568,7 +1599,7 @@ struct CharkleApp: App {
                         }
                     }
                 }
-                .disabled(!runtime.isReady)
+                .disabled(!runtime.isReady || isMoodboardDestination)
 
                 Divider()
 

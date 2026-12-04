@@ -32,8 +32,15 @@ public final class MoodboardStore {
     public var candidatePool: [ScoredAsset] = []
     public var swappingNodeID: UUID?
 
-    public var undoStack: [MoodboardDocument] = []
-    public var redoStack: [MoodboardDocument] = []
+    public struct UndoEntry {
+        public let snapshot: MoodboardDocument
+        public let actionName: String?
+        public let coalescingKey: String?
+        public fileprivate(set) var timestamp: Date
+    }
+
+    public private(set) var undoStack: [UndoEntry] = []
+    public private(set) var redoStack: [UndoEntry] = []
 
     public var proposal: MoodboardProposal?
     public var agentTrace: [MoodboardAgentStep] = []
@@ -61,10 +68,13 @@ public final class MoodboardStore {
     @ObservationIgnored private nonisolated(unsafe) var appLifecycleObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var latestViewportOverride: (boardID: UUID, center: BoardPoint, zoom: Double)?
     @ObservationIgnored private var openRequestGeneration: UInt64 = 0
+    @ObservationIgnored private var reloadGeneration: UInt64 = 0
     @ObservationIgnored private var curateRequestGeneration: UInt64 = 0
     @ObservationIgnored private var candidateRequestGeneration: UInt64 = 0
     @ObservationIgnored private var candidateRefreshTask: Task<Void, Never>?
-    private let maxUndoDepth: Int = 45
+    @ObservationIgnored private var activeRefinementTask: Task<Void, Never>?
+    @ObservationIgnored private var refinementGeneration: UInt64 = 0
+    private let maxUndoDepth = 80
 
     public init(
         engine: any CharkleEngineProtocol,
@@ -91,6 +101,7 @@ public final class MoodboardStore {
         inFlightSaveTask?.cancel()
         autoRetryTask?.cancel()
         candidateRefreshTask?.cancel()
+        activeRefinementTask?.cancel()
         for observer in appLifecycleObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -98,6 +109,9 @@ public final class MoodboardStore {
 
     public var canUndo: Bool { !undoStack.isEmpty }
     public var canRedo: Bool { !redoStack.isEmpty }
+
+    public var undoActionName: String? { undoStack.last?.actionName }
+    public var redoActionName: String? { redoStack.last?.actionName }
 
     public var hasUnsavedChanges: Bool {
         _ = saveState
@@ -200,6 +214,7 @@ public final class MoodboardStore {
     }
 
     private func resetPersistenceStateForBoardTransition() {
+        cancelRefinement()
         editSessionToken &+= 1
         saveDebounceTask?.cancel()
         saveDebounceTask = nil
@@ -399,6 +414,7 @@ public final class MoodboardStore {
     /// Cancels debounce/retry tasks and clears dirty state without writing to disk.
     @MainActor
     public func discardUnsavedChanges() {
+        cancelRefinement()
         editSessionToken &+= 1
         saveDebounceTask?.cancel()
         saveDebounceTask = nil
@@ -480,6 +496,7 @@ public final class MoodboardStore {
 
     @discardableResult
     public func openBoard(id: UUID) async -> Bool {
+        cancelRefinement()
         if hasUnsavedChanges {
             guard await flushPendingSave() else { return false }
         } else {
@@ -489,26 +506,9 @@ public final class MoodboardStore {
         openRequestGeneration &+= 1
         let requestGen = openRequestGeneration
         do {
-            if var doc = try await engine.fetchBoard(id: id) {
+            if let fetched = try await engine.fetchBoard(id: id),
+               let doc = await freezeLegacyBoardIfNeeded(fetched, while: { self.openRequestGeneration == requestGen }) {
                 guard openRequestGeneration == requestGen else { return false }
-                // Silently migrate legacy/MCP `.autoEditorial` boards into `.freeform` BEFORE
-                // publishing `activeBoard` so opening never pushes a bogus Undo entry.
-                if doc.mode.isAutoEditorial {
-                    var assetsByID: [UUID: AssetRecord] = [:]
-                    for refID in Set(doc.referencedAssetIDs) {
-                        if let asset = try? await engine.fetchAsset(id: refID) {
-                            assetsByID[refID] = asset
-                        }
-                    }
-                    guard openRequestGeneration == requestGen else { return false }
-                    let frozen = EditorialLayoutSolver.freezeIntoFreeform(
-                        document: doc,
-                        containerWidth: 1080,
-                        assetsByID: assetsByID
-                    )
-                    doc = (try? await engine.saveBoard(frozen)) ?? frozen
-                    guard openRequestGeneration == requestGen else { return false }
-                }
                 resetPersistenceStateForBoardTransition()
                 activeBoard = doc
                 undoStack.removeAll()
@@ -527,22 +527,57 @@ public final class MoodboardStore {
         }
     }
 
+    /// Publish legacy boards in canvas coordinates without creating an editing revision.
+    private func freezeLegacyBoardIfNeeded(
+        _ document: MoodboardDocument, preserveViewport: Bool = false, while isCurrent: () -> Bool
+    ) async -> MoodboardDocument? {
+        guard isCurrent() else { return nil }
+        guard document.mode.isAutoEditorial else { return document }
+        var assetsByID: [UUID: AssetRecord] = [:]
+        for id in Set(document.referencedAssetIDs) {
+            assetsByID[id] = try? await engine.fetchAsset(id: id)
+        }
+        guard isCurrent() else { return nil }
+        var frozen = EditorialLayoutSolver.freezeIntoFreeform(document: document, containerWidth: 1080, assetsByID: assetsByID)
+        if preserveViewport {
+            frozen.viewportCenter = document.viewportCenter
+            frozen.viewportZoom = document.viewportZoom
+        }
+        var snapshot = frozen
+        if let camera = latestViewportOverride, camera.boardID == document.id {
+            snapshot.viewportCenter = camera.center
+            snapshot.viewportZoom = camera.zoom
+        }
+        return (try? await engine.saveBoard(snapshot)) ?? frozen
+    }
+
     public func reloadActiveBoardIfNeeded(id: UUID) async {
         guard activeBoard?.id == id, !hasUnsavedChanges else { return }
-        if let fresh = try? await engine.fetchBoard(id: id) {
-            guard activeBoard?.id == id, !hasUnsavedChanges else { return }
-            saveDebounceTask?.cancel()
-            saveDebounceTask = nil
-            viewportSaveTask?.cancel()
-            viewportSaveTask = nil
-            latestViewportOverride = nil
-            activeBoard = fresh
-            await refreshBoards()
+        let session = editSessionToken
+        let revision = documentEditRevision
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
+        func isCurrent() -> Bool {
+            reloadGeneration == generation && activeBoard?.id == id && editSessionToken == session
+                && documentEditRevision == revision && !hasUnsavedChanges
         }
+        guard let fetched = try? await engine.fetchBoard(id: id),
+              let fresh = await freezeLegacyBoardIfNeeded(fetched, preserveViewport: true, while: isCurrent),
+              isCurrent(), let current = activeBoard else { return }
+        if current.nodes != fresh.nodes || current.connectors != fresh.connectors || current.inkStrokes != fresh.inkStrokes
+            || current.title != fresh.title || current.subtitle != fresh.subtitle {
+            cancelRefinement()
+            undoStack.removeAll()
+            redoStack.removeAll()
+        }
+        // Keep the durable camera here. A newer pan remains in latestViewportOverride until C2 writes it.
+        activeBoard = fresh
+        await refreshBoards()
     }
 
     @discardableResult
     public func createBlankBoard(title: String = "未命名情绪板") async -> MoodboardDocument? {
+        cancelRefinement()
         if hasUnsavedChanges {
             guard await flushPendingSave() else { return nil }
         } else {
@@ -571,6 +606,7 @@ public final class MoodboardStore {
 
     @discardableResult
     public func createBoardFromSelection(assetIDs: [UUID], title: String = "精选情绪板") async -> MoodboardDocument? {
+        cancelRefinement()
         guard !assetIDs.isEmpty else { return await createBlankBoard(title: title) }
         if hasUnsavedChanges {
             guard await flushPendingSave() else { return nil }
@@ -600,6 +636,56 @@ public final class MoodboardStore {
             candidatePool = prop.candidatePool
             undoStack.removeAll()
             redoStack.removeAll()
+            await refreshBoards()
+            return saved
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func duplicateBoard(_ boardID: UUID) async -> MoodboardDocument? {
+        do {
+            let source: MoodboardDocument
+            if let current = activeBoard, current.id == boardID {
+                source = viewportOnlySnapshotIfDirty() ?? current
+            } else if let fetched = try await engine.fetchBoard(id: boardID) {
+                source = fetched
+            } else {
+                lastError = "找不到要复制的情绪板"
+                return nil
+            }
+            let now = Date()
+            var nodeIDs: [UUID: UUID] = [:]
+            let nodes = source.nodes.map { node in
+                let copy = BoardNode(kind: node.kind, frame: node.frame, zIndex: node.zIndex,
+                                     rotationDegrees: node.rotationDegrees, flipHorizontal: node.flipHorizontal,
+                                     flipVertical: node.flipVertical, isLocked: node.isLocked,
+                                     editorialOrder: node.editorialOrder, updatedAt: now)
+                nodeIDs[node.id] = copy.id
+                return copy
+            }
+            var connectors: [BoardConnector] = []
+            for link in source.connectors {
+                guard let from = nodeIDs[link.fromNodeID], let to = nodeIDs[link.toNodeID] else {
+                    continue
+                }
+                connectors.append(BoardConnector(fromNodeID: from, fromAnchor: link.fromAnchor, fromNormalizedPoint: link.fromNormalizedPoint,
+                                      toNodeID: to, toAnchor: link.toAnchor, toNormalizedPoint: link.toNormalizedPoint,
+                                      label: link.label, colorHex: link.colorHex, style: link.style, dashed: link.dashed, updatedAt: now))
+            }
+            let strokes = source.inkStrokes.map { stroke in
+                InkStroke(points: stroke.points, colorHex: stroke.colorHex, lineWidth: stroke.lineWidth,
+                          opacity: stroke.opacity, zIndex: stroke.zIndex, createdAt: now)
+            }
+            let copy = MoodboardDocument(
+                title: "\(source.title) 副本", subtitle: source.subtitle, mode: source.mode,
+                nodes: nodes, connectors: connectors, inkStrokes: strokes,
+                extractedPalette: source.extractedPalette, candidateAssetIDs: source.candidateAssetIDs,
+                pinnedOffline: source.pinnedOffline, viewportCenter: source.viewportCenter, viewportZoom: source.viewportZoom,
+                createdAt: now, updatedAt: now
+            )
+            let saved = try await engine.saveBoard(copy)
             await refreshBoards()
             return saved
         } catch {
@@ -664,7 +750,7 @@ public final class MoodboardStore {
             guard nextTitle != active.title || subtitle != active.subtitle else { return }
             active.title = nextTitle
             active.subtitle = subtitle
-            commitMutation(active)
+            commitMutation(active, actionName: "编辑画板信息", coalescingKey: "boardHeader")
             return
         }
         do {
@@ -683,16 +769,22 @@ public final class MoodboardStore {
 
     // MARK: - Value-Type Undo / Redo & Debounced Save
 
-    public func commitMutation(_ nextDoc: MoodboardDocument, recordUndo: Bool = true) {
+    public func commitMutation(
+        _ nextDoc: MoodboardDocument, recordUndo: Bool = true, actionName: String? = nil, coalescingKey: String? = nil
+    ) {
         // Guard against stale async flushes (e.g. debounced note/group edits firing onDisappear
         // after switching to another board) overwriting the newly active moodboard.
         guard let currentActive = activeBoard, currentActive.id == nextDoc.id else { return }
         viewportSaveTask?.cancel()
         viewportSaveTask = nil
         if recordUndo, currentActive != nextDoc {
-            undoStack.append(currentActive)
-            if undoStack.count > maxUndoDepth {
-                undoStack.removeFirst(undoStack.count - maxUndoDepth)
+            let now = Date()
+            if let key = coalescingKey, let last = undoStack.last, last.coalescingKey == key,
+               now.timeIntervalSince(last.timestamp) <= 1.2 {
+                undoStack[undoStack.count - 1].timestamp = now
+            } else {
+                undoStack.append(UndoEntry(snapshot: currentActive, actionName: actionName, coalescingKey: coalescingKey, timestamp: now))
+                if undoStack.count > maxUndoDepth { undoStack.removeFirst() }
             }
             redoStack.removeAll()
         }
@@ -741,29 +833,34 @@ public final class MoodboardStore {
     }
 
     public func undo() {
-        guard var previous = undoStack.popLast(), let current = activeBoard, previous.id == current.id else { return }
-        viewportSaveTask?.cancel()
-        viewportSaveTask = nil
-        redoStack.append(current)
-        if let override = latestViewportOverride, override.boardID == previous.id {
-            previous.viewportCenter = override.center
-            previous.viewportZoom = override.zoom
-        }
-        previous.updatedAt = Date()
-        recordDocumentMutation(previous)
+        guard let current = activeBoard, let entry = undoStack.last, entry.snapshot.id == current.id else { return }
+        undoStack.removeLast()
+        redoStack.append(UndoEntry(snapshot: current, actionName: entry.actionName, coalescingKey: nil, timestamp: Date()))
+        restore(entry.snapshot, preserving: current)
     }
 
     public func redo() {
-        guard var next = redoStack.popLast(), let current = activeBoard, next.id == current.id else { return }
+        guard let current = activeBoard, let entry = redoStack.last, entry.snapshot.id == current.id else { return }
+        redoStack.removeLast()
+        undoStack.append(UndoEntry(snapshot: current, actionName: entry.actionName, coalescingKey: nil, timestamp: Date()))
+        restore(entry.snapshot, preserving: current)
+    }
+
+    private func restore(_ snapshot: MoodboardDocument, preserving current: MoodboardDocument) {
         viewportSaveTask?.cancel()
         viewportSaveTask = nil
-        undoStack.append(current)
-        if let override = latestViewportOverride, override.boardID == next.id {
-            next.viewportCenter = override.center
-            next.viewportZoom = override.zoom
+        var restored = snapshot
+        restored.pinnedOffline = current.pinnedOffline
+        restored.candidateAssetIDs = current.candidateAssetIDs
+        restored.updatedHLC = current.updatedHLC
+        restored.viewportCenter = current.viewportCenter
+        restored.viewportZoom = current.viewportZoom
+        if let viewport = latestViewportOverride, viewport.boardID == current.id {
+            restored.viewportCenter = viewport.center
+            restored.viewportZoom = viewport.zoom
         }
-        next.updatedAt = Date()
-        recordDocumentMutation(next)
+        restored.updatedAt = Date()
+        recordDocumentMutation(restored)
     }
 
     private func recordDocumentMutation(_ stamped: MoodboardDocument) {
@@ -928,7 +1025,7 @@ public final class MoodboardStore {
             autoplayLoop: asset.mediaKind == .animatedImage || asset.mediaKind == .video
         )
         board.nodes[idx].updatedAt = Date()
-        commitMutation(board)
+        commitMutation(board, actionName: "替换素材")
         swappingNodeID = nil
         await syncBoardPalette()
         await refreshCandidates(for: nil)
@@ -978,7 +1075,7 @@ public final class MoodboardStore {
             board.nodes.append(node)
         }
 
-        commitMutation(board)
+        commitMutation(board, actionName: "添加素材")
         await syncBoardPalette()
         await refreshCandidates(for: swappingNodeID)
     }
@@ -1035,22 +1132,23 @@ public final class MoodboardStore {
         return true
     }
 
-    public func syncBoardPalette() async {
+    public func syncBoardPalette(recordUndo: Bool = false) async {
         guard let initialBoard = activeBoard else { return }
-        let targetBoardID = initialBoard.id
         let ids = initialBoard.referencedAssetIDs
-        guard !ids.isEmpty else { return }
-        if let palette = try? await engine.extractBoardPalette(assetIDs: ids, count: 6), !palette.isEmpty {
-            // Re-read live `activeBoard` after `await` so concurrent edits or board switches are never clobbered.
-            guard var latestBoard = activeBoard, latestBoard.id == targetBoardID else { return }
-            latestBoard.extractedPalette = palette
-            for idx in latestBoard.nodes.indices {
-                if case .paletteStrip(_, let autoSync) = latestBoard.nodes[idx].kind, autoSync {
-                    latestBoard.nodes[idx].kind = .paletteStrip(colors: palette, autoSyncWithBoard: true)
-                }
+        let session = editSessionToken
+        guard !ids.isEmpty, let palette = try? await engine.extractBoardPalette(assetIDs: ids, count: 6), !palette.isEmpty,
+              var board = activeBoard, board.id == initialBoard.id, editSessionToken == session,
+              board.referencedAssetIDs == ids else { return }
+        var changed = board.extractedPalette != palette
+        board.extractedPalette = palette
+        for idx in board.nodes.indices {
+            if case .paletteStrip(let colors, true) = board.nodes[idx].kind, colors != palette {
+                board.nodes[idx].kind = .paletteStrip(colors: palette, autoSyncWithBoard: true)
+                changed = true
             }
-            commitMutation(latestBoard, recordUndo: false)
         }
+        guard changed else { return }
+        commitMutation(board, recordUndo: recordUndo, actionName: "重新提取色板")
     }
 
     // MARK: - Moodboard Curator Agent Harness (Draft Workbench + In-Canvas Refinement)
@@ -1114,15 +1212,27 @@ public final class MoodboardStore {
         instruction: String,
         scopeFolderIDs: [UUID] = []
     ) async -> MoodboardProposal? {
-        guard !isRefiningActiveBoard, let currentBoard = activeBoard else { return nil }
+        await refineActiveBoard(instruction: instruction, scopeFolderIDs: scopeFolderIDs, using: engine.curateMoodboard)
+    }
+
+    func refineActiveBoard(
+        instruction: String, scopeFolderIDs: [UUID] = [],
+        using curate: @escaping @Sendable (
+            MoodboardCurationRequest, (@Sendable (MoodboardAgentStep) async -> Void)?
+        ) async throws -> MoodboardProposal
+    ) async -> MoodboardProposal? {
+        guard !Task.isCancelled, let currentBoard = activeBoard else { return nil }
         let targetBoardID = currentBoard.id
         let trimmed = instruction.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
+        cancelRefinement()
+        let generation = refinementGeneration
+        let sessionToken = editSessionToken
         isRefiningActiveBoard = true
         lastError = nil
         activeBoardAgentTrace = []
-        defer { isRefiningActiveBoard = false }
+        activeBoardLastSummary = nil
 
         let currentStyle: EditorialStyle
         switch currentBoard.mode {
@@ -1150,34 +1260,60 @@ public final class MoodboardStore {
             refinementInstruction: trimmed
         )
 
-        do {
-            let result = try await engine.curateMoodboard(req) { [weak self] step in
-                await MainActor.run {
-                    guard let self, self.activeBoard?.id == targetBoardID else { return }
-                    if let idx = self.activeBoardAgentTrace.firstIndex(where: { $0.id == step.id }) {
-                        self.activeBoardAgentTrace[idx] = step
-                    } else if let idx = self.activeBoardAgentTrace.lastIndex(where: { $0.phase == step.phase && $0.status == .running }) {
-                        self.activeBoardAgentTrace[idx] = step
-                    } else {
-                        self.activeBoardAgentTrace.append(step)
+        var proposal: MoodboardProposal?
+        let task = Task<Void, Never> { [self] in
+            guard !Task.isCancelled else { return }
+            do {
+                let result = try await curate(req) { [weak self] step in
+                    await MainActor.run {
+                        guard let self, self.refinementGeneration == generation, self.editSessionToken == sessionToken,
+                              self.activeBoard?.id == targetBoardID else { return }
+                        if let idx = self.activeBoardAgentTrace.firstIndex(where: { $0.id == step.id }) {
+                            self.activeBoardAgentTrace[idx] = step
+                        } else if let idx = self.activeBoardAgentTrace.lastIndex(where: { $0.phase == step.phase && $0.status == .running }) {
+                            self.activeBoardAgentTrace[idx] = step
+                        } else {
+                            self.activeBoardAgentTrace.append(step)
+                        }
                     }
                 }
-            }
-            // Verify user hasn't switched away from or closed this board while AI curation ran
-            guard activeBoard?.id == targetBoardID else { return result }
-            activeBoardAgentTrace = result.agentTrace
-            activeBoardLastSummary = result.curatedSummary
-            if !result.draftDocument.nodes.isEmpty {
-                commitMutation(result.draftDocument, recordUndo: true)
-            }
-            candidatePool = result.candidatePool
-            return result
-        } catch {
-            if !(error is CancellationError) {
+                guard !Task.isCancelled, let current = activeBoard, current.id == targetBoardID,
+                      editSessionToken == sessionToken else { return }
+                activeBoardAgentTrace = result.agentTrace
+                activeBoardLastSummary = result.curatedSummary
+                if !result.draftDocument.nodes.isEmpty {
+                    var draft = result.draftDocument
+                    draft.pinnedOffline = current.pinnedOffline
+                    draft.viewportCenter = current.viewportCenter
+                    draft.viewportZoom = current.viewportZoom
+                    draft.updatedHLC = current.updatedHLC
+                    commitMutation(draft, actionName: "智能编排")
+                }
+                candidatePool = result.candidatePool
+                proposal = result
+            } catch {
+                guard !Task.isCancelled, activeBoard?.id == targetBoardID, editSessionToken == sessionToken,
+                      !(error is CancellationError) else { return }
                 lastError = error.localizedDescription
             }
-            return nil
         }
+        activeRefinementTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        guard refinementGeneration == generation else { return nil }
+        activeRefinementTask = nil
+        isRefiningActiveBoard = false
+        return proposal
+    }
+
+    public func cancelRefinement() {
+        refinementGeneration &+= 1
+        activeRefinementTask?.cancel()
+        activeRefinementTask = nil
+        isRefiningActiveBoard = false
     }
 
     @discardableResult
@@ -1240,7 +1376,7 @@ public final class MoodboardStore {
                     autoplayLoop: autoplay
                 )
                 board.nodes[idx].updatedAt = Date()
-                commitMutation(board, recordUndo: true)
+                commitMutation(board, actionName: "聚焦主体")
             }
             return .success(result)
         } catch {
@@ -1267,7 +1403,7 @@ public final class MoodboardStore {
                     autoplayLoop: autoplay
                 )
                 board.nodes[idx].updatedAt = Date()
-                commitMutation(board, recordUndo: true)
+                commitMutation(board, actionName: "以图定位")
             }
             return .success(result)
         } catch {
@@ -1293,7 +1429,7 @@ public final class MoodboardStore {
                     autoplayLoop: autoplay
                 )
                 board.nodes[idx].updatedAt = Date()
-                commitMutation(board, recordUndo: true)
+                commitMutation(board, actionName: "裁去边缘")
             }
             return .success(result)
         } catch {
@@ -1345,19 +1481,12 @@ public final class MoodboardStore {
                 : targetNode.frame.minX - gap - noteWidth
             let noteY = targetWorldY - noteHeight * 0.5
 
-            let confNote: String = {
-                if let conf = result.confidence, conf.isFinite {
-                    let pct = Int((max(0.0, min(1.0, conf)) * 100.0).rounded())
-                    return "置信度 \(pct)%"
-                }
-                return result.source.localizedLabel
-            }()
-            let body = noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? "已由 \(result.source.localizedLabel) 精准定位（\(confNote)）"
-                : noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedQuery = targetQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = trimmedNote.isEmpty ? (trimmedQuery.isEmpty ? "重点参考区域" : trimmedQuery) : trimmedNote
 
             let noteNode = BoardNode(
-                kind: .note(title: targetQuery, text: body, style: .warm, fontSize: 13.5),
+                kind: .note(title: trimmedQuery, text: body, style: .warm, fontSize: 13.5),
                 frame: BoardRect(x: noteX, y: noteY, width: noteWidth, height: noteHeight),
                 zIndex: (board.nodes.map(\.zIndex).max() ?? 0) + 1,
                 editorialOrder: board.nodes.count
@@ -1375,7 +1504,7 @@ public final class MoodboardStore {
             )
             board.nodes.append(noteNode)
             board.connectors.append(connector)
-            commitMutation(board, recordUndo: true)
+            commitMutation(board, actionName: "添加指向批注")
             return .success(result)
         } catch {
             lastError = error.localizedDescription

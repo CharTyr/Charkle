@@ -91,7 +91,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
 
         await emit(
             .planning,
-            title: "已分析素材库全貌（共 \(overview.totalAssets) 项素材 · \(overview.folders.count) 个文件夹）",
+            title: "已分析素材库全貌（共 \(overview.totalAssets) 项素材，\(overview.folders.count) 个文件夹）",
             detail: expandedQueries.isEmpty
                 ? (overview.totalAssets <= 32 ? "素材库规模适中，将直接全览所有符合范围的素材进行视觉审片" : "已确定多路召回范围")
                 : "扩展检索维度：\(expandedQueries.prefix(5).joined(separator: " / "))",
@@ -141,8 +141,8 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
            let grounding, !queryBrief.isEmpty {
             await emit(
                 .retrieving,
-                title: "TypeSafe Jev 正在视觉精排候选池（\(min(recall.candidates.count, 24)) 张）",
-                detail: "直接看图按 0–3 校准分数评估主题与氛围契合度，发现未打标高匹配作品…",
+                title: "正在按画面筛选素材（\(min(recall.candidates.count, 24)) 张）",
+                detail: "正在对照主题和氛围查看候选图片…",
                 status: .running
             )
             let visualInputs: [VisualCandidateInput] = recall.candidates.prefix(24).map { asset in
@@ -178,7 +178,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
                     var reasons = prior?.matchReasons ?? []
                     if js.score >= 0.45 {
                         let pct = Int((max(0.0, min(1.0, js.score)) * 100.0).rounded())
-                        reasons.insert("Jev 视觉契合 \(pct)%", at: 0)
+                        reasons.insert("画面匹配度 \(pct)%", at: 0)
                     }
                     updatedScores[asset.id] = ScoredAsset(asset: asset, score: blended, matchReasons: reasons)
                 }
@@ -200,7 +200,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
 
         await emit(
             .retrieving,
-            title: "已锁定 \(recall.candidates.count) 项候选素材进入审片" + (usedTypeSafeVisualRerank ? "（已由 Jev 视觉精排）" : ""),
+            title: "已锁定 \(recall.candidates.count) 项候选素材进入审片" + (usedTypeSafeVisualRerank ? "（已按画面匹配度排序）" : ""),
             detail: recall.eligibleTotal > recall.candidates.count
                 ? "从 \(recall.eligibleTotal) 项合规素材中粗筛出 Top \(recall.candidates.count)"
                 : "覆盖全部 \(recall.eligibleTotal) 项合规素材，确保无标签素材也不会遗漏",
@@ -221,7 +221,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
 
                 await emit(
                     .inspectingVisuals,
-                    title: "AI 正在视觉审片与编排（\(package.sheets.count) 张编号联系表 · \(recall.candidates.count) 张图）",
+                    title: "正在查看并编排 \(recall.candidates.count) 张图",
                     detail: "直接识别每张图的构图、光影、题材与风格，宁缺毋滥挑选并划分逻辑分区…",
                     status: .running
                 )
@@ -240,7 +240,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
                     imagesJPEG: sheetImages
                 )
 
-                await emit(.inspectingVisuals, title: "视觉审片完成，已生成策展方案", detail: "开始执行编号接地、防重与约束校验…", status: .done)
+                await emit(.inspectingVisuals, title: "视觉审片完成，已生成策展方案", detail: "正在核对素材、排除重复图片并检查锁定项…", status: .done)
                 await emit(.verifying, title: "校验画布结构与防重约束", detail: "核对真实素材 ID、锁定/排除规则与视觉去重…", status: .running)
 
                 var parsedPlan: AgentBoardPlan?
@@ -304,9 +304,9 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
                     let cachedCount = await tools.persistVisualInsights(insights)
 
                     let verifyDetail = compiled.issues.isEmpty
-                        ? "入选 \(compiled.primaryMatches.count) 张 · 分区 \(compiled.sections.count) 组 · 候选池 \(compiled.candidatePool.count) 张"
-                        + (cachedCount > 0 ? " · 顺手沉淀 \(cachedCount) 条画面理解" : "")
-                        : "已自动修正 \(compiled.issues.count) 项约束 · 入选 \(compiled.primaryMatches.count) 张"
+                        ? "入选 \(compiled.primaryMatches.count) 张，分区 \(compiled.sections.count) 组，备选 \(compiled.candidatePool.count) 张"
+                        + (cachedCount > 0 ? "，已保存 \(cachedCount) 条画面描述" : "")
+                        : "已自动修正 \(compiled.issues.count) 项，入选 \(compiled.primaryMatches.count) 张"
                     let finalDoc = try await applyAutoDetailCropsIfRequested(
                         document: compiled.document,
                         assets: recall.candidates,
@@ -351,7 +351,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
             await emit(
                 .fallbackOffline,
                 title: "当前为纯本机离线模式",
-                detail: "可在「设置 → 智能与搜索」开启 ChatGPT / Gemini 或 TypeSafe (Jev) 解锁看图策展",
+                detail: "可在「设置 → AI 智能」开启看图筛选",
                 status: .warning
             )
         }
@@ -399,7 +399,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
 
         let assetsByID = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
         let allTargets: [(index: Int, asset: AssetRecord)] = document.nodes.enumerated().compactMap { idx, node in
-            guard case .assetRef(let assetID, let existingCrop, _, _) = node.kind,
+            guard !node.isLocked, case .assetRef(let assetID, let existingCrop, _, _) = node.kind,
                   existingCrop == nil,
                   let asset = assetsByID[assetID],
                   asset.mediaKind == .image || asset.mediaKind == .webBookmark || asset.mediaKind == .animatedImage else {
@@ -412,7 +412,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
 
         await recorder.emit(
             .composing,
-            title: "Jev Box 细节特写聚焦（\(targets.count) 张主图）",
+            title: "正在定位图片细节（\(targets.count) 张主图）",
             detail: "正在按「\(query)」自动定位局部细节并写入非破坏性裁切框…",
             status: .running
         )
@@ -607,32 +607,30 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
 
         let titleDraft = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = titleDraft.isEmpty
-            ? (request.existingBoard?.title ?? (usedTypeSafeJev ? "Jev 视觉情绪板" : "本机策展情绪板"))
+            ? (request.existingBoard?.title ?? "视觉情绪板")
             : String(titleDraft.prefix(36))
         let rejectedText = rejectedCount > 0
-            ? (usedTypeSafeJev
-                ? "Jev 视觉打分已过滤掉 \(rejectedCount) 张不相关素材"
-                : "已按本机匹配度过滤掉 \(rejectedCount) 张不相关素材（开启云端增强智能后支持 AI 直接看图筛选未打标素材）")
+            ? "已排除 \(rejectedCount) 张与主题无关的素材"
             : nil
 
         let offlinePlan = AgentBoardPlan(
             boardTitle: title,
             boardSubtitle: chosen.isEmpty
-                ? (usedTypeSafeJev ? "Jev 视觉精排未找到高匹配素材，请尝试更换灵感词" : "本机离线文本/色彩检索未匹配到足够素材，可开启云端增强智能看图筛选，或放宽限定条件")
-                : (usedTypeSafeJev ? "TypeSafe Jev 视觉精排精选 \(chosen.count) 项契合素材" : "本机离线精选 \(chosen.count) 项契合素材"),
+                ? "未找到符合主题的素材，可尝试更换关键词或放宽条件"
+                : "共选入 \(chosen.count) 项参考素材",
             curatorNote: request.includeCuratorNotes && !chosen.isEmpty
                 ? AgentBoardPlan.NoteSpec(
                     title: "策展说明",
                     text: titleDraft.isEmpty
-                        ? "按色彩、视觉特征与所选种子整理的视觉参考集合。"
-                        : (usedTypeSafeJev ? "围绕「\(titleDraft)」由 TypeSafe Jev 视觉精排生成的参考集合。" : "围绕「\(titleDraft)」整理的本机视觉参考集合。"),
+                        ? "按色彩和画面特征整理的参考集合。"
+                        : "围绕「\(titleDraft)」整理的参考集合。",
                     style: .paper
                 )
                 : nil,
             recommendedLayout: request.layoutStyle,
             sections: primaryPicks.isEmpty
                 ? []
-                : [AgentBoardPlan.SectionSpec(title: usedTypeSafeJev ? "Jev 视觉精选" : "精选视觉参考", tint: .neutral, rationale: "", picks: primaryPicks)],
+                : [AgentBoardPlan.SectionSpec(title: "精选参考", tint: .neutral, rationale: "", picks: primaryPicks)],
             candidatePicks: candidatePicks,
             rejectedNote: rejectedText,
             visualInsights: []
@@ -647,8 +645,8 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
         await recorder.emit(
             .completed,
             title: chosen.isEmpty
-                ? (usedTypeSafeJev ? "Jev 未匹配到符合描述的素材" : "离线未匹配到符合描述的素材")
-                : (usedTypeSafeJev ? "Jev 视觉策展初稿已生成（\(compiled.primaryMatches.count) 张）" : "离线初稿已生成（\(compiled.primaryMatches.count) 张）"),
+                ? "未找到符合描述的素材"
+                : "情绪板初稿已生成（\(compiled.primaryMatches.count) 张）",
             detail: rejectedText ?? "已完成版面编排与配色提炼",
             status: chosen.isEmpty ? .warning : .done
         )
@@ -672,6 +670,8 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
     static let visualCuratorSystemPrompt = """
     You are Charkle's Senior Art Director & Visual Moodboard Curator Agent.
     You are given numbered Visual Contact Sheet image(s) where every candidate asset has a crisp top-left `#01`, `#02`, ... slot badge, plus a grounded metadata manifest.
+
+    Write board copy about the selected work. Omit model names, engine signatures, and middle-dot separators.
 
     CORE CURATION PRINCIPLES (STRICT):
     1. **LOOK AT THE ACTUAL IMAGES** on the Contact Sheets! Do not rely solely on filenames (many user files are named `Clip-xxxx.jpg` or `X-xxxx.jpg` without tags).
@@ -736,35 +736,47 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
         }
         lines.append("- 期望上限张数：最多 \(request.preferredCount) 张（宁缺毋滥，宁少勿滥，严禁硬塞风格冲突的素材）")
         lines.append("- 偏好排版风格：\(request.layoutStyle.rawValue)")
-        lines.append("- 附带 \(sheetCount) 张编号视觉联系表，共 \(totalSlots) 个候选编号（#01 ~ #\(String(format: "%02d", totalSlots))）。请务必仔细观察联系表上的真实画面后再做选择！")
+        lines.append("- 附带 \(sheetCount) 张带编号的图片预览，共 \(totalSlots) 个候选编号（#01 ~ #\(String(format: "%02d", totalSlots))）。请根据预览中的实际画面选择素材。")
         lines.append("")
         lines.append("【候选素材清单】")
         lines.append(manifest)
         return lines.joined(separator: "\n")
     }
 
+    /// Apply editorial rules only to prose returned by the model. Retain intact sentences
+    /// when the provider appends its own signature to a description.
+    private static func generatedCopy(_ text: String?, fallback: String = "") -> String {
+        guard let text else { return fallback }
+        let sentences = text.matches(of: /[^。！？\n]+[。！？\n]*|[。！？\n]+/).map(\.output)
+        let cleaned = sentences
+            .filter { !$0.contains(/(?i:TypeSafe|(?:^|[^a-z])Jev(?:$|[^a-z]))/) }
+            .joined()
+            .replacing(/[ ]*·[ ]*/, with: "，")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? fallback : cleaned
+    }
+
     static func parseBoardPlan(from raw: String, fallbackLayout: EditorialStyle) throws -> AgentBoardPlan {
         let obj = try extractJSONObject(from: raw)
-        let title = (obj["boardTitle"] as? String) ?? (obj["title"] as? String) ?? ""
-        let subtitle = (obj["boardSubtitle"] as? String) ?? (obj["subtitle"] as? String) ?? ""
+        let title = generatedCopy((obj["boardTitle"] as? String) ?? (obj["title"] as? String))
+        let subtitle = generatedCopy((obj["boardSubtitle"] as? String) ?? (obj["subtitle"] as? String))
         let layoutRaw = (obj["recommendedLayout"] as? String)?.lowercased() ?? fallbackLayout.rawValue
         let layout = EditorialStyle(rawValue: layoutRaw) ?? fallbackLayout
 
         var noteSpec: AgentBoardPlan.NoteSpec?
-        if let noteObj = obj["curatorNote"] as? [String: Any],
-           let text = noteObj["text"] as? String,
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let noteTitle = (noteObj["title"] as? String) ?? "视觉定调说明"
+        if let noteObj = obj["curatorNote"] as? [String: Any] {
+            let text = generatedCopy(noteObj["text"] as? String)
+            let noteTitle = generatedCopy(noteObj["title"] as? String, fallback: "视觉定调说明")
             let style = NoteStyle(rawValue: (noteObj["style"] as? String)?.lowercased() ?? "paper") ?? .paper
-            noteSpec = AgentBoardPlan.NoteSpec(title: noteTitle, text: text, style: style)
+            if !text.isEmpty { noteSpec = AgentBoardPlan.NoteSpec(title: noteTitle, text: text, style: style) }
         }
 
         var sections: [AgentBoardPlan.SectionSpec] = []
         if let rawSections = obj["sections"] as? [[String: Any]] {
             for sec in rawSections {
-                let secTitle = (sec["title"] as? String) ?? "精选参考"
+                let secTitle = generatedCopy(sec["title"] as? String, fallback: "精选参考")
                 let tint = GroupTint(rawValue: (sec["tint"] as? String)?.lowercased() ?? "neutral") ?? .neutral
-                let rationale = (sec["rationale"] as? String) ?? ""
+                let rationale = generatedCopy(sec["rationale"] as? String)
                 let picks = parseSlotPicks(sec["slots"] ?? sec["picks"])
                 if !picks.isEmpty {
                     sections.append(AgentBoardPlan.SectionSpec(title: secTitle, tint: tint, rationale: rationale, picks: picks))
@@ -780,7 +792,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
         }
 
         let candidates = parseSlotPicks(obj["candidatePoolSlots"] ?? obj["candidatePicks"] ?? obj["candidates"])
-        let rejectedNote = (obj["rejectedNote"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rejectedNote = generatedCopy(obj["rejectedNote"] as? String)
 
         var insights: [(Int, String, [String])] = []
         if let rawInsights = obj["visualInsights"] as? [[String: Any]] {
@@ -801,7 +813,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
             recommendedLayout: layout,
             sections: sections,
             candidatePicks: candidates,
-            rejectedNote: rejectedNote?.isEmpty == true ? nil : rejectedNote,
+            rejectedNote: rejectedNote.isEmpty ? nil : rejectedNote,
             visualInsights: insights
         )
     }
@@ -814,7 +826,7 @@ public nonisolated struct MoodboardAgentHarness: Sendable {
             }
             guard let dict = entry as? [String: Any], let slot = parseIntSlot(dict["slot"]) else { return nil }
             let weight = parseIntSlot(dict["weight"]) ?? 1
-            let reason = (dict["reason"] as? String) ?? ""
+            let reason = generatedCopy(dict["reason"] as? String)
             return AgentBoardPlan.SlotPick(slot: slot, weight: max(1, min(2, weight)), reason: reason)
         }
     }

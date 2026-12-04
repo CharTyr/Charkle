@@ -378,7 +378,8 @@ public nonisolated struct CharkleAgentTools: Sendable {
     ) async throws -> VerifiedBoardCompilation {
         let featurePrints = try await database.featurePrints()
         let excluded = Set(request.excludedAssetIDs)
-        let locked = Set(request.lockedAssetIDs)
+        let existingLocks = request.existingBoard?.nodes.filter(\.isLocked).compactMap(\.referencedAssetID) ?? []
+        let locked = Set(request.lockedAssetIDs + existingLocks)
         let seeds = Set(request.seedAssetIDs)
         let maxPrimary = max(1, min(32, request.preferredCount))
 
@@ -473,7 +474,7 @@ public nonisolated struct CharkleAgentTools: Sendable {
         }
 
         // 2. Guarantee every user-locked & seed asset is preserved
-        let requiredKeep = request.lockedAssetIDs + request.seedAssetIDs
+        let requiredKeep = request.lockedAssetIDs + existingLocks + request.seedAssetIDs
         var missingRequired: [AssetRecord] = []
         for id in requiredKeep where !excluded.contains(id) && !usedPrimaryIDs.contains(id) {
             if let asset = recall.candidates.first(where: { $0.id == id }) {
@@ -538,7 +539,7 @@ public nonisolated struct CharkleAgentTools: Sendable {
             let generatedNoteTitles: Set<String> = ["视觉定调说明", "策展说明", "视觉策展方向"]
             for existingNode in existingBoard.nodes {
                 if let refID = existingNode.referencedAssetID {
-                    if existingAssetNodesByAssetID[refID] == nil {
+                    if existingAssetNodesByAssetID[refID] == nil || existingNode.isLocked {
                         existingAssetNodesByAssetID[refID] = existingNode
                     }
                 } else if case .note(let noteTitle, _, _, _) = existingNode.kind {
@@ -593,7 +594,7 @@ public nonisolated struct CharkleAgentTools: Sendable {
         let fallbackTitle = request.prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalTitle = !cleanTitle.isEmpty
             ? String(cleanTitle.prefix(80))
-            : (!fallbackTitle.isEmpty ? String(fallbackTitle.prefix(40)) : (request.existingBoard?.title ?? "AI 策展情绪板"))
+            : (!fallbackTitle.isEmpty ? String(fallbackTitle.prefix(40)) : "视觉情绪板")
         let finalSubtitle = plan.boardSubtitle.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let boardMode: BoardLayoutMode = request.useFreeformLayout
@@ -607,8 +608,16 @@ public nonisolated struct CharkleAgentTools: Sendable {
 
         let document: MoodboardDocument
         if var existing = request.existingBoard {
-            let survivingNodeIDs = Set(nodes.map(\.id))
-            existing.title = finalTitle
+            var survivingNodeIDs = Set(nodes.map(\.id))
+            // Keep locked decorations and additional locked cards referencing the same asset.
+            for node in existing.nodes where node.isLocked && !survivingNodeIDs.contains(node.id) {
+                if let assetID = node.referencedAssetID, excluded.contains(assetID) { continue }
+                nodes.append(node)
+                survivingNodeIDs.insert(node.id)
+            }
+            if existing.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                existing.title = finalTitle
+            }
             if !finalSubtitle.isEmpty { existing.subtitle = finalSubtitle }
             existing.mode = boardMode
             existing.nodes = nodes
@@ -706,6 +715,23 @@ public nonisolated struct CharkleAgentTools: Sendable {
         let canvasWidth = 1140.0
         let gap = style == .compact ? 12.0 : 18.0
 
+        func appendCard(for asset: AssetRecord, frame: BoardRect, weight: Int) {
+            let prior = existingAssetNodesByAssetID[asset.id]
+            let crop: NormalizedCropRect?
+            if case .assetRef(_, let priorCrop, _, _) = prior?.kind { crop = priorCrop } else { crop = nil }
+            let cardFrame: BoardRect
+            if let prior, prior.isLocked { cardFrame = prior.frame } else { cardFrame = frame }
+            nodes.append(BoardNode(
+                id: prior?.id ?? UUID(),
+                kind: .assetRef(assetID: asset.id, crop: crop, weight: weight,
+                                autoplayLoop: asset.mediaKind == .animatedImage || asset.mediaKind == .video),
+                frame: cardFrame, zIndex: order, rotationDegrees: prior?.rotationDegrees ?? 0,
+                flipHorizontal: prior?.flipHorizontal ?? false, flipVertical: prior?.flipVertical ?? false,
+                isLocked: (prior?.isLocked ?? false) || lockedAssetIDs.contains(asset.id), editorialOrder: order
+            ))
+            order += 1
+        }
+
         // 1. Optional Curator Direction Note at top
         if let note = curatorNote, !note.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let noteHeight = 148.0
@@ -751,11 +777,11 @@ public nonisolated struct CharkleAgentTools: Sendable {
             guard !sectionAssets.isEmpty else { continue }
             let heroSet = Set(section.heroAssetIDs)
 
+            let headerIndex = nodes.count
             if includeSectionHeaders {
-                let headerText = section.rationale.isEmpty ? section.title : "\(section.title) · \(section.rationale)"
                 nodes.append(
                     BoardNode(
-                        kind: .groupFrame(title: String(headerText.prefix(72)), tint: section.tint),
+                        kind: .groupFrame(title: String(section.title.prefix(72)), tint: section.tint),
                         frame: BoardRect(x: 32, y: cursorY, width: canvasWidth - 32, height: 60),
                         zIndex: order,
                         editorialOrder: order
@@ -782,34 +808,27 @@ public nonisolated struct CharkleAgentTools: Sendable {
                     for (idx, asset) in row.enumerated() {
                         let w = rowHeight * weights[idx]
                         let weight = heroSet.contains(asset.id) ? 2 : 1
-                        let prior = existingAssetNodesByAssetID[asset.id]
-                        let priorCrop: NormalizedCropRect? = {
-                            if case .assetRef(_, let c, _, _) = prior?.kind { return c }
-                            return nil
-                        }()
-                        nodes.append(
-                            BoardNode(
-                                id: prior?.id ?? UUID(),
-                                kind: .assetRef(
-                                    assetID: asset.id,
-                                    crop: priorCrop,
-                                    weight: weight,
-                                    autoplayLoop: asset.mediaKind == .animatedImage || asset.mediaKind == .video
-                                ),
-                                frame: BoardRect(x: x, y: cursorY, width: w, height: rowHeight),
-                                zIndex: order,
-                                rotationDegrees: prior?.rotationDegrees ?? 0,
-                                flipHorizontal: prior?.flipHorizontal ?? false,
-                                flipVertical: prior?.flipVertical ?? false,
-                                isLocked: (prior?.isLocked ?? false) || lockedAssetIDs.contains(asset.id),
-                                editorialOrder: order
-                            )
-                        )
-                        order += 1
+                        appendCard(for: asset, frame: BoardRect(x: x, y: cursorY, width: w, height: rowHeight), weight: weight)
                         x += w + gap
                     }
                     cursorY += rowHeight + gap
                     rowStart += rowCount
+                }
+                if includeSectionHeaders {
+                    let members = nodes[(headerIndex + 1)...]
+                    let bounds = members.reduce(CGRect.null) { bounds, node in
+                        let rect = node.frame
+                        return bounds.union(CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height))
+                    }
+                    if !bounds.isNull {
+                        let padding = 24.0, headerHeight = 36.0
+                        nodes[headerIndex].frame = BoardRect(
+                            x: bounds.minX - padding, y: bounds.minY - padding - headerHeight,
+                            width: bounds.width + 2 * padding, height: bounds.height + 2 * padding + headerHeight
+                        )
+                        // The header reserved the order immediately below its first card.
+                        cursorY = max(cursorY, bounds.maxY + padding)
+                    }
                 }
                 cursorY += 20
             } else {
@@ -818,30 +837,7 @@ public nonisolated struct CharkleAgentTools: Sendable {
                     let isHero = heroSet.contains(asset.id) || (sections.first?.id == section.id && idx == 0 && heroSet.isEmpty)
                     let ratio = min(2.0, max(0.62, asset.aspectRatio))
                     let w = isHero ? 420.0 : 260.0
-                    let prior = existingAssetNodesByAssetID[asset.id]
-                    let priorCrop: NormalizedCropRect? = {
-                        if case .assetRef(_, let c, _, _) = prior?.kind { return c }
-                        return nil
-                    }()
-                    nodes.append(
-                        BoardNode(
-                            id: prior?.id ?? UUID(),
-                            kind: .assetRef(
-                                assetID: asset.id,
-                                crop: priorCrop,
-                                weight: isHero ? 2 : 1,
-                                autoplayLoop: asset.mediaKind == .animatedImage || asset.mediaKind == .video
-                            ),
-                            frame: BoardRect(x: 32, y: cursorY, width: w, height: w / ratio),
-                            zIndex: order,
-                            rotationDegrees: prior?.rotationDegrees ?? 0,
-                            flipHorizontal: prior?.flipHorizontal ?? false,
-                            flipVertical: prior?.flipVertical ?? false,
-                            isLocked: (prior?.isLocked ?? false) || lockedAssetIDs.contains(asset.id),
-                            editorialOrder: order
-                        )
-                    )
-                    order += 1
+                    appendCard(for: asset, frame: BoardRect(x: 32, y: cursorY, width: w, height: w / ratio), weight: isHero ? 2 : 1)
                 }
             }
         }

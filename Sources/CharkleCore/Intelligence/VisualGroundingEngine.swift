@@ -302,7 +302,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
                         summary: absentSummary
                     )
                 }
-                throw LibraryDatabaseError("TypeSafe 未返回有效的 Box 定位结果。")
+                throw LibraryDatabaseError("未能确定目标在图中的位置。")
             }
 
             let contentRect = TypeSafeImagePreparer.inferredContentRect(forPreparedData: imageData, sourceCGImage: cgImage)
@@ -323,10 +323,10 @@ public nonisolated struct VisualGroundingEngine: Sendable {
                     : "未检测到明确视觉主体（存在概率 \(Self.safePercent(presence))%）"
             } else {
                 let confText = confidence.map { "置信度 \(Self.safePercent($0))%" } ?? "已定位"
-                let padText = shouldPad ? " · 已自动外扩防切边" : ""
+                let padText = shouldPad ? "，已预留裁切边距" : ""
                 summary = isSemanticQuery
-                    ? "Jev Box 已定位「\(trimmedQuery)」（\(confText)\(padText)）"
-                    : "Jev Box 已聚焦主体（\(confText)\(padText)）"
+                    ? "已定位「\(trimmedQuery)」（\(confText)\(padText)）"
+                    : "已聚焦主体（\(confText)\(padText)）"
             }
 
             return VisualRegionResult(
@@ -344,7 +344,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
 
         // Offline fallback when TypeSafe is disabled or unconfigured
         if isSemanticQuery {
-            throw LibraryDatabaseError("「一句话语义定位」需要开启 TypeSafe (Jev) 实验档并填写 API 密钥（可在 设置 → 智能与搜索 中开启）。")
+            throw LibraryDatabaseError("请在「设置 → AI 智能」开启视觉定位并填写 API 密钥，再使用文字定位。")
         }
 
         guard let cgImage, let saliency = VisionAnalyzer.detectPrimarySubjectBox(in: cgImage) else {
@@ -357,7 +357,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
                 found: false,
                 source: .appleVisionSaliency,
                 model: nil,
-                summary: "本机 Vision 未检测到独立聚焦主体"
+                summary: "未检测到独立主体"
             )
         }
 
@@ -371,7 +371,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
             found: true,
             source: .appleVisionSaliency,
             model: "Apple Vision Saliency",
-            summary: "已通过本机 Apple Vision 自动聚焦主体"
+            summary: "已自动聚焦主体"
         )
     }
 
@@ -385,7 +385,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
         apiKey: String?
     ) async throws -> VisualRegionResult {
         guard config.enabled, let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
-            throw LibraryDatabaseError("「以图定位」需要开启 TypeSafe (Jev) 实验档并配置 API 密钥。")
+            throw LibraryDatabaseError("请在「设置 → AI 智能」开启视觉定位并填写 API 密钥，再使用以图定位。")
         }
 
         let client = try TypeSafeSystemOneClient(baseURL: config.baseURL, apiKey: key, session: session)
@@ -430,7 +430,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
                     summary: "目标图中未找到匹配该参考图的元素"
                 )
             }
-            throw LibraryDatabaseError("TypeSafe 未返回有效的以图定位 Box 结果。")
+            throw LibraryDatabaseError("未能确定参考图在目标图中的位置。")
         }
         let rawBox = boxAnswer.coords.normalizedCropRect.clamped()
         let confidence = boxAnswer.confidence.flatMap { $0.isFinite ? max(0.0, min(1.0, $0)) : nil }
@@ -447,7 +447,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
             found: found,
             source: .typeSafeJev,
             model: response.model,
-            summary: found ? "Jev Box 已在目标图中找到匹配局部" : "目标图中未找到匹配该参考图的元素"
+            summary: found ? "已在目标图中找到对应区域" : "目标图中未找到匹配该参考图的元素"
         )
     }
 
@@ -523,7 +523,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
                 source: .typeSafeJev,
                 model: response.model,
                 summary: meaningful
-                    ? "Jev 已识别核心内容区域并去除外围噪边（\(confText)）"
+                    ? "已识别主体并裁去多余边缘（\(confText)）"
                     : "核心内容几乎占满整图，保持原画幅更佳"
             )
         }
@@ -552,7 +552,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
             source: .appleVisionSaliency,
             model: "Apple Vision Saliency",
             summary: meaningful
-                ? "已通过本机 Apple Vision 裁去外围留白区域"
+                ? "已裁去外围留白"
                 : "画面已较为紧凑，无需裁切"
         )
     }
@@ -766,7 +766,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
             return (nil, 0, 0, "素材库暂无目标文件夹")
         }
         guard config.enabled, let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty else {
-            throw LibraryDatabaseError("Inbox 智能分拣需要开启 TypeSafe (Jev) 实验档并配置 API 密钥。")
+            throw LibraryDatabaseError("请在「设置 → AI 智能」启用视觉识别并填写 API 密钥，再使用收件箱智能分拣。")
         }
 
         let client = try TypeSafeSystemOneClient(baseURL: config.baseURL, apiKey: key, session: session)
@@ -847,7 +847,7 @@ public nonisolated struct VisualGroundingEngine: Sendable {
             chosen.id,
             effectiveConfidence,
             fitProb,
-            "Jev 视觉归类（匹配度 \(Self.safePercent(fitProb))% · 置信度 \(Self.safePercent(effectiveConfidence))%）"
+            "与「\(chosen.name)」的匹配度为 \(Self.safePercent(fitProb))%"
         )
     }
 

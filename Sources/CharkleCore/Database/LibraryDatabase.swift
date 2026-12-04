@@ -1220,7 +1220,7 @@ public final actor LibraryDatabase {
             (UUID(uuidString: row.text(0)), row.text(1), Int(row.integer(2)))
         }
         for (id, title, nodeCount) in boardRows {
-            if let id { add(title, .moodboard, "情绪板 · \(nodeCount) 项", id) }
+            if let id { add(title, .moodboard, "情绪板，\(nodeCount) 项", id) }
         }
         let folderRows = try connection.query(
             "SELECT id, COALESCE(json_extract(CAST(payload AS TEXT), '$.name'), '') FROM folders"
@@ -1230,7 +1230,7 @@ public final actor LibraryDatabase {
         for (id, name) in folderRows {
             if let id { add(name, .folder, "文件夹", id) }
         }
-        for tag in try fetchTagCounts() { add(tag.name, .tag, "标签 · \(tag.count) 项", nil, tag.name) }
+        for tag in try fetchTagCounts() { add(tag.name, .tag, "标签，\(tag.count) 项", nil, tag.name) }
         let filters = FilterCriteria(searchQuery: query, sortBy: .relevance)
         let assetHits = try assetQuery(
             filters,

@@ -2938,7 +2938,7 @@ public struct InspectorView: View {
                 CharkleInspectorSection("全板色板", systemImage: nil, showsTopDivider: true) {
                     Button {
                         Task {
-                            await moodboards.syncBoardPalette()
+                            await moodboards.syncBoardPalette(recordUndo: true)
                             coordinator.showToast("已重新提取全板色板", icon: "paintpalette")
                         }
                     } label: {
@@ -3176,22 +3176,23 @@ public struct InspectorView: View {
                             runBoardRefinement(boardRefinementDraft)
                         }
 
-                    Button {
-                        runBoardRefinement(boardRefinementDraft)
-                    } label: {
-                        if moodboards.isRefiningActiveBoard {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .frame(width: 14, height: 14)
-                        } else {
+                    if moodboards.isRefiningActiveBoard {
+                        Button("停止") { moodboards.cancelRefinement() }
+                            .buttonStyle(.charkle(.standard, size: .xs))
+                            .accessibilityLabel("停止智能编排")
+                            .charkleTooltip("停止智能编排", group: "inspector-board-curator", edge: .top)
+                    } else {
+                        Button {
+                            runBoardRefinement(boardRefinementDraft)
+                        } label: {
                             Image(systemName: "arrow.up")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
+                        .buttonStyle(.charkle(.accent, size: .icon, iconDimension: 28))
+                        .disabled(boardRefinementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel("执行编排")
+                        .charkleTooltip("执行编排", group: "inspector-board-curator", edge: .top)
                     }
-                    .buttonStyle(.charkle(.accent, size: .icon, iconDimension: 28))
-                    .disabled(boardRefinementDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || moodboards.isRefiningActiveBoard)
-                    .accessibilityLabel("执行编排")
-                    .charkleTooltip("执行编排", group: "inspector-board-curator", edge: .top)
                 }
 
                 CharkleFlowLayout(spacing: 5, lineSpacing: 5) {
@@ -3525,9 +3526,10 @@ public struct InspectorView: View {
         let nextSubtitle = boardSubtitleDraft
         guard nextTitle != originalTitle || nextSubtitle != originalSubtitle else { return }
         if var active = moodboards.activeBoard, active.id == boardID {
+            guard active.title != nextTitle || active.subtitle != nextSubtitle else { return }
             active.title = nextTitle
             active.subtitle = nextSubtitle
-            moodboards.commitMutation(active)
+            moodboards.commitMutation(active, actionName: "编辑画板信息", coalescingKey: "boardHeader")
         } else {
             Task {
                 await moodboards.updateBoardHeader(id: boardID, title: nextTitle, subtitle: nextSubtitle)
@@ -3882,7 +3884,7 @@ public struct InspectorView: View {
                 .padding(.top, 6)
             } label: {
                 HStack(spacing: 6) {
-                    Text("共 \(siblings.count) 版 · 主版 v\(primaryVer)")
+                    Text("共 \(siblings.count) 版，主版 v\(primaryVer)")
                         .font(CharkleTheme.text(.caption, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(.primary)
