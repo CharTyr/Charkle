@@ -1455,7 +1455,7 @@ public struct MoodboardCanvasView: View {
                                     interaction.resizingNodeID = node.id
                                     interaction.resizingSideEdge = side
                                     interaction.resizeStartFrame = node.frame
-                                    interaction.cachedGroupReflowChildren = []
+                                    interaction.cachedGroupReflowPlan = nil
                                     interaction.liveGroupReflowChildIDs = Set(enclosedChildIDs(in: node))
                                 }
                                 guard let start = interaction.resizeStartFrame else { return }
@@ -1528,7 +1528,7 @@ public struct MoodboardCanvasView: View {
                                 interaction.resizingSideEdge = 0
                                 interaction.resizingCorner = corner
                                 interaction.resizeStartFrame = node.frame
-                                interaction.cachedGroupReflowChildren = []
+                                interaction.cachedGroupReflowPlan = nil
                                 if case .groupFrame = node.kind {
                                     interaction.liveGroupReflowChildIDs = Set(enclosedChildIDs(in: node))
                                 } else {
@@ -2372,19 +2372,17 @@ public struct MoodboardCanvasView: View {
             interaction.liveGroupReflowFrames = [:]
             return
         }
-        let children: [BoardNode]
-        if !interaction.cachedGroupReflowChildren.isEmpty {
-            children = interaction.cachedGroupReflowChildren
+        let plan: EditorialLayoutSolver.GroupReflowPlan
+        if let cached = interaction.cachedGroupReflowPlan {
+            plan = cached
         } else {
             let idSet = interaction.liveGroupReflowChildIDs
-            children = document.nodes.filter { idSet.contains($0.id) }
-            interaction.cachedGroupReflowChildren = children
+            let children = document.nodes.filter { idSet.contains($0.id) }
+            let prepared = EditorialLayoutSolver.prepareGroupReflowPlan(childNodes: children, assetsByID: assetsByID)
+            interaction.cachedGroupReflowPlan = prepared
+            plan = prepared
         }
-        interaction.liveGroupReflowFrames = EditorialLayoutSolver.reflowNodesInsideGroupFrame(
-            groupRect: groupRect,
-            childNodes: children,
-            assetsByID: assetsByID
-        )
+        interaction.liveGroupReflowFrames = plan.reflow(in: groupRect)
     }
 
     private func commitResizeWithGroupReflow(for nodeID: UUID) {
@@ -2396,7 +2394,7 @@ public struct MoodboardCanvasView: View {
         interaction.resizeStartFrame = nil
         interaction.liveResizeFrame = nil
         interaction.liveGroupReflowChildIDs = []
-        interaction.cachedGroupReflowChildren = []
+        interaction.cachedGroupReflowPlan = nil
         interaction.liveGroupReflowFrames = [:]
 
         guard let finalRect else { return }
@@ -3431,7 +3429,7 @@ internal final class FreeformInteractionState {
     var resizeStartFrame: BoardRect?
     var liveResizeFrame: BoardRect?
     var liveGroupReflowChildIDs: Set<UUID> = []
-    @ObservationIgnored var cachedGroupReflowChildren: [BoardNode] = []
+    @ObservationIgnored var cachedGroupReflowPlan: EditorialLayoutSolver.GroupReflowPlan?
     var liveGroupReflowFrames: [UUID: BoardRect] = [:]
     var resizingSideEdge: Int = 0 // -1 leading, +1 trailing, 0 corner
 
@@ -3497,7 +3495,7 @@ internal final class FreeformInteractionState {
         resizeStartFrame = nil
         liveResizeFrame = nil
         liveGroupReflowChildIDs = []
-        cachedGroupReflowChildren = []
+        cachedGroupReflowPlan = nil
         liveGroupReflowFrames = [:]
         resizingSideEdge = 0
         rotatingNodeID = nil

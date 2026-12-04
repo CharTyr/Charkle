@@ -11,11 +11,27 @@ nonisolated struct PreparedUnitEmbedding: Sendable {
     let unit: [Float]
 }
 
+nonisolated struct EmbeddingMatrixKey: Hashable, Sendable {
+    let model: String?
+    let dimension: Int
+}
+
+nonisolated struct PreparedEmbeddingMatrix: Sendable {
+    let model: String?
+    let dimension: Int
+    let ids: [UUID]
+    let idToRow: [UUID: Int]
+    /// Contiguous row-major L2-normalized Float32 vectors (`ids.count * dimension`),
+    /// ready for single-call hardware `vDSP_mmul` batch cosine scoring.
+    let rowMajorUnits: [Float]
+}
+
 nonisolated struct PreparedVectorSnapshot: Sendable {
     let revision: UInt64
     let vectors: [UUID: AssetVector]
     let unitEmbeddings: [UUID: PreparedUnitEmbedding]
     let featurePrints: [UUID: UncheckedFeaturePrintBox]
+    let embeddingMatrices: [EmbeddingMatrixKey: PreparedEmbeddingMatrix]
 }
 
 public final actor LibraryDatabase {
@@ -35,10 +51,19 @@ public final actor LibraryDatabase {
     private var cachedInboxCount: Int?
     private var cachedDeviceID: String?
     private var migratedProjections: Set<String> = []
+    private struct FullScanCacheKey: Hashable {
+        let includeTrashed: Bool
+        let sortBy: SortOrder
+    }
+
     private var knownAssetRowCount: Int?
     private var assetCacheRevision: UInt64 = 0
     private var vectorCacheRevision: UInt64 = 0
     private var cachedVectorSnapshot: PreparedVectorSnapshot?
+    private var cachedFullScanAssets: [FullScanCacheKey: (revision: UInt64, assets: [AssetRecord])] = [:]
+    private var cachedRecentAssets: (revision: UInt64, limit: Int, assets: [AssetRecord])?
+    private var cachedVersionStackedAssets: (revision: UInt64, assets: [AssetRecord])?
+    private var cachedNormalizedAssetTags: (revision: UInt64, map: [UUID: Set<String>])?
     private var lastDataVersion: Int64 = 0
     private var transactionDepth = 0
 
@@ -219,6 +244,10 @@ public final actor LibraryDatabase {
         migratedProjections.removeAll(keepingCapacity: true)
         knownAssetRowCount = nil
         cachedVectorSnapshot = nil
+        cachedFullScanAssets.removeAll(keepingCapacity: true)
+        cachedRecentAssets = nil
+        cachedVersionStackedAssets = nil
+        cachedNormalizedAssetTags = nil
         assetCacheRevision &+= 1
         vectorCacheRevision &+= 1
     }
@@ -543,11 +572,16 @@ public final actor LibraryDatabase {
     /// Returns all assets carrying a non-null `richMetadata.versionStack.groupID` in SQLite.
     func versionStackedAssets() throws -> [AssetRecord] {
         syncExternalDataVersionIfNeeded()
+        if let cached = cachedVersionStackedAssets, cached.revision == assetCacheRevision {
+            return cached.assets
+        }
         let ids = try connection.query("""
             SELECT id FROM assets
             WHERE version_group_id IS NOT NULL
             """) { $0.text(0) }
-        return try hydrateAssets(forOrderedIDs: ids)
+        let hydrated = try hydrateAssets(forOrderedIDs: ids)
+        cachedVersionStackedAssets = (assetCacheRevision, hydrated)
+        return hydrated
     }
 
     /// Indexed lookup returning all assets in a specific version stack group without full-table JSON scans.
@@ -632,6 +666,10 @@ public final actor LibraryDatabase {
         cachedInboxCount = nil
         knownAssetRowCount = nil
         cachedVectorSnapshot = nil
+        cachedFullScanAssets.removeAll(keepingCapacity: true)
+        cachedRecentAssets = nil
+        cachedVersionStackedAssets = nil
+        cachedNormalizedAssetTags = nil
         assetCacheRevision &+= 1
         vectorCacheRevision &+= 1
     }
@@ -651,6 +689,12 @@ public final actor LibraryDatabase {
             && criteria.tags.isEmpty
             && criteria.shape == nil
             && criteria.minRating <= 0
+        if isUnboundedFullScan {
+            let scanKey = FullScanCacheKey(includeTrashed: criteria.includeTrashed, sortBy: criteria.sortBy)
+            if let cached = cachedFullScanAssets[scanKey], cached.revision == assetCacheRevision {
+                return cached.assets
+            }
+        }
         let exceedsCacheCapacity = (knownAssetRowCount ?? 0) > assetCache.countLimit
 
         if hasWarmAssetCache && !(isUnboundedFullScan && exceedsCacheCapacity) {
@@ -659,7 +703,13 @@ public final actor LibraryDatabase {
                 knownAssetRowCount = ids.count
             }
             if ids.count <= assetCache.countLimit || !isUnboundedFullScan {
-                return try hydrateAssets(forOrderedIDs: ids)
+                let hydrated = try hydrateAssets(forOrderedIDs: ids)
+                if isUnboundedFullScan {
+                    let scanKey = FullScanCacheKey(includeTrashed: criteria.includeTrashed, sortBy: criteria.sortBy)
+                    if cachedFullScanAssets.count >= 4 { cachedFullScanAssets.removeAll(keepingCapacity: true) }
+                    cachedFullScanAssets[scanKey] = (assetCacheRevision, hydrated)
+                }
+                return hydrated
             }
         }
 
@@ -675,8 +725,13 @@ public final actor LibraryDatabase {
             }
             return record
         }
-        if isUnboundedFullScan && criteria.includeTrashed {
-            knownAssetRowCount = decoded.count
+        if isUnboundedFullScan {
+            if criteria.includeTrashed {
+                knownAssetRowCount = decoded.count
+            }
+            let scanKey = FullScanCacheKey(includeTrashed: criteria.includeTrashed, sortBy: criteria.sortBy)
+            if cachedFullScanAssets.count >= 4 { cachedFullScanAssets.removeAll(keepingCapacity: true) }
+            cachedFullScanAssets[scanKey] = (assetCacheRevision, decoded)
         }
         if !decoded.isEmpty && populateCache {
             hasWarmAssetCache = true
@@ -687,6 +742,11 @@ public final actor LibraryDatabase {
     public func fetchRecentAssets(limit: Int) throws -> [AssetRecord] {
         guard limit > 0 else { return [] }
         syncExternalDataVersionIfNeeded()
+        if let cached = cachedRecentAssets,
+           cached.revision == assetCacheRevision,
+           cached.limit >= limit {
+            return cached.assets.count <= limit ? cached.assets : Array(cached.assets.prefix(limit))
+        }
         var pickedIDs: [String] = []
         pickedIDs.reserveCapacity(limit)
         var primaryByGroup: [String: String] = [:]
@@ -751,7 +811,9 @@ public final actor LibraryDatabase {
             }
             batchSize = min(batchSize * 2, 1_024)
         }
-        return try hydrateAssets(forOrderedIDs: pickedIDs)
+        let hydrated = try hydrateAssets(forOrderedIDs: pickedIDs)
+        cachedRecentAssets = (assetCacheRevision, limit, hydrated)
+        return hydrated
     }
 
     private func hydrateAssets(forOrderedIDs ids: [String]) throws -> [AssetRecord] {
@@ -1387,6 +1449,7 @@ public final actor LibraryDatabase {
         unitEmbeddings.reserveCapacity(min(allVectors.count, maxUnitCache))
         var featurePrints: [UUID: UncheckedFeaturePrintBox] = [:]
         featurePrints.reserveCapacity(min(allVectors.count, maxFeaturePrintCache))
+        var matrixBuilders: [EmbeddingMatrixKey: (ids: [UUID], idToRow: [UUID: Int], flat: [Float])] = [:]
 
         for (id, vec) in allVectors {
             if unitEmbeddings.count < maxUnitCache, let emb = vec.embedding, !emb.isEmpty {
@@ -1397,6 +1460,13 @@ public final actor LibraryDatabase {
                     var unit = [Float](repeating: 0, count: emb.count)
                     vDSP_vsdiv(emb, 1, &norm, &unit, 1, vDSP_Length(emb.count))
                     unitEmbeddings[id] = PreparedUnitEmbedding(model: vec.embeddingModel, unit: unit)
+                    let key = EmbeddingMatrixKey(model: vec.embeddingModel, dimension: emb.count)
+                    var builder = matrixBuilders[key] ?? ([], [:], [])
+                    let rowIndex = builder.ids.count
+                    builder.ids.append(id)
+                    builder.idToRow[id] = rowIndex
+                    builder.flat.append(contentsOf: unit)
+                    matrixBuilders[key] = builder
                 }
             }
             if featurePrints.count < maxFeaturePrintCache, let fpData = vec.featurePrint, !fpData.isEmpty {
@@ -1408,14 +1478,53 @@ public final actor LibraryDatabase {
                 }
             }
         }
+        var embeddingMatrices: [EmbeddingMatrixKey: PreparedEmbeddingMatrix] = [:]
+        embeddingMatrices.reserveCapacity(matrixBuilders.count)
+        for (key, builder) in matrixBuilders {
+            embeddingMatrices[key] = PreparedEmbeddingMatrix(
+                model: key.model,
+                dimension: key.dimension,
+                ids: builder.ids,
+                idToRow: builder.idToRow,
+                rowMajorUnits: builder.flat
+            )
+        }
         let snapshot = PreparedVectorSnapshot(
             revision: vectorCacheRevision,
             vectors: allVectors,
             unitEmbeddings: unitEmbeddings,
-            featurePrints: featurePrints
+            featurePrints: featurePrints,
+            embeddingMatrices: embeddingMatrices
         )
         cachedVectorSnapshot = snapshot
         return snapshot
+    }
+
+    /// Returns a revision-validated map of normalized manual+suggested tag sets for all active assets,
+    /// eliminating repeated `SearchText.normalize` + `Set<String>` allocations on curator queries.
+    func preparedNormalizedTags(for activeAssets: [AssetRecord]) -> [UUID: Set<String>] {
+        syncExternalDataVersionIfNeeded()
+        if let cached = cachedNormalizedAssetTags, cached.revision == assetCacheRevision {
+            return cached.map
+        }
+        var tagMap: [UUID: Set<String>] = [:]
+        tagMap.reserveCapacity(activeAssets.count)
+        for asset in activeAssets where !asset.tags.isEmpty || !asset.suggestedTags.isEmpty {
+            var set = Set<String>()
+            for t in asset.tags {
+                let n = SearchText.normalize(t)
+                if !n.isEmpty { set.insert(n) }
+            }
+            for t in asset.suggestedTags {
+                let n = SearchText.normalize(t)
+                if !n.isEmpty { set.insert(n) }
+            }
+            if !set.isEmpty {
+                tagMap[asset.id] = set
+            }
+        }
+        cachedNormalizedAssetTags = (assetCacheRevision, tagMap)
+        return tagMap
     }
 
     struct RawVectorRow: Sendable {

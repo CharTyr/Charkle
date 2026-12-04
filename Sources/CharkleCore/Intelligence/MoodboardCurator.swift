@@ -24,6 +24,7 @@ public nonisolated struct MoodboardCurator: Sendable {
 
         let assets = try await database.fetchAssets(matching: FilterCriteria())
         let snapshot = try await database.preparedVectorSnapshot()
+        let normalizedTags = await database.preparedNormalizedTags(for: assets)
         let ranks = try await keywordRanks(prompt)
         var promptVector: [Float]?
         if let provider, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -33,6 +34,7 @@ public nonisolated struct MoodboardCurator: Sendable {
         return try await Self.computeProposal(
             assets: assets,
             snapshot: snapshot,
+            normalizedTags: normalizedTags,
             prompt: prompt,
             seedIDs: seedIDs,
             palette: palette,
@@ -50,6 +52,7 @@ public nonisolated struct MoodboardCurator: Sendable {
     private static func computeProposal(
         assets: [AssetRecord],
         snapshot: PreparedVectorSnapshot,
+        normalizedTags: [UUID: Set<String>],
         prompt: String,
         seedIDs: [UUID],
         palette: [LabColor],
@@ -74,7 +77,8 @@ public nonisolated struct MoodboardCurator: Sendable {
             ranks: ranks,
             queryVector: promptVector,
             embeddingIdentity: embeddingIdentity,
-            snapshot: snapshot
+            snapshot: snapshot,
+            precomputedNormalizedTags: normalizedTags
         )
         let explicitSeeds = seeds.map { ScoredAsset(asset: $0, score: 1, matchReasons: ["所选素材"]) }
         let primarySeeds = Array(explicitSeeds.prefix(max(0, primaryCount)))
@@ -121,10 +125,12 @@ public nonisolated struct MoodboardCurator: Sendable {
         guard limit > 0, let anchor = try await database.asset(id: assetID) else { return [] }
         let assets = try await database.fetchAssets(matching: FilterCriteria())
         let snapshot = try await database.preparedVectorSnapshot()
+        let normalizedTags = await database.preparedNormalizedTags(for: assets)
         return try await Self.computeReplacementCandidates(
             anchor: anchor,
             assets: assets,
             snapshot: snapshot,
+            normalizedTags: normalizedTags,
             excluding: excluding,
             boardContext: boardContext,
             limit: limit
@@ -136,6 +142,7 @@ public nonisolated struct MoodboardCurator: Sendable {
         anchor: AssetRecord,
         assets: [AssetRecord],
         snapshot: PreparedVectorSnapshot,
+        normalizedTags: [UUID: Set<String>],
         excluding: Set<UUID>,
         boardContext: [UUID],
         limit: Int
@@ -150,7 +157,8 @@ public nonisolated struct MoodboardCurator: Sendable {
         let evidence = Evidence(
             seeds: [anchor],
             colors: Self.palette(neighborColors, count: 6),
-            snapshot: snapshot
+            snapshot: snapshot,
+            precomputedNormalizedTags: normalizedTags
         )
         var matches: [ScoredAsset] = []
         for (idx, asset) in assets.enumerated() {
@@ -168,10 +176,12 @@ public nonisolated struct MoodboardCurator: Sendable {
         guard limit > 0, let anchor = try await database.asset(id: assetID) else { return [] }
         let assets = try await database.fetchAssets(matching: FilterCriteria())
         let snapshot = try await database.preparedVectorSnapshot()
+        let normalizedTags = await database.preparedNormalizedTags(for: assets)
         return try await Self.computeSimilarAssets(
             anchor: anchor,
             assets: assets,
             snapshot: snapshot,
+            normalizedTags: normalizedTags,
             limit: limit
         )
     }
@@ -181,16 +191,20 @@ public nonisolated struct MoodboardCurator: Sendable {
         anchor: AssetRecord,
         assets: [AssetRecord],
         snapshot: PreparedVectorSnapshot,
+        normalizedTags: [UUID: Set<String>],
         limit: Int
     ) async throws -> [ScoredAsset] {
         let assetID = anchor.id
-        let evidence = Evidence(seeds: [anchor], snapshot: snapshot)
+        let evidence = Evidence(
+            seeds: [anchor],
+            snapshot: snapshot,
+            precomputedNormalizedTags: normalizedTags
+        )
         var matches: [ScoredAsset] = []
         for (idx, asset) in assets.enumerated() {
             if idx & 255 == 0 { try Task.checkCancellation() }
             guard asset.id != assetID else { continue }
-            let scored = evidence.score(asset)
-            if !scored.matchReasons.isEmpty && scored.score >= 0.26 {
+            if let scored = evidence.scoreIfQualified(asset, minScore: 0.26) {
                 matches.append(scored)
             }
         }
@@ -211,11 +225,13 @@ public nonisolated struct MoodboardCurator: Sendable {
         guard !folders.isEmpty else { return [:] }
         let assets = try await database.fetchAssets(matching: FilterCriteria())
         let snapshot = try await database.preparedVectorSnapshot()
+        let normalizedTags = await database.preparedNormalizedTags(for: assets)
         return try await Self.computeSuggestFolders(
             targetAssets: targetAssets,
             folders: folders,
             assets: assets,
-            snapshot: snapshot
+            snapshot: snapshot,
+            normalizedTags: normalizedTags
         )
     }
 
@@ -224,35 +240,14 @@ public nonisolated struct MoodboardCurator: Sendable {
         targetAssets: [AssetRecord],
         folders: [FolderRecord],
         assets: [AssetRecord],
-        snapshot: PreparedVectorSnapshot
+        snapshot: PreparedVectorSnapshot,
+        normalizedTags: [UUID: Set<String>]
     ) async throws -> [UUID: FolderSuggestion] {
-        // Pre-filter foldered assets and pre-normalize peer tag sets once across the entire batch.
+        // Pre-filter foldered assets once across the entire batch.
         var folderAssets: [AssetRecord] = []
         folderAssets.reserveCapacity(assets.count)
         for asset in assets where asset.folderID != nil {
             folderAssets.append(asset)
-        }
-
-        // Only build a normalized-tag lookup table when scoring multiple targets to avoid extra allocs on T=1.
-        let normalizedPeerTagsByID: [UUID: Set<String>]?
-        if targetAssets.count > 1 {
-            var tagMap: [UUID: Set<String>] = [:]
-            tagMap.reserveCapacity(folderAssets.count)
-            for peer in folderAssets where !peer.tags.isEmpty || !peer.suggestedTags.isEmpty {
-                var set = Set<String>()
-                for t in peer.tags {
-                    let n = SearchText.normalize(t)
-                    if !n.isEmpty { set.insert(n) }
-                }
-                for t in peer.suggestedTags {
-                    let n = SearchText.normalize(t)
-                    if !n.isEmpty { set.insert(n) }
-                }
-                if !set.isEmpty { tagMap[peer.id] = set }
-            }
-            normalizedPeerTagsByID = tagMap
-        } else {
-            normalizedPeerTagsByID = nil
         }
 
         struct TopThreeScores {
@@ -290,16 +285,17 @@ public nonisolated struct MoodboardCurator: Sendable {
             let evidence = Evidence(
                 seeds: [asset],
                 snapshot: snapshot,
-                precomputedNormalizedTags: normalizedPeerTagsByID
+                precomputedNormalizedTags: normalizedTags
             )
-            // Single O(N) pass aggregating top-3 scores per folderID directly, eliminating O(F * N) filtering.
+            // Single O(N) pass aggregating top-3 scores per folderID directly, eliminating O(F * N) filtering
+            // and all per-asset ScoredAsset/[String] allocations.
             var topByFolder: [UUID: TopThreeScores] = [:]
             topByFolder.reserveCapacity(min(folders.count, folderAssets.count))
             for (idx, peer) in folderAssets.enumerated() {
                 if idx & 255 == 0 { try Task.checkCancellation() }
                 guard peer.id != asset.id, let folderID = peer.folderID, folderID != asset.folderID else { continue }
-                let scored = evidence.score(peer)
-                if !scored.matchReasons.isEmpty {
+                let scored = evidence.scoreScalar(peer)
+                if scored.hasQualifiedReason {
                     topByFolder[folderID, default: TopThreeScores()].insert(scored.score)
                 }
             }
@@ -522,6 +518,8 @@ private nonisolated struct Evidence {
     private let seedTagSets: [Set<String>]
     private let hasNonEmptySeedTags: Bool
     private let precomputedTargetColors: [LabColor]
+    /// Hardware-accelerated `vDSP_mmul` batch cosine scores per embedding matrix (zero per-asset dot loops).
+    private let batchMatrixScores: [(matrix: PreparedEmbeddingMatrix, scores: [Float])]
 
     init(
         seeds: [AssetRecord],
@@ -572,6 +570,330 @@ private nonisolated struct Evidence {
         } else {
             self.precomputedTargetColors = colors.filter { $0.l.isFinite && $0.a.isFinite && $0.b.isFinite }
         }
+        self.batchMatrixScores = Self.computeBatchMatrixScores(
+            queryUnitVector: self.queryUnitVector,
+            embeddingIdentity: embeddingIdentity,
+            seedEmbeddings: self.seedEmbeddings,
+            snapshot: snapshot
+        )
+    }
+
+    private static func computeBatchMatrixScores(
+        queryUnitVector: [Float]?,
+        embeddingIdentity: String?,
+        seedEmbeddings: [(model: String?, values: [Float], unit: [Float]?)],
+        snapshot: PreparedVectorSnapshot
+    ) -> [(matrix: PreparedEmbeddingMatrix, scores: [Float])] {
+        guard !snapshot.embeddingMatrices.isEmpty else { return [] }
+        var queriesByKey: [EmbeddingMatrixKey: [[Float]]] = [:]
+        if let q = queryUnitVector, !q.isEmpty {
+            let key = EmbeddingMatrixKey(model: embeddingIdentity, dimension: q.count)
+            if snapshot.embeddingMatrices[key] != nil {
+                queriesByKey[key, default: []].append(q)
+            }
+        }
+        for seed in seedEmbeddings {
+            if let u = seed.unit, !u.isEmpty {
+                let key = EmbeddingMatrixKey(model: seed.model, dimension: u.count)
+                if snapshot.embeddingMatrices[key] != nil {
+                    queriesByKey[key, default: []].append(u)
+                }
+            }
+        }
+        guard !queriesByKey.isEmpty else { return [] }
+        var results: [(matrix: PreparedEmbeddingMatrix, scores: [Float])] = []
+        results.reserveCapacity(queriesByKey.count)
+        for (key, queries) in queriesByKey {
+            guard let matrix = snapshot.embeddingMatrices[key] else { continue }
+            let m = matrix.ids.count
+            let p = matrix.dimension
+            guard m > 0, p > 0 else { continue }
+            var dots = [Float](repeating: 0, count: m)
+            if queries.count == 1 {
+                vDSP_mmul(
+                    matrix.rowMajorUnits, 1,
+                    queries[0], 1,
+                    &dots, 1,
+                    vDSP_Length(m), 1, vDSP_Length(p)
+                )
+                for i in 0..<m {
+                    let d = dots[i]
+                    dots[i] = d.isFinite ? min(1.0, max(0.0, d)) : 0.0
+                }
+                results.append((matrix, dots))
+            } else {
+                var best = [Float](repeating: -.greatestFiniteMagnitude, count: m)
+                for q in queries {
+                    vDSP_mmul(
+                        matrix.rowMajorUnits, 1,
+                        q, 1,
+                        &dots, 1,
+                        vDSP_Length(m), 1, vDSP_Length(p)
+                    )
+                    for i in 0..<m {
+                        let d = dots[i]
+                        let clamped: Float = d.isFinite ? min(1.0, max(0.0, d)) : 0.0
+                        if clamped > best[i] { best[i] = clamped }
+                    }
+                }
+                results.append((matrix, best))
+            }
+        }
+        return results
+    }
+
+    @inline(__always)
+    private func cloudSimilarity(for assetID: UUID) -> Double? {
+        guard queryUnitVector != nil || !seedEmbeddings.isEmpty else { return nil }
+        if !batchMatrixScores.isEmpty {
+            var bestBatch: Double?
+            for entry in batchMatrixScores {
+                if let row = entry.matrix.idToRow[assetID] {
+                    let s = Double(entry.scores[row])
+                    if let cur = bestBatch {
+                        if s > cur { bestBatch = s }
+                    } else {
+                        bestBatch = s
+                    }
+                }
+            }
+            if let bestBatch {
+                return bestBatch
+            }
+        }
+        if let candidateUnit = snapshot.unitEmbeddings[assetID] {
+            var bestCloud: Double?
+            if let queryUnitVector, candidateUnit.model == embeddingIdentity {
+                bestCloud = Self.unitDotCosine(candidateUnit.unit, queryUnitVector)
+            }
+            for seedEmb in seedEmbeddings where seedEmb.model == candidateUnit.model {
+                let c = if let seedUnit = seedEmb.unit {
+                    Self.unitDotCosine(candidateUnit.unit, seedUnit)
+                } else {
+                    Self.cosine(candidateUnit.unit, seedEmb.values)
+                }
+                if let current = bestCloud {
+                    if c > current { bestCloud = c }
+                } else {
+                    bestCloud = c
+                }
+            }
+            return bestCloud
+        } else if let vector = snapshot.vectors[assetID], let embedding = vector.embedding {
+            var bestCloud: Double?
+            if let queryVector, vector.embeddingModel == embeddingIdentity {
+                bestCloud = Self.cosine(embedding, queryVector)
+            }
+            for seedEmb in seedEmbeddings where seedEmb.model == vector.embeddingModel {
+                let c = Self.cosine(embedding, seedEmb.values)
+                if let current = bestCloud {
+                    if c > current { bestCloud = c }
+                } else {
+                    bestCloud = c
+                }
+            }
+            return bestCloud
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private func visualFeatureSimilarity(for assetID: UUID) -> Double? {
+        guard !seedFeaturePrints.isEmpty else { return nil }
+        return autoreleasepool {
+            let candidateObs: VNFeaturePrintObservation?
+            if let box = snapshot.featurePrints[assetID] {
+                candidateObs = box.observation
+            } else if let printData = snapshot.vectors[assetID]?.featurePrint {
+                candidateObs = VisionAnalyzer.unarchiveFeaturePrint(printData)
+            } else {
+                candidateObs = nil
+            }
+            guard let candidateObs else { return nil }
+            var best: Double?
+            for seedObs in seedFeaturePrints {
+                if let dist = VisionAnalyzer.visualDistance(between: candidateObs, and: seedObs) {
+                    let sim = VisionAnalyzer.visualSimilarity(forDistance: dist)
+                    if let current = best {
+                        if sim > current { best = sim }
+                    } else {
+                        best = sim
+                    }
+                }
+            }
+            return best
+        }
+    }
+
+    @inline(__always)
+    private func colorSimilarity(for asset: AssetRecord) -> Double {
+        if colors.isEmpty {
+            if let avgDelta = Self.weightedPaletteDistancePrepared(asset.dominantColors, precomputedTargetColors) {
+                if avgDelta <= 6.0 {
+                    return 1.0
+                } else if avgDelta < 22.0 {
+                    return pow((22.0 - avgDelta) / 16.0, 1.1)
+                } else {
+                    return 0.0
+                }
+            }
+            return 0.0
+        } else {
+            let distance = Self.significantSwatchDistancePrepared(asset.dominantColors, precomputedTargetColors)
+            return distance.map { d in
+                if d <= tolerance { return 1.0 - d / max(1.0, tolerance) * 0.35 }
+                let cutoff = max(tolerance * 1.6, tolerance + 14.0)
+                guard d < cutoff else { return 0.0 }
+                return 0.30 * ((cutoff - d) / max(1.0, cutoff - tolerance))
+            } ?? 0.0
+        }
+    }
+
+    @inline(__always)
+    private func tagOverlap(for asset: AssetRecord) -> Double {
+        guard hasNonEmptySeedTags, !(asset.tags.isEmpty && asset.suggestedTags.isEmpty) else { return 0 }
+        let tags: Set<String>
+        if let precomputed = precomputedNormalizedTags {
+            guard let hit = precomputed[asset.id] else { return 0 }
+            tags = hit
+        } else {
+            var built = Set<String>()
+            built.reserveCapacity(asset.tags.count + asset.suggestedTags.count)
+            for t in asset.tags {
+                let n = SearchText.normalize(t)
+                if !n.isEmpty { built.insert(n) }
+            }
+            for t in asset.suggestedTags {
+                let n = SearchText.normalize(t)
+                if !n.isEmpty { built.insert(n) }
+            }
+            tags = built
+        }
+        guard !tags.isEmpty else { return 0 }
+        var maxOverlap = 0.0
+        for peers in seedTagSets where !peers.isEmpty {
+            var inter = 0
+            if peers.count <= tags.count {
+                for tag in peers where tags.contains(tag) { inter += 1 }
+            } else {
+                for tag in tags where peers.contains(tag) { inter += 1 }
+            }
+            if inter > 0 {
+                let unionCount = peers.count + tags.count - inter
+                let jaccard = Double(inter) / Double(max(1, unionCount))
+                if jaccard > maxOverlap { maxOverlap = jaccard }
+            }
+        }
+        return maxOverlap
+    }
+
+    /// Zero-allocation scalar scoring path mathematically identical to `score(_:)`,
+    /// used when only `(score, hasQualifiedReason)` is needed (e.g., `suggestFolders` & pre-filtering `similarAssets`).
+    func scoreScalar(_ asset: AssetRecord) -> (score: Double, hasQualifiedReason: Bool) {
+        var sum = 0.0
+        var weightTotal = 0.0
+        var hasQualified = false
+        if !ranks.isEmpty {
+            let v = ranks[asset.id] ?? 0
+            sum += v * 0.48
+            weightTotal += 0.48
+            if v >= 0.15 { hasQualified = true }
+        }
+        if let best = cloudSimilarity(for: asset.id) {
+            sum += best * 0.40
+            weightTotal += 0.40
+            if best >= 0.45 { hasQualified = true }
+        }
+        if let best = visualFeatureSimilarity(for: asset.id) {
+            sum += best * 0.36
+            weightTotal += 0.36
+            if best >= 0.22 { hasQualified = true }
+        }
+        if !precomputedTargetColors.isEmpty {
+            let sim = colorSimilarity(for: asset)
+            let w = colors.isEmpty ? 0.24 : 0.44
+            sum += sim * w
+            weightTotal += w
+            if sim >= 0.35 { hasQualified = true }
+        }
+        if !seedTagSets.isEmpty {
+            let overlap = tagOverlap(for: asset)
+            sum += overlap * 0.18
+            weightTotal += 0.18
+            if overlap >= 0.20 { hasQualified = true }
+        }
+        let signalCapacity = max(0.35, weightTotal)
+        let baseScore = sum / signalCapacity
+        if !hasQualified {
+            return (baseScore, false)
+        }
+        let rating = Double(min(5, max(0, asset.rating))) / 5.0
+        return (min(1, 0.06 * rating + 0.94 * baseScore), true)
+    }
+
+    /// Single-pass zero-waste scorer that computes every signal once and only allocates
+    /// `ScoredAsset` + `matchReasons` when `hasQualified && finalScore >= minScore`.
+    func scoreIfQualified(_ asset: AssetRecord, minScore: Double) -> ScoredAsset? {
+        var sum = 0.0
+        var weightTotal = 0.0
+        var r0 = 0.0; var q0 = false
+        var r1 = 0.0; var q1 = false
+        var r2 = 0.0; var q2 = false
+        var r3 = 0.0; var q3 = false
+        var r4 = 0.0; var q4 = false
+
+        if !ranks.isEmpty {
+            let v = ranks[asset.id] ?? 0
+            let wv = v * 0.48
+            sum += wv
+            weightTotal += 0.48
+            if v >= 0.15 { r0 = wv; q0 = true }
+        }
+        if let best = cloudSimilarity(for: asset.id) {
+            let wv = best * 0.40
+            sum += wv
+            weightTotal += 0.40
+            if best >= 0.45 { r1 = wv; q1 = true }
+        }
+        if let best = visualFeatureSimilarity(for: asset.id) {
+            let wv = best * 0.36
+            sum += wv
+            weightTotal += 0.36
+            if best >= 0.22 { r2 = wv; q2 = true }
+        }
+        if !precomputedTargetColors.isEmpty {
+            let sim = colorSimilarity(for: asset)
+            let w = colors.isEmpty ? 0.24 : 0.44
+            let wv = sim * w
+            sum += wv
+            weightTotal += w
+            if sim >= 0.35 { r3 = wv; q3 = true }
+        }
+        if !seedTagSets.isEmpty {
+            let overlap = tagOverlap(for: asset)
+            let wv = overlap * 0.18
+            sum += wv
+            weightTotal += 0.18
+            if overlap >= 0.20 { r4 = wv; q4 = true }
+        }
+        guard q0 || q1 || q2 || q3 || q4 else { return nil }
+        let signalCapacity = max(0.35, weightTotal)
+        let baseScore = sum / signalCapacity
+        let rating = Double(min(5, max(0, asset.rating))) / 5.0
+        let finalScore = min(1, 0.06 * rating + 0.94 * baseScore)
+        guard finalScore >= minScore else { return nil }
+
+        var qualified: [(weighted: Double, reason: String)] = []
+        qualified.reserveCapacity(5)
+        if q0 { qualified.append((r0, "关键词匹配")) }
+        if q1 { qualified.append((r1, Self.cloudReason)) }
+        if q2 { qualified.append((r2, "图像特征接近")) }
+        if q3 { qualified.append((r3, "配色相近")) }
+        if q4 { qualified.append((r4, "相同标签")) }
+        if qualified.count > 1 {
+            qualified.sort { $0.weighted > $1.weighted }
+        }
+        return ScoredAsset(asset: asset, score: finalScore, matchReasons: qualified.map(\.reason))
     }
 
     private static func normalizeUnit(_ values: [Float]) -> [Float]? {
@@ -600,138 +922,17 @@ private nonisolated struct Evidence {
         if !ranks.isEmpty {
             signals.append((ranks[asset.id] ?? 0, 0.48, 0.15, "关键词匹配"))
         }
-        if queryUnitVector != nil || !seedEmbeddings.isEmpty {
-            if let candidateUnit = snapshot.unitEmbeddings[asset.id] {
-                var bestCloud: Double?
-                if let queryUnitVector, candidateUnit.model == embeddingIdentity {
-                    bestCloud = Self.unitDotCosine(candidateUnit.unit, queryUnitVector)
-                }
-                for seedEmb in seedEmbeddings where seedEmb.model == candidateUnit.model {
-                    let c = if let seedUnit = seedEmb.unit {
-                        Self.unitDotCosine(candidateUnit.unit, seedUnit)
-                    } else {
-                        Self.cosine(candidateUnit.unit, seedEmb.values)
-                    }
-                    if let current = bestCloud {
-                        if c > current { bestCloud = c }
-                    } else {
-                        bestCloud = c
-                    }
-                }
-                if let best = bestCloud {
-                    signals.append((best, 0.40, 0.45, Self.cloudReason))
-                }
-            } else if let vector = snapshot.vectors[asset.id], let embedding = vector.embedding {
-                var bestCloud: Double?
-                if let queryVector, vector.embeddingModel == embeddingIdentity {
-                    bestCloud = Self.cosine(embedding, queryVector)
-                }
-                for seedEmb in seedEmbeddings where seedEmb.model == vector.embeddingModel {
-                    let c = Self.cosine(embedding, seedEmb.values)
-                    if let current = bestCloud {
-                        if c > current { bestCloud = c }
-                    } else {
-                        bestCloud = c
-                    }
-                }
-                if let best = bestCloud {
-                    signals.append((best, 0.40, 0.45, Self.cloudReason))
-                }
-            }
+        if let best = cloudSimilarity(for: asset.id) {
+            signals.append((best, 0.40, 0.45, Self.cloudReason))
         }
-        if !seedFeaturePrints.isEmpty {
-            let bestVisual: Double? = autoreleasepool {
-                let candidateObs: VNFeaturePrintObservation?
-                if let box = snapshot.featurePrints[asset.id] {
-                    candidateObs = box.observation
-                } else if let printData = snapshot.vectors[asset.id]?.featurePrint {
-                    candidateObs = VisionAnalyzer.unarchiveFeaturePrint(printData)
-                } else {
-                    candidateObs = nil
-                }
-                guard let candidateObs else { return nil }
-                var best: Double?
-                for seedObs in seedFeaturePrints {
-                    if let dist = VisionAnalyzer.visualDistance(between: candidateObs, and: seedObs) {
-                        let sim = VisionAnalyzer.visualSimilarity(forDistance: dist)
-                        if let current = best {
-                            if sim > current { best = sim }
-                        } else {
-                            best = sim
-                        }
-                    }
-                }
-                return best
-            }
-            if let best = bestVisual {
-                signals.append((best, 0.36, 0.22, "图像特征接近"))
-            }
+        if let best = visualFeatureSimilarity(for: asset.id) {
+            signals.append((best, 0.36, 0.22, "图像特征接近"))
         }
         if !precomputedTargetColors.isEmpty {
-            let similarity: Double
-            if colors.isEmpty {
-                if let avgDelta = Self.weightedPaletteDistancePrepared(asset.dominantColors, precomputedTargetColors) {
-                    if avgDelta <= 6.0 {
-                        similarity = 1.0
-                    } else if avgDelta < 22.0 {
-                        similarity = pow((22.0 - avgDelta) / 16.0, 1.1)
-                    } else {
-                        similarity = 0.0
-                    }
-                } else {
-                    similarity = 0.0
-                }
-            } else {
-                let distance = Self.significantSwatchDistancePrepared(asset.dominantColors, precomputedTargetColors)
-                similarity = distance.map { d in
-                    if d <= tolerance { return 1.0 - d / max(1.0, tolerance) * 0.35 }
-                    let cutoff = max(tolerance * 1.6, tolerance + 14.0)
-                    guard d < cutoff else { return 0.0 }
-                    return 0.30 * ((cutoff - d) / max(1.0, cutoff - tolerance))
-                } ?? 0.0
-            }
-            signals.append((similarity, colors.isEmpty ? 0.24 : 0.44, 0.35, "配色相近"))
+            signals.append((colorSimilarity(for: asset), colors.isEmpty ? 0.24 : 0.44, 0.35, "配色相近"))
         }
         if !seedTagSets.isEmpty {
-            let overlap: Double
-            if !hasNonEmptySeedTags || (asset.tags.isEmpty && asset.suggestedTags.isEmpty) {
-                overlap = 0
-            } else {
-                let tags: Set<String>
-                if let precomputed = precomputedNormalizedTags {
-                    tags = precomputed[asset.id] ?? []
-                } else {
-                    var built = Set<String>()
-                    built.reserveCapacity(asset.tags.count + asset.suggestedTags.count)
-                    for t in asset.tags {
-                        let n = SearchText.normalize(t)
-                        if !n.isEmpty { built.insert(n) }
-                    }
-                    for t in asset.suggestedTags {
-                        let n = SearchText.normalize(t)
-                        if !n.isEmpty { built.insert(n) }
-                    }
-                    tags = built
-                }
-                var maxOverlap = 0.0
-                if !tags.isEmpty {
-                    for peers in seedTagSets where !peers.isEmpty {
-                        var inter = 0
-                        if peers.count <= tags.count {
-                            for tag in peers where tags.contains(tag) { inter += 1 }
-                        } else {
-                            for tag in tags where peers.contains(tag) { inter += 1 }
-                        }
-                        if inter > 0 {
-                            let unionCount = peers.count + tags.count - inter
-                            let jaccard = Double(inter) / Double(max(1, unionCount))
-                            if jaccard > maxOverlap { maxOverlap = jaccard }
-                        }
-                    }
-                }
-                overlap = maxOverlap
-            }
-            signals.append((overlap, 0.18, 0.20, "相同标签"))
+            signals.append((tagOverlap(for: asset), 0.18, 0.20, "相同标签"))
         }
         var sum = 0.0
         var weightTotal = 0.0

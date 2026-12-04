@@ -174,23 +174,185 @@ public nonisolated enum EditorialLayoutSolver {
         return a.15 < b.15
     }
 
-    /// Smart Auto-Layout Frame reflow: packs all enclosed nodes cleanly inside `groupRect`
-    /// using justified rows and proportionally scales them so every child stays strictly within
-    /// the resized frame bounds in real time.
-    public static func reflowNodesInsideGroupFrame(
-        groupRect: BoardRect,
-        childNodes: [BoardNode],
-        assetsByID: [UUID: AssetRecord],
-        headerHeight: Double = 38,
-        padding: Double = 12,
-        spacing: Double = 10
-    ) -> [UUID: BoardRect] {
-        guard !childNodes.isEmpty else { return [:] }
-        let innerX = groupRect.x + padding
-        let innerY = groupRect.y + headerHeight + padding * 0.6
-        let innerW = max(80, groupRect.width - padding * 2)
-        let innerH = max(60, groupRect.height - headerHeight - padding * 1.6)
+    /// Precomputed sorted node IDs and resolved aspect ratios for a group frame resize session,
+    /// eliminating per-frame sorting and `assetsByID` dictionary lookups during 120Hz live drags.
+    public nonisolated struct GroupReflowPlan: Sendable {
+        public let orderedIDs: [UUID]
+        public let ratios: [Double]
+        public let totalRatio: Double
 
+        public var isEmpty: Bool { orderedIDs.isEmpty }
+
+        public func reflow(
+            in groupRect: BoardRect,
+            headerHeight: Double = 38,
+            padding: Double = 12,
+            spacing: Double = 10
+        ) -> [UUID: BoardRect] {
+            let n = orderedIDs.count
+            guard n > 0 else { return [:] }
+            let innerX = groupRect.x + padding
+            let innerY = groupRect.y + headerHeight + padding * 0.6
+            let innerW = max(80, groupRect.width - padding * 2)
+            let innerH = max(60, groupRect.height - headerHeight - padding * 1.6)
+
+            let maxRows = min(n, 16)
+            var rowStarts = [Int](repeating: 0, count: maxRows)
+            var rowEnds = [Int](repeating: 0, count: maxRows)
+            var rowRatioSums = [Double](repeating: 0, count: maxRows)
+            var naturalRowHeights = [Double](repeating: 0, count: maxRows)
+
+            var bestRowStarts = [Int](repeating: 0, count: maxRows)
+            var bestRowEnds = [Int](repeating: 0, count: maxRows)
+            var bestRowRatioSums = [Double](repeating: 0, count: maxRows)
+            var bestNaturalRowHeights = [Double](repeating: 0, count: maxRows)
+            var bestActualRows = 0
+            var bestVerticalScale = 1.0
+            var bestScore = -Double.greatestFiniteMagnitude
+            let rightLimit = innerX + innerW
+            let bottomLimit = innerY + innerH
+
+            for rowCount in 1...maxRows {
+                let totalGapsY = spacing * Double(rowCount - 1)
+                let availH = max(32, innerH - totalGapsY)
+                let targetRowRatio = totalRatio / Double(rowCount)
+
+                var actualRows = 0
+                var currentStart = 0
+                var currentSum = 0.0
+                for idx in 0..<n {
+                    currentSum += ratios[idx]
+                    let remainingRows = rowCount - actualRows - 1
+                    let remainingItems = n - idx - 1
+                    if remainingRows > 0 && (remainingItems == remainingRows || currentSum >= targetRowRatio * 0.88) {
+                        rowStarts[actualRows] = currentStart
+                        rowEnds[actualRows] = idx + 1
+                        rowRatioSums[actualRows] = currentSum
+                        actualRows += 1
+                        currentStart = idx + 1
+                        currentSum = 0
+                    }
+                }
+                if currentStart < n {
+                    rowStarts[actualRows] = currentStart
+                    rowEnds[actualRows] = n
+                    rowRatioSums[actualRows] = currentSum
+                    actualRows += 1
+                }
+
+                var sumNaturalH = 0.0
+                for r in 0..<actualRows {
+                    let count = rowEnds[r] - rowStarts[r]
+                    let gapsX = spacing * Double(max(0, count - 1))
+                    let rowH = max(24, (innerW - gapsX) / max(0.1, rowRatioSums[r]))
+                    naturalRowHeights[r] = rowH
+                    sumNaturalH += rowH
+                }
+
+                let verticalScale = sumNaturalH > availH ? (availH / sumNaturalH) : 1.0
+                var totalPaintedArea = 0.0
+                var overflowPenalty = 0.0
+                var cursorY = innerY
+
+                for r in 0..<actualRows {
+                    let start = rowStarts[r]
+                    let end = rowEnds[r]
+                    let count = end - start
+                    let rowH = max(20, naturalRowHeights[r] * verticalScale)
+                    let gapsX = spacing * Double(max(0, count - 1))
+                    let rawRowW = rowRatioSums[r] * rowH + gapsX
+                    let horizScale = rawRowW > innerW ? ((innerW - gapsX) / max(1, rawRowW - gapsX)) : 1.0
+                    let effectiveH = max(20, rowH * horizScale)
+
+                    var cursorX = innerX
+                    let maxY = cursorY + effectiveH
+                    for itemIdx in start..<end {
+                        let w = max(20, ratios[itemIdx] * effectiveH)
+                        let maxX = cursorX + w
+                        totalPaintedArea += w * effectiveH
+                        if maxX > rightLimit + 1 {
+                            overflowPenalty += (maxX - rightLimit) * effectiveH * 4
+                        }
+                        if maxY > bottomLimit + 1 {
+                            overflowPenalty += (maxY - bottomLimit) * w * 4
+                        }
+                        cursorX = maxX + spacing
+                    }
+                    cursorY = maxY + spacing
+                }
+
+                let score = totalPaintedArea - overflowPenalty
+                if score > bestScore {
+                    bestScore = score
+                    bestActualRows = actualRows
+                    bestVerticalScale = verticalScale
+                    for r in 0..<actualRows {
+                        bestRowStarts[r] = rowStarts[r]
+                        bestRowEnds[r] = rowEnds[r]
+                        bestRowRatioSums[r] = rowRatioSums[r]
+                        bestNaturalRowHeights[r] = naturalRowHeights[r]
+                    }
+                }
+            }
+
+            var rawFrames = [BoardRect](repeating: BoardRect(x: 0, y: 0, width: 0, height: 0), count: n)
+            var maxChildX = -Double.greatestFiniteMagnitude
+            var maxChildY = -Double.greatestFiniteMagnitude
+            var cursorY = innerY
+            for r in 0..<bestActualRows {
+                let start = bestRowStarts[r]
+                let end = bestRowEnds[r]
+                let count = end - start
+                let rowH = max(20, bestNaturalRowHeights[r] * bestVerticalScale)
+                let gapsX = spacing * Double(max(0, count - 1))
+                let rawRowW = bestRowRatioSums[r] * rowH + gapsX
+                let horizScale = rawRowW > innerW ? ((innerW - gapsX) / max(1, rawRowW - gapsX)) : 1.0
+                let effectiveH = max(20, rowH * horizScale)
+
+                var cursorX = innerX
+                let rowMaxY = cursorY + effectiveH
+                if rowMaxY > maxChildY { maxChildY = rowMaxY }
+                for itemIdx in start..<end {
+                    let w = max(20, ratios[itemIdx] * effectiveH)
+                    let rect = BoardRect(x: cursorX, y: cursorY, width: w, height: effectiveH)
+                    rawFrames[itemIdx] = rect
+                    if rect.maxX > maxChildX { maxChildX = rect.maxX }
+                    cursorX += w + spacing
+                }
+                cursorY = rowMaxY + spacing
+            }
+
+            let usedW = max(1, maxChildX - innerX)
+            let usedH = max(1, maxChildY - innerY)
+            let fitScale = min(1.0, min(innerW / usedW, innerH / usedH))
+
+            var result: [UUID: BoardRect] = Dictionary(minimumCapacity: n)
+            if fitScale < 0.999 {
+                for i in 0..<n {
+                    let rect = rawFrames[i]
+                    result[orderedIDs[i]] = BoardRect(
+                        x: innerX + (rect.x - innerX) * fitScale,
+                        y: innerY + (rect.y - innerY) * fitScale,
+                        width: max(8, rect.width * fitScale),
+                        height: max(8, rect.height * fitScale)
+                    )
+                }
+            } else {
+                for i in 0..<n {
+                    result[orderedIDs[i]] = rawFrames[i]
+                }
+            }
+            return result
+        }
+    }
+
+    public static func prepareGroupReflowPlan(
+        childNodes: [BoardNode],
+        assetsByID: [UUID: AssetRecord]
+    ) -> GroupReflowPlan {
+        guard !childNodes.isEmpty else {
+            return GroupReflowPlan(orderedIDs: [], ratios: [], totalRatio: 0)
+        }
         // Bucketed row/column ordering guarantees a strict weak ordering (transitive, cycle-free).
         let ordered = childNodes.sorted { lhs, rhs in
             let lRow = lhs.frame.minY.isFinite ? Int((lhs.frame.minY / 24.0).rounded()) : 0
@@ -204,10 +366,13 @@ public nonisolated enum EditorialLayoutSolver {
         }
 
         let n = ordered.count
+        var orderedIDs: [UUID] = []
+        orderedIDs.reserveCapacity(n)
         var ratios = [Double](repeating: 1.0, count: n)
         var totalRatio = 0.0
         for i in 0..<n {
             let node = ordered[i]
+            orderedIDs.append(node.id)
             let ratio: Double
             switch node.kind {
             case .assetRef(let assetID, let crop, _, _):
@@ -221,181 +386,26 @@ public nonisolated enum EditorialLayoutSolver {
             ratios[i] = ratio
             totalRatio += ratio
         }
+        return GroupReflowPlan(orderedIDs: orderedIDs, ratios: ratios, totalRatio: totalRatio)
+    }
 
-        // Choose the row count (1 ... min(n, 16)) that maximizes area fill inside (innerW x innerH)
-        // using zero-allocation flat row spans, then materialize the dictionary once for the winner.
-        let maxRows = min(n, 16)
-        var rowStarts = [Int](repeating: 0, count: maxRows)
-        var rowEnds = [Int](repeating: 0, count: maxRows)
-        var rowRatioSums = [Double](repeating: 0, count: maxRows)
-        var naturalRowHeights = [Double](repeating: 0, count: maxRows)
-
-        var bestRowCount = 1
-        var bestScore = -Double.greatestFiniteMagnitude
-        let rightLimit = innerX + innerW
-        let bottomLimit = innerY + innerH
-
-        for rowCount in 1...maxRows {
-            let totalGapsY = spacing * Double(rowCount - 1)
-            let availH = max(32, innerH - totalGapsY)
-            let targetRowRatio = totalRatio / Double(rowCount)
-
-            var actualRows = 0
-            var currentStart = 0
-            var currentSum = 0.0
-            for idx in 0..<n {
-                currentSum += ratios[idx]
-                let remainingRows = rowCount - actualRows - 1
-                let remainingItems = n - idx - 1
-                if remainingRows > 0 && (remainingItems == remainingRows || currentSum >= targetRowRatio * 0.88) {
-                    rowStarts[actualRows] = currentStart
-                    rowEnds[actualRows] = idx + 1
-                    rowRatioSums[actualRows] = currentSum
-                    actualRows += 1
-                    currentStart = idx + 1
-                    currentSum = 0
-                }
-            }
-            if currentStart < n {
-                rowStarts[actualRows] = currentStart
-                rowEnds[actualRows] = n
-                rowRatioSums[actualRows] = currentSum
-                actualRows += 1
-            }
-
-            var sumNaturalH = 0.0
-            for r in 0..<actualRows {
-                let count = rowEnds[r] - rowStarts[r]
-                let gapsX = spacing * Double(max(0, count - 1))
-                let rowH = max(24, (innerW - gapsX) / max(0.1, rowRatioSums[r]))
-                naturalRowHeights[r] = rowH
-                sumNaturalH += rowH
-            }
-
-            let verticalScale = sumNaturalH > availH ? (availH / sumNaturalH) : 1.0
-            var totalPaintedArea = 0.0
-            var overflowPenalty = 0.0
-            var cursorY = innerY
-
-            for r in 0..<actualRows {
-                let start = rowStarts[r]
-                let end = rowEnds[r]
-                let count = end - start
-                let rowH = max(20, naturalRowHeights[r] * verticalScale)
-                let gapsX = spacing * Double(max(0, count - 1))
-                let rawRowW = rowRatioSums[r] * rowH + gapsX
-                let horizScale = rawRowW > innerW ? ((innerW - gapsX) / max(1, rawRowW - gapsX)) : 1.0
-                let effectiveH = max(20, rowH * horizScale)
-
-                var cursorX = innerX
-                let maxY = cursorY + effectiveH
-                for itemIdx in start..<end {
-                    let w = max(20, ratios[itemIdx] * effectiveH)
-                    let maxX = cursorX + w
-                    totalPaintedArea += w * effectiveH
-                    if maxX > rightLimit + 1 {
-                        overflowPenalty += (maxX - rightLimit) * effectiveH * 4
-                    }
-                    if maxY > bottomLimit + 1 {
-                        overflowPenalty += (maxY - bottomLimit) * w * 4
-                    }
-                    cursorX = maxX + spacing
-                }
-                cursorY = maxY + spacing
-            }
-
-            let score = totalPaintedArea - overflowPenalty
-            if score > bestScore {
-                bestScore = score
-                bestRowCount = rowCount
-            }
-        }
-
-        // Materialize frames once for `bestRowCount` and apply fitScale directly in-place.
-        let totalGapsY = spacing * Double(bestRowCount - 1)
-        let availH = max(32, innerH - totalGapsY)
-        let targetRowRatio = totalRatio / Double(bestRowCount)
-        var actualRows = 0
-        var currentStart = 0
-        var currentSum = 0.0
-        for idx in 0..<n {
-            currentSum += ratios[idx]
-            let remainingRows = bestRowCount - actualRows - 1
-            let remainingItems = n - idx - 1
-            if remainingRows > 0 && (remainingItems == remainingRows || currentSum >= targetRowRatio * 0.88) {
-                rowStarts[actualRows] = currentStart
-                rowEnds[actualRows] = idx + 1
-                rowRatioSums[actualRows] = currentSum
-                actualRows += 1
-                currentStart = idx + 1
-                currentSum = 0
-            }
-        }
-        if currentStart < n {
-            rowStarts[actualRows] = currentStart
-            rowEnds[actualRows] = n
-            rowRatioSums[actualRows] = currentSum
-            actualRows += 1
-        }
-
-        var sumNaturalH = 0.0
-        for r in 0..<actualRows {
-            let count = rowEnds[r] - rowStarts[r]
-            let gapsX = spacing * Double(max(0, count - 1))
-            let rowH = max(24, (innerW - gapsX) / max(0.1, rowRatioSums[r]))
-            naturalRowHeights[r] = rowH
-            sumNaturalH += rowH
-        }
-        let verticalScale = sumNaturalH > availH ? (availH / sumNaturalH) : 1.0
-
-        var rawFrames = [BoardRect](repeating: BoardRect(x: 0, y: 0, width: 0, height: 0), count: n)
-        var maxChildX = -Double.greatestFiniteMagnitude
-        var maxChildY = -Double.greatestFiniteMagnitude
-        var cursorY = innerY
-        for r in 0..<actualRows {
-            let start = rowStarts[r]
-            let end = rowEnds[r]
-            let count = end - start
-            let rowH = max(20, naturalRowHeights[r] * verticalScale)
-            let gapsX = spacing * Double(max(0, count - 1))
-            let rawRowW = rowRatioSums[r] * rowH + gapsX
-            let horizScale = rawRowW > innerW ? ((innerW - gapsX) / max(1, rawRowW - gapsX)) : 1.0
-            let effectiveH = max(20, rowH * horizScale)
-
-            var cursorX = innerX
-            let rowMaxY = cursorY + effectiveH
-            if rowMaxY > maxChildY { maxChildY = rowMaxY }
-            for itemIdx in start..<end {
-                let w = max(20, ratios[itemIdx] * effectiveH)
-                let rect = BoardRect(x: cursorX, y: cursorY, width: w, height: effectiveH)
-                rawFrames[itemIdx] = rect
-                if rect.maxX > maxChildX { maxChildX = rect.maxX }
-                cursorX += w + spacing
-            }
-            cursorY = rowMaxY + spacing
-        }
-
-        let usedW = max(1, maxChildX - innerX)
-        let usedH = max(1, maxChildY - innerY)
-        let fitScale = min(1.0, min(innerW / usedW, innerH / usedH))
-
-        var result: [UUID: BoardRect] = Dictionary(minimumCapacity: n)
-        if fitScale < 0.999 {
-            for i in 0..<n {
-                let rect = rawFrames[i]
-                result[ordered[i].id] = BoardRect(
-                    x: innerX + (rect.x - innerX) * fitScale,
-                    y: innerY + (rect.y - innerY) * fitScale,
-                    width: max(8, rect.width * fitScale),
-                    height: max(8, rect.height * fitScale)
-                )
-            }
-        } else {
-            for i in 0..<n {
-                result[ordered[i].id] = rawFrames[i]
-            }
-        }
-        return result
+    /// Smart Auto-Layout Frame reflow: packs all enclosed nodes cleanly inside `groupRect`
+    /// using justified rows and proportionally scales them so every child stays strictly within
+    /// the resized frame bounds in real time.
+    public static func reflowNodesInsideGroupFrame(
+        groupRect: BoardRect,
+        childNodes: [BoardNode],
+        assetsByID: [UUID: AssetRecord],
+        headerHeight: Double = 38,
+        padding: Double = 12,
+        spacing: Double = 10
+    ) -> [UUID: BoardRect] {
+        prepareGroupReflowPlan(childNodes: childNodes, assetsByID: assetsByID).reflow(
+            in: groupRect,
+            headerHeight: headerHeight,
+            padding: padding,
+            spacing: spacing
+        )
     }
 
     /// Freezes the exact computed Auto Editorial visual frames directly into every node's `frame`

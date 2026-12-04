@@ -375,9 +375,28 @@ struct PerformanceScaleBenchmarksTests {
         let reflow120xMs = Self.elapsedMs(tReflow.duration(to: .now))
         #expect(reflowTotal == 60 * 120)
 
+        let reflowPlan = EditorialLayoutSolver.prepareGroupReflowPlan(childNodes: childNodes, assetsByID: assetsByID)
+        let sampleRect = BoardRect(x: 0, y: 0, width: 900, height: 560)
+        #expect(
+            reflowPlan.reflow(in: sampleRect)
+                == EditorialLayoutSolver.reflowNodesInsideGroupFrame(
+                    groupRect: sampleRect,
+                    childNodes: childNodes,
+                    assetsByID: assetsByID
+                )
+        )
+        let tPlannedReflow = ContinuousClock.now
+        var plannedTotal = 0
+        for tick in 0..<120 {
+            let rect = BoardRect(x: 0, y: 0, width: 700 + Double(tick) * 4, height: 500 + Double(tick % 40) * 3)
+            plannedTotal += reflowPlan.reflow(in: rect).count
+        }
+        let plannedReflow120xMs = Self.elapsedMs(tPlannedReflow.duration(to: .now))
+        #expect(plannedTotal == 60 * 120)
+
         print(String(
-            format: "[SCALE-BENCH][Dedup/Color/Editorial] audioDedup1200=%.1fms (groups=%d) deltaE200k=%.1fms groupReflow60x120=%.1fms",
-            audioDedupMs, audioGroups.count, deltaE200kMs, reflow120xMs
+            format: "[SCALE-BENCH][Dedup/Color/Editorial] audioDedup1200=%.1fms (groups=%d) deltaE200k=%.1fms groupReflow60x120=%.1fms plannedReflow60x120=%.1fms",
+            audioDedupMs, audioGroups.count, deltaE200kMs, reflow120xMs, plannedReflow120xMs
         ))
     }
 

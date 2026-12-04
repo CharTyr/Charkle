@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -1176,11 +1177,17 @@ public nonisolated enum SmartDeduplicator {
             }
 
         case .audio:
-            // Compare audio tracks via duration window + precomputed 64-point normalized waveform envelope ZNCC.
+            // Compare audio tracks via duration window + 4-quarter triangle-inequality lossless lower bound
+            // + hardware-accelerated Accelerate/vDSP 64-point normalized waveform envelope MAD & ZNCC.
             let th = sensitivity.thresholds
+            let madUpperGuard = th.maxAudioEnvelopeMAD + 1e-12
             struct PreparedAudio {
                 let repPos: Int
                 let duration: Double?
+                let q0: Double
+                let q1: Double
+                let q2: Double
+                let q3: Double
                 let envelope: [Double]
                 let centered: [Double]
                 let den: Double
@@ -1189,20 +1196,25 @@ public nonisolated enum SmartDeduplicator {
 
             var timed: [PreparedAudio] = []
             var untimed: [PreparedAudio] = []
+            timed.reserveCapacity(repIndices.count)
             for (repPos, itemIdx) in repIndices.enumerated() {
                 let asset = items[itemIdx].asset
                 guard asset.waveformPeaks.count >= 12 else { continue }
                 let env = resampleNormalizedEnvelope(asset.waveformPeaks, targetCount: 64)
-                var sum = 0.0
-                for v in env { sum += v }
-                let mean = sum / 64.0
+                var s0 = 0.0; var s1 = 0.0; var s2 = 0.0; var s3 = 0.0
+                for k in 0..<16 { s0 += env[k] }
+                for k in 16..<32 { s1 += env[k] }
+                for k in 32..<48 { s2 += env[k] }
+                for k in 48..<64 { s3 += env[k] }
+                let q0 = s0 * 0.0625
+                let q1 = s1 * 0.0625
+                let q2 = s2 * 0.0625
+                let q3 = s3 * 0.0625
+                var negMean = -((s0 + s1 + s2 + s3) * 0.015625)
                 var centered = [Double](repeating: 0, count: 64)
+                vDSP_vsaddD(env, 1, &negMean, &centered, 1, 64)
                 var den = 0.0
-                for k in 0..<64 {
-                    let d = env[k] - mean
-                    centered[k] = d
-                    den += d * d
-                }
+                vDSP_svesqD(centered, 1, &den, 64)
                 let std = sqrt(den / 64.0)
                 let validDuration: Double? = if let dur = asset.durationSeconds, dur.isFinite, dur > 0.2 {
                     dur
@@ -1212,6 +1224,7 @@ public nonisolated enum SmartDeduplicator {
                 let prepared = PreparedAudio(
                     repPos: repPos,
                     duration: validDuration,
+                    q0: q0, q1: q1, q2: q2, q3: q3,
                     envelope: env,
                     centered: centered,
                     den: den,
@@ -1224,15 +1237,20 @@ public nonisolated enum SmartDeduplicator {
                 }
             }
 
+            var scratchDiff = [Double](repeating: 0, count: 64)
+
             @inline(__always)
             func preparedSimilarity(_ a: PreparedAudio, _ b: PreparedAudio) -> Double? {
-                var mad = 0.0
-                let envA = a.envelope
-                let envB = b.envelope
-                for k in 0..<64 {
-                    mad += abs(envA[k] - envB[k])
-                }
-                mad /= 64.0
+                // 100% lossless mathematical lower bound via triangle inequality:
+                // 0.25 * sum(|qMeansA - qMeansB|) <= (1/64) * sum(|envA - envB|) = MAD.
+                let qLower = (abs(a.q0 - b.q0) + abs(a.q1 - b.q1) + abs(a.q2 - b.q2) + abs(a.q3 - b.q3)) * 0.25
+                if qLower > madUpperGuard { return nil }
+
+                vDSP_vsubD(b.envelope, 1, a.envelope, 1, &scratchDiff, 1, 64)
+                vDSP_vabsD(scratchDiff, 1, &scratchDiff, 1, 64)
+                var madSum = 0.0
+                vDSP_sveD(scratchDiff, 1, &madSum, 64)
+                let mad = madSum / 64.0
                 guard mad <= th.maxAudioEnvelopeMAD else { return nil }
 
                 if min(a.std, b.std) < 0.015 {
@@ -1242,11 +1260,7 @@ public nonisolated enum SmartDeduplicator {
                 let denom = sqrt(a.den * b.den)
                 guard denom > 1e-6 else { return nil }
                 var num = 0.0
-                let cA = a.centered
-                let cB = b.centered
-                for k in 0..<64 {
-                    num += cA[k] * cB[k]
-                }
+                vDSP_dotprD(a.centered, 1, b.centered, 1, &num, 64)
                 let zncc = num / denom
                 guard zncc >= th.minAudioWaveformZNCC else { return nil }
                 return max(0.0, min(0.999, 0.65 * zncc + 0.35 * max(0.0, 1.0 - mad * 2.0)))
