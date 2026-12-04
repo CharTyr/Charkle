@@ -1,0 +1,675 @@
+import AppKit
+import CharkleCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+extension MoodboardCanvasView {
+    // MARK: - Camera & Coordinate Helpers
+
+    func screenToWorld(_ pt: CGPoint) -> CGPoint {
+        camera.screenToWorld(pt, viewportSize: viewportSize)
+    }
+
+    func enclosedChildIDs(in groupNode: BoardNode) -> [UUID] {
+        document.nodes.filter { other in
+            guard other.id != groupNode.id, !other.isLocked else { return false }
+            if case .groupFrame = other.kind { return false }
+            let center = CGPoint(x: other.frame.midX, y: other.frame.midY)
+            return ConnectorGeometry.containsPoint(center, in: groupNode.frame.cgRect, rotationDegrees: groupNode.rotationDegrees)
+        }.map(\.id)
+    }
+
+    func updateLiveGroupReflow(for groupRect: BoardRect) {
+        guard !interaction.liveGroupReflowChildIDs.isEmpty else {
+            interaction.liveGroupReflowFrames = [:]
+            return
+        }
+        let plan: EditorialLayoutSolver.GroupReflowPlan
+        if let cached = interaction.cachedGroupReflowPlan {
+            plan = cached
+        } else {
+            let idSet = interaction.liveGroupReflowChildIDs
+            let children = document.nodes.filter { idSet.contains($0.id) }
+            let prepared = EditorialLayoutSolver.prepareGroupReflowPlan(childNodes: children, assetsByID: assetsByID)
+            interaction.cachedGroupReflowPlan = prepared
+            plan = prepared
+        }
+        interaction.liveGroupReflowFrames = plan.reflow(in: groupRect)
+    }
+
+    func commitResizeWithGroupReflow(for nodeID: UUID) {
+        let finalRect = interaction.liveResizeFrame
+        let finalChildren = interaction.liveGroupReflowFrames
+        interaction.resizingNodeID = nil
+        interaction.resizingCorner = nil
+        interaction.resizingSideEdge = 0
+        interaction.resizeStartFrame = nil
+        interaction.liveResizeFrame = nil
+        interaction.liveGroupReflowChildIDs = []
+        interaction.cachedGroupReflowPlan = nil
+        interaction.liveGroupReflowFrames = [:]
+
+        guard let finalRect else { return }
+        var nextDoc = document
+        let now = Date()
+        if finalChildren.isEmpty {
+            if let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) {
+                nextDoc.nodes[idx].frame = finalRect
+                nextDoc.nodes[idx].updatedAt = now
+            }
+        } else {
+            for idx in nextDoc.nodes.indices {
+                let id = nextDoc.nodes[idx].id
+                if id == nodeID {
+                    nextDoc.nodes[idx].frame = finalRect
+                    nextDoc.nodes[idx].updatedAt = now
+                } else if let childRect = finalChildren[id] {
+                    nextDoc.nodes[idx].frame = childRect
+                    nextDoc.nodes[idx].updatedAt = now
+                }
+            }
+        }
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func reflowGroupFrameNow(nodeID: UUID) {
+        guard let group = document.nodes.first(where: { $0.id == nodeID }) else { return }
+        let ids = Set(enclosedChildIDs(in: group))
+        let children = document.nodes.filter { ids.contains($0.id) }
+        guard !children.isEmpty else { return }
+        let reflowed = EditorialLayoutSolver.reflowNodesInsideGroupFrame(
+            groupRect: group.frame,
+            childNodes: children,
+            assetsByID: assetsByID
+        )
+        var nextDoc = document
+        for (cid, rect) in reflowed {
+            if let idx = nextDoc.nodes.firstIndex(where: { $0.id == cid }) {
+                nextDoc.nodes[idx].frame = rect
+                nextDoc.nodes[idx].updatedAt = Date()
+            }
+        }
+        withAnimation(CanvasMotion.accessible(CanvasMotion.gestureSpring, reduced: reduceMotion)) {
+            callbacks.onCommitDocument(nextDoc)
+        }
+    }
+
+    func applyZoom(factor: CGFloat, anchorScreenPoint: CGPoint) {
+        camera.applyZoom(factor: factor, anchorScreenPoint: anchorScreenPoint, viewportSize: viewportSize)
+    }
+
+    func fitBoardToScreen() {
+        guard !document.nodes.isEmpty else {
+            camera.set(
+                center: CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5),
+                zoom: 1.0
+            )
+            return
+        }
+        let minX = document.nodes.map(\.frame.minX).min() ?? 0
+        let minY = document.nodes.map(\.frame.minY).min() ?? 0
+        let maxX = document.nodes.map(\.frame.maxX).max() ?? 800
+        let maxY = document.nodes.map(\.frame.maxY).max() ?? 600
+        let w = max(200, maxX - minX)
+        let h = max(200, maxY - minY)
+        let fitZoom = min(
+            (viewportSize.width - 120) / CGFloat(w),
+            (viewportSize.height - 160) / CGFloat(h)
+        )
+        withAnimation(CanvasMotion.accessible(CanvasMotion.uiSpring, reduced: reduceMotion)) {
+            camera.set(
+                center: CGPoint(x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5),
+                zoom: max(0.22, min(1.8, fitZoom))
+            )
+        }
+        persistCameraViewport()
+    }
+
+    func syncCameraFromDocument() {
+        let rawZoom = (document.viewportZoom.isFinite && document.viewportZoom > 0) ? document.viewportZoom : 1.0
+        let initialZoom = max(0.2, min(3.0, CGFloat(rawZoom)))
+        let initialCenter: CGPoint
+        let hasFiniteStoredCenter = document.viewportCenter.x.isFinite && document.viewportCenter.y.isFinite
+        if (!hasFiniteStoredCenter || document.viewportCenter == .zero) && !document.nodes.isEmpty {
+            let finiteFrames = document.nodes.map(\.frame).filter {
+                $0.x.isFinite && $0.y.isFinite && $0.width.isFinite && $0.height.isFinite
+            }
+            let minX = finiteFrames.map(\.minX).min() ?? 0
+            let maxX = finiteFrames.map(\.maxX).max() ?? 1000
+            let minY = finiteFrames.map(\.minY).min() ?? 0
+            let maxY = finiteFrames.map(\.maxY).max() ?? 600
+            initialCenter = CGPoint(x: (minX + maxX) * 0.5, y: min((minY + maxY) * 0.5, 420))
+        } else if hasFiniteStoredCenter {
+            initialCenter = document.viewportCenter.cgPoint
+        } else {
+            initialCenter = CGPoint(x: viewportSize.width * 0.5, y: viewportSize.height * 0.5)
+        }
+        camera.set(center: initialCenter, zoom: initialZoom)
+    }
+
+    func persistCameraViewport() {
+        callbacks.onPersistViewport(BoardPoint(camera.center), Double(camera.zoom))
+    }
+
+    // MARK: - Document Mutations
+
+    /// Silently upgrades any legacy `.autoEditorial` board into `.freeform` on open so all boards
+    /// live natively on the unified freeform canvas without losing existing placement.
+    func ensureFreeformModeIfLegacy() {
+        guard document.mode.isAutoEditorial else { return }
+        let frozen = EditorialLayoutSolver.freezeIntoFreeform(
+            document: document,
+            containerWidth: Double(max(640, viewportSize.width)),
+            assetsByID: assetsByID
+        )
+        camera.set(center: frozen.viewportCenter.cgPoint, zoom: CGFloat(frozen.viewportZoom))
+        callbacks.onCommitDocument(frozen)
+    }
+
+    func tidyFreeformNodes() {
+        let tidied = EditorialLayoutSolver.tidyNodesInFreeform(
+            document: document,
+            selectedNodeIDs: selectedNodeIDs,
+            assetsByID: assetsByID
+        )
+        withAnimation(CanvasMotion.accessible(CanvasMotion.gestureSpring, reduced: reduceMotion)) {
+            callbacks.onCommitDocument(tidied)
+        }
+    }
+
+    func toggleHeroWeight(nodeID: UUID) {
+        var nextDoc = document
+        guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }),
+              case .assetRef(let assetID, let crop, let weight, let autoplay) = nextDoc.nodes[idx].kind else { return }
+        nextDoc.nodes[idx].kind = .assetRef(assetID: assetID, crop: crop, weight: weight >= 2 ? 1 : 2, autoplayLoop: autoplay)
+        nextDoc.nodes[idx].updatedAt = Date()
+        withAnimation(CanvasMotion.accessible(CanvasMotion.moveOnScreen, reduced: reduceMotion)) {
+            callbacks.onCommitDocument(nextDoc)
+        }
+    }
+
+    func resetNodeCrop(nodeID: UUID) {
+        var nextDoc = document
+        guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }),
+              case .assetRef(let assetID, _, let weight, let autoplay) = nextDoc.nodes[idx].kind else { return }
+        nextDoc.nodes[idx].kind = .assetRef(assetID: assetID, crop: nil, weight: weight, autoplayLoop: autoplay)
+        nextDoc.nodes[idx].updatedAt = Date()
+        withAnimation(CanvasMotion.accessible(CanvasMotion.moveOnScreen, reduced: reduceMotion)) {
+            callbacks.onCommitDocument(nextDoc)
+        }
+    }
+
+    var semanticCropSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "text.viewfinder")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("语义裁切")
+                    .font(CanvasSurface.text(.body, weight: .semibold))
+            }
+
+            TextField("输入要聚焦的元素…", text: $semanticCropQuery)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    submitSemanticCrop()
+                }
+
+            HStack {
+                Button("取消") {
+                    semanticCropTarget = nil
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("裁切") {
+                    submitSemanticCrop()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(semanticCropQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+
+    func submitSemanticCrop() {
+        let query = semanticCropQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, let target = semanticCropTarget else { return }
+        semanticCropTarget = nil
+        callbacks.onSmartFocusNode(target.nodeID, target.assetID, query)
+    }
+
+    var visualMatchPickerSheet: some View {
+        let targetAssetID = visualMatchTarget?.assetID
+        let boardOtherIDs = document.referencedAssetIDs.filter { $0 != targetAssetID }
+        var seen = Set<UUID>()
+        var candidates: [AssetRecord] = []
+        for id in boardOtherIDs where seen.insert(id).inserted {
+            if let asset = assetsByID[id], !asset.isTrashed, asset.mediaKind == .image || asset.mediaKind == .webBookmark {
+                candidates.append(asset)
+            }
+        }
+        let remainingSlots = max(0, 24 - candidates.count)
+        if remainingSlots > 0 {
+            // Single-pass O(N) top-K selection avoids an O(N log N) full-library sort inside SwiftUI `body`
+            var topRecent: [AssetRecord] = []
+            topRecent.reserveCapacity(remainingSlots)
+            for asset in assetsByID.values {
+                guard asset.id != targetAssetID,
+                      !asset.isTrashed,
+                      asset.mediaKind == .image || asset.mediaKind == .webBookmark,
+                      !seen.contains(asset.id) else { continue }
+                if topRecent.count < remainingSlots {
+                    let insertIdx = topRecent.firstIndex(where: { asset.updatedAt > $0.updatedAt }) ?? topRecent.endIndex
+                    topRecent.insert(asset, at: insertIdx)
+                } else if let oldest = topRecent.last, asset.updatedAt > oldest.updatedAt {
+                    let insertIdx = topRecent.firstIndex(where: { asset.updatedAt > $0.updatedAt }) ?? topRecent.endIndex
+                    topRecent.insert(asset, at: insertIdx)
+                    topRecent.removeLast()
+                }
+            }
+            for asset in topRecent where seen.insert(asset.id).inserted {
+                candidates.append(asset)
+            }
+        }
+
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("按参考图裁切")
+                    .font(CanvasSurface.text(.body, weight: .semibold))
+            }
+
+            if candidates.isEmpty {
+                Text("暂无可选参考图")
+                    .font(CanvasSurface.text(.caption))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 24)
+            } else {
+                ScrollView(.vertical) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 84, maximum: 100), spacing: 10)], spacing: 10) {
+                        ForEach(candidates) { refAsset in
+                            Button {
+                                guard let target = visualMatchTarget else { return }
+                                visualMatchTarget = nil
+                                callbacks.onVisualMatchCropNode(target.nodeID, target.assetID, refAsset.id)
+                            } label: {
+                                VStack(spacing: 4) {
+                                    AssetThumbnailSurface(
+                                        asset: refAsset,
+                                        loader: loader,
+                                        tier: .grid520,
+                                        cornerRadius: CanvasSurface.Radius.chip
+                                    )
+                                    .frame(height: 76)
+                                    Text(refAsset.title)
+                                        .font(CanvasSurface.text(.caption))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+                .frame(maxHeight: 280)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") {
+                    visualMatchTarget = nil
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+    }
+
+    var pinpointAnnotateSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 8) {
+                Image(systemName: "scope")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text("指向批注")
+                    .font(CanvasSurface.text(.body, weight: .semibold))
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("目标元素")
+                    .font(CanvasSurface.text(.caption, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TextField("输入画面元素…", text: $pinpointTargetQuery)
+                    .textFieldStyle(.roundedBorder)
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                Text("批注内容")
+                    .font(CanvasSurface.text(.caption, weight: .medium))
+                    .foregroundStyle(.secondary)
+                TextField("可选说明…", text: $pinpointNoteDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit {
+                        submitPinpointAnnotate()
+                    }
+            }
+
+            HStack {
+                Button("取消") {
+                    pinpointAnnotateTarget = nil
+                }
+                .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("添加批注") {
+                    submitPinpointAnnotate()
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(pinpointTargetQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 400)
+    }
+
+    func submitPinpointAnnotate() {
+        let query = pinpointTargetQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty, let target = pinpointAnnotateTarget else { return }
+        let note = pinpointNoteDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        pinpointAnnotateTarget = nil
+        callbacks.onPinpointAnnotateNode(target.nodeID, target.assetID, query, note)
+    }
+
+    func toggleLock(nodeID: UUID) {
+        var nextDoc = document
+        guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        nextDoc.nodes[idx].isLocked.toggle()
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func addNoteNode() {
+        var nextDoc = document
+        let spawn = camera.center
+        let node = BoardNode(
+            kind: .note(title: "便签", text: "输入便签…", style: .warm, fontSize: 14),
+            frame: BoardRect(x: Double(spawn.x - 130), y: Double(spawn.y - 90), width: 260, height: 180),
+            zIndex: (nextDoc.nodes.map(\.zIndex).max() ?? 0) + 1,
+            editorialOrder: nextDoc.nodes.count
+        )
+        nextDoc.nodes.append(node)
+        selectedNodeIDs = [node.id]
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func addGroupFrameNode() {
+        var nextDoc = document
+        let spawn = camera.center
+        let node = BoardNode(
+            kind: .groupFrame(title: "分组", tint: .sand),
+            frame: BoardRect(x: Double(spawn.x - 220), y: Double(spawn.y - 160), width: 440, height: 320),
+            zIndex: -10,
+            editorialOrder: nextDoc.nodes.count
+        )
+        nextDoc.nodes.append(node)
+        selectedNodeIDs = [node.id]
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func addPaletteStripNode() {
+        var nextDoc = document
+        let spawn = camera.center
+        let colors = nextDoc.extractedPalette.isEmpty
+            ? [LabColor.fromHex("#C8B8A6"), LabColor.fromHex("#5C6B73"), LabColor.fromHex("#253237"), LabColor.fromHex("#E0D6CC")]
+            : nextDoc.extractedPalette
+        let node = BoardNode(
+            kind: .paletteStrip(colors: colors, autoSyncWithBoard: true),
+            frame: BoardRect(x: Double(spawn.x - 210), y: Double(spawn.y - 42), width: 420, height: 84),
+            zIndex: (nextDoc.nodes.map(\.zIndex).max() ?? 0) + 1,
+            editorialOrder: nextDoc.nodes.count
+        )
+        nextDoc.nodes.append(node)
+        selectedNodeIDs = [node.id]
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func updateNote(boardID: UUID, nodeID: UUID, title: String?, text: String, style: NoteStyle, fontSize: Double) {
+        // Always read the latest live document from `liveDocRef` and verify board identity so
+        // 450ms debounced note flushes never overwrite concurrent drags/Undos or a newly switched board.
+        guard var nextDoc = liveDocRef.document, nextDoc.id == boardID else { return }
+        guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        nextDoc.nodes[idx].kind = .note(title: title, text: text, style: style, fontSize: fontSize)
+        nextDoc.nodes[idx].updatedAt = Date()
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func updateGroupFrame(boardID: UUID, nodeID: UUID, title: String, tint: GroupTint) {
+        guard var nextDoc = liveDocRef.document, nextDoc.id == boardID else { return }
+        guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) else { return }
+        nextDoc.nodes[idx].kind = .groupFrame(title: title, tint: tint)
+        nextDoc.nodes[idx].updatedAt = Date()
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func togglePaletteAutoSync(nodeID: UUID) {
+        var nextDoc = document
+        guard let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }),
+              case .paletteStrip(let colors, let autoSync) = nextDoc.nodes[idx].kind else { return }
+        nextDoc.nodes[idx].kind = .paletteStrip(colors: colors, autoSyncWithBoard: !autoSync)
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func removeNode(id: UUID) {
+        var nextDoc = document
+        nextDoc.nodes.removeAll { $0.id == id }
+        nextDoc.connectors.removeAll { $0.fromNodeID == id || $0.toNodeID == id }
+        selectedNodeIDs.remove(id)
+        if swappingNodeID == id {
+            callbacks.onSelectSwapTarget(nil)
+        }
+        callbacks.onCommitDocument(nextDoc)
+    }
+
+    func deleteCurrentSelection() {
+        var nextDoc = document
+        var changed = false
+        if !selectedNodeIDs.isEmpty {
+            let removableIDs = Set(
+                nextDoc.nodes
+                    .filter { selectedNodeIDs.contains($0.id) && !$0.isLocked }
+                    .map(\.id)
+            )
+            if !removableIDs.isEmpty {
+                nextDoc.nodes.removeAll { removableIDs.contains($0.id) }
+                nextDoc.connectors.removeAll { removableIDs.contains($0.fromNodeID) || removableIDs.contains($0.toNodeID) }
+                selectedNodeIDs.subtract(removableIDs)
+                if let swapID = swappingNodeID, removableIDs.contains(swapID) {
+                    callbacks.onSelectSwapTarget(nil)
+                }
+                changed = true
+            }
+        }
+        if let connID = selectedConnectorID {
+            let before = nextDoc.connectors.count
+            nextDoc.connectors.removeAll { $0.id == connID }
+            selectedConnectorID = nil
+            if nextDoc.connectors.count != before {
+                changed = true
+            }
+        }
+        if changed {
+            callbacks.onCommitDocument(nextDoc)
+        }
+    }
+
+    var currentExportOptions: MoodboardExportOptions {
+        MoodboardExportOptions(
+            scale: 2.0,
+            includeAnnotations: exportIncludeAnnotations,
+            includePaletteStrip: exportIncludePalette,
+            darkAppearance: colorScheme == .dark
+        )
+    }
+
+    func toolIcon(_ tool: MoodboardTool) -> String {
+        switch tool {
+        case .select: "cursorarrow"
+        case .pan: "hand.raised"
+        case .connector: "arrow.up.right"
+        case .pen: "pencil.tip"
+        case .eraser: "eraser"
+        }
+    }
+
+    // MARK: - Live Drop-In (External Files/URLs OR Internal Charkle Assets)
+
+    func handleCanvasDrop(providers: [NSItemProvider], screenLocation: CGPoint) -> Bool {
+        guard !providers.isEmpty else { return false }
+        let dropModifiers = NSEvent.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let dropPoint: BoardPoint? = BoardPoint(screenToWorld(screenLocation))
+        let resolveCachedID: (URL) -> UUID? = { url in
+            CharkleDragIdentifiers.decodeInternalCacheAssetID(from: url).flatMap { assetsByID[$0]?.id }
+        }
+        let syncPayload = CharkleDragPasteboardResolver.resolveSynchronously(
+            from: NSPasteboard(name: .drag),
+            resolveCachedAssetID: resolveCachedID
+        )
+        if !syncPayload.folderIDs.isEmpty {
+            return false
+        }
+        if !syncPayload.assetIDs.isEmpty {
+            callbacks.onDropLibraryAssetIDs(syncPayload.assetIDs, dropPoint)
+            return true
+        }
+        if !syncPayload.externalFileURLs.isEmpty {
+            callbacks.onDropExternalInputs(syncPayload.externalFileURLs.map { .fileURL($0) }, dropPoint, dropModifiers)
+            return true
+        }
+
+        Task {
+            if let privatePayload = await CharkleDragPasteboardResolver.resolvePrivateProviders(providers) {
+                if !privatePayload.assetIDs.isEmpty {
+                    callbacks.onDropLibraryAssetIDs(privatePayload.assetIDs, dropPoint)
+                }
+                return
+            }
+            var internalIDs: [UUID] = []
+            var externalInputs: [CaptureInput] = []
+
+            for provider in providers {
+                var plainTextCandidate: String?
+                if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
+                   let str = await loadPlainString(provider: provider) {
+                    if let decoded = CharkleDragIdentifiers.decodeAssetIDs(from: str) {
+                        internalIDs.append(contentsOf: decoded)
+                        continue
+                    }
+                    plainTextCandidate = str
+                }
+                // Never treat secondary `.fileURL` items from an internal multi-asset drag as external file drops.
+                guard internalIDs.isEmpty else { continue }
+                if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+                   let url = await loadURL(provider: provider, type: UTType.fileURL) {
+                    if let cachedID = resolveCachedID(url) {
+                        internalIDs.append(cachedID)
+                    } else {
+                        externalInputs.append(.fileURL(url))
+                    }
+                    continue
+                }
+                if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
+                   let url = await loadURL(provider: provider, type: UTType.url) {
+                    if url.isFileURL {
+                        if let cachedID = resolveCachedID(url) {
+                            internalIDs.append(cachedID)
+                        } else {
+                            externalInputs.append(.fileURL(url))
+                        }
+                    } else if WebBookmark.isWebURL(url) {
+                        externalInputs.append(.webURL(url, title: nil, notes: nil))
+                    }
+                    continue
+                }
+                if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+                   let data = await loadData(provider: provider, type: UTType.image) {
+                    let ext = Self.sniffImageFileExtension(data)
+                    let uniqueSuffix = UUID().uuidString.prefix(8)
+                    externalInputs.append(.imageData(data, suggestedName: "BoardDrop-\(uniqueSuffix).\(ext)", sourceURL: nil))
+                    continue
+                }
+                if let text = plainTextCandidate,
+                   let webURL = SocialPostURLParser.extractPostURL(from: text)
+                    ?? GitHubRepoURLParser.extractRepoURL(from: text)
+                    ?? WebURLParser.extractWebURL(from: text) {
+                    externalInputs.append(.webURL(webURL, title: nil, notes: nil))
+                }
+            }
+
+            if !internalIDs.isEmpty {
+                callbacks.onDropLibraryAssetIDs(internalIDs, dropPoint)
+            } else if !externalInputs.isEmpty {
+                callbacks.onDropExternalInputs(externalInputs, dropPoint, dropModifiers)
+            }
+        }
+        return true
+    }
+
+    func loadPlainString(provider: NSItemProvider) async -> String? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                if let str = item as? String { continuation.resume(returning: str) }
+                else if let data = item as? Data, let str = String(data: data, encoding: .utf8) { continuation.resume(returning: str) }
+                else { continuation.resume(returning: nil) }
+            }
+        }
+    }
+
+    func loadURL(provider: NSItemProvider, type: UTType) async -> URL? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: type.identifier, options: nil) { item, _ in
+                if let url = item as? URL { continuation.resume(returning: url) }
+                else if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) { continuation.resume(returning: url) }
+                else if let str = item as? String, let url = URL(string: str) { continuation.resume(returning: url) }
+                else { continuation.resume(returning: nil) }
+            }
+        }
+    }
+
+    func loadData(provider: NSItemProvider, type: UTType) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, _ in
+                continuation.resume(returning: data)
+            }
+        }
+    }
+
+    static func sniffImageFileExtension(_ data: Data) -> String {
+        let bytes = [UInt8](data.prefix(12))
+        if bytes.count >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+            return "png"
+        }
+        if bytes.count >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+            return "jpg"
+        }
+        if bytes.count >= 6 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 {
+            return "gif"
+        }
+        if bytes.count >= 12 && bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+            && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+            return "webp"
+        }
+        if bytes.count >= 4 && ((bytes[0] == 0x49 && bytes[1] == 0x49 && bytes[2] == 0x2A && bytes[3] == 0x00)
+            || (bytes[0] == 0x4D && bytes[1] == 0x4D && bytes[2] == 0x00 && bytes[3] == 0x2A)) {
+            return "tiff"
+        }
+        if bytes.count >= 12 && bytes[4] == 0x66 && bytes[5] == 0x74 && bytes[6] == 0x79 && bytes[7] == 0x70 {
+            return "heic"
+        }
+        return "png"
+    }
+}

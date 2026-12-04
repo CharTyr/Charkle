@@ -506,7 +506,13 @@ struct HoverTooltipStandardTests {
             "Sources/CharkleApp/Views/MainWindowView.swift",
             "Sources/CharkleApp/Views/SidebarView.swift",
             "Sources/CharkleApp/Views/QuickLookOverlayView.swift",
-            "Sources/CharkleCanvas/MoodboardCanvasView.swift"
+            "Sources/CharkleCanvas/MoodboardCanvasView.swift",
+            "Sources/CharkleCanvas/MoodboardCanvasView+Selection.swift",
+            "Sources/CharkleCanvas/MoodboardCanvasView+Gestures.swift",
+            "Sources/CharkleCanvas/MoodboardCanvasView+Chrome.swift",
+            "Sources/CharkleCanvas/MoodboardCanvasView+Mutations.swift",
+            "Sources/CharkleCanvas/FreeformInputBridge.swift",
+            "Sources/CharkleCanvas/FreeformStage.swift"
         ]
 
         for path in checkedFiles {

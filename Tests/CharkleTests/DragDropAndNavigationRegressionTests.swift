@@ -233,7 +233,10 @@ struct DragDropAndNavigationRegressionTests {
     @Test("SidebarView and MoodboardCanvasView resolve internal drag IDs synchronously before SwiftUI .onDrop strips plainText on macOS 27")
     func dropHandlersResolveSynchronouslyBeforeAsyncProviders() throws {
         let sidebar = try readSource("Sources/CharkleApp/Views/SidebarView.swift")
-        let moodboard = try readSource("Sources/CharkleCanvas/MoodboardCanvasView.swift")
+        let moodboard = try [
+            "Sources/CharkleCanvas/MoodboardCanvasView.swift",
+            "Sources/CharkleCanvas/MoodboardCanvasView+Mutations.swift"
+        ].map(readSource).joined(separator: "\n")
         let masonry = try readSource("Sources/CharkleCanvas/VirtualizedMasonryView.swift")
 
         #expect(sidebar.contains("CharkleDragPasteboardResolver.resolveSynchronously("))

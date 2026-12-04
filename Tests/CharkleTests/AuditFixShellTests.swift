@@ -142,7 +142,10 @@ struct AuditFixShellTests {
         #expect(mainWindow.contains("isOverlayPresented: isMainWorkspaceOverlayPresented"))
         #expect(mainWindow.contains("isSuspended: isMainWorkspaceOverlayPresented"))
 
-        let moodboard = try readSource("Sources/CharkleCanvas/MoodboardCanvasView.swift")
+        let moodboard = try [
+            "Sources/CharkleCanvas/MoodboardCanvasView.swift",
+            "Sources/CharkleCanvas/MoodboardCanvasView+Chrome.swift"
+        ].map(readSource).joined(separator: "\n")
         #expect(moodboard.contains("hoverState.setSuspended(isAnyLocalModalPresented)"))
         #expect(moodboard.contains("isHoverSuspended: isAnyLocalModalPresented"))
 
