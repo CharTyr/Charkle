@@ -155,14 +155,58 @@ final class MobileAppStore {
         }
     }
     var assets: [AssetRecord] = [] {
-        didSet { assetsMutationVersion &+= 1 }
+        didSet {
+            assetsMutationVersion &+= 1
+            if !suppressAssetIndexInvalidation {
+                cachedVisibleAssetIndexByID = nil
+            }
+            if !suppressLiveAssetDirty {
+                liveAssetIndexDirty = true
+            }
+        }
     }
     var inboxAssets: [AssetRecord] = [] {
-        didSet { assetsMutationVersion &+= 1 }
+        didSet {
+            assetsMutationVersion &+= 1
+            inboxMutationVersion &+= 1
+            if !suppressAssetIndexInvalidation {
+                cachedInboxAssetIndexByID = nil
+            }
+            if !suppressLiveAssetDirty {
+                liveAssetIndexDirty = true
+            }
+        }
     }
-    private(set) var unfoldedAssets: [AssetRecord] = []
-    private(set) var unfoldedInboxAssets: [AssetRecord] = []
-    private(set) var stackMembersByGroupID: [UUID: [AssetRecord]] = [:]
+    private(set) var unfoldedAssets: [AssetRecord] = [] {
+        didSet {
+            if !suppressAssetIndexInvalidation {
+                cachedUnfoldedAssetIndexByID = nil
+            }
+            if !suppressLiveAssetDirty {
+                liveAssetIndexDirty = true
+            }
+        }
+    }
+    private(set) var unfoldedInboxAssets: [AssetRecord] = [] {
+        didSet {
+            if !suppressAssetIndexInvalidation {
+                cachedUnfoldedInboxIndexByID = nil
+            }
+            if !suppressLiveAssetDirty {
+                liveAssetIndexDirty = true
+            }
+        }
+    }
+    private(set) var stackMembersByGroupID: [UUID: [AssetRecord]] = [:] {
+        didSet {
+            if !suppressLiveAssetDirty {
+                liveAssetIndexDirty = true
+            }
+            if !suppressPrimaryIndexDirty {
+                primaryByGroupIndexDirty = true
+            }
+        }
+    }
     var pendingStackPrompts: [MobilePendingStackPrompt] = []
     var defaultGalleryLayoutMode: GalleryLayoutMode = .verticalMasonry
     var scopeLayoutOverrides: [String: GalleryLayoutMode] = [:]
@@ -179,12 +223,20 @@ final class MobileAppStore {
     /// iPad sidebar group order (local to this device).
     var sidebarSectionOrder: [SidebarSectionID] = SidebarSectionID.defaultOrder
     /// Local custom gallery order (never synced, like macOS / Windows); new imports stay on top.
-    var customAssetOrder: [UUID] = []
+    var customAssetOrder: [UUID] = [] {
+        didSet { customOrderVersion &+= 1 }
+    }
     /// Drag-to-reorder mode for the gallery and compact list.
     var isReorderMode: Bool = false
     /// Folded, non-trashed library used as the baseline when reordering inside a filtered view.
     @ObservationIgnored
-    var allActiveRepresentatives: [AssetRecord] = []
+    var allActiveRepresentatives: [AssetRecord] = [] {
+        didSet {
+            if !suppressAssetIndexInvalidation {
+                cachedActiveRepIndexByID = nil
+            }
+        }
+    }
     /// Criteria the current `assets` were folded with, reused when lists are recomputed after hydration.
     @ObservationIgnored
     private var lastAppliedCriteria: FilterCriteria?
@@ -207,12 +259,58 @@ final class MobileAppStore {
     var hasCompletedInitialLoad: Bool = false
     var hasBootstrapped: Bool = false
 
+    private struct FilteredInboxCacheKey: Equatable {
+        let inboxMutationVersion: UInt64
+        let criteria: FilterCriteria
+        let customOrderVersion: UInt64
+    }
+
     @ObservationIgnored
     var assetsMutationVersion: UInt64 = 0
+    @ObservationIgnored
+    private var inboxMutationVersion: UInt64 = 0
+    @ObservationIgnored
+    private var customOrderVersion: UInt64 = 0
     @ObservationIgnored
     private var cachedFolderTree: [FolderHierarchyNode] = []
     @ObservationIgnored
     private var cachedFlattenedFolders: [FolderHierarchyNode] = []
+    @ObservationIgnored
+    private var cachedFolderByID: [UUID: FolderRecord] = [:]
+    @ObservationIgnored
+    private var cachedSubtreeIDsByFolderID: [UUID: Set<UUID>] = [:]
+    @ObservationIgnored
+    private var hasPublishedSharedFoldersSnapshot: Bool = false
+    @ObservationIgnored
+    private var cachedLiveAssetByID: [UUID: AssetRecord] = [:]
+    @ObservationIgnored
+    private var liveAssetIndexDirty: Bool = true
+    @ObservationIgnored
+    private var cachedPrimaryByGroupID: [UUID: AssetRecord] = [:]
+    @ObservationIgnored
+    private var primaryByGroupIndexDirty: Bool = true
+    @ObservationIgnored
+    private var cachedVisibleAssetIndexByID: [UUID: Int]? = nil
+    @ObservationIgnored
+    private var cachedInboxAssetIndexByID: [UUID: Int]? = nil
+    @ObservationIgnored
+    private var cachedUnfoldedAssetIndexByID: [UUID: Int]? = nil
+    @ObservationIgnored
+    private var cachedUnfoldedInboxIndexByID: [UUID: Int]? = nil
+    @ObservationIgnored
+    private var cachedActiveRepIndexByID: [UUID: Int]? = nil
+    @ObservationIgnored
+    private var suppressAssetIndexInvalidation: Bool = false
+    @ObservationIgnored
+    private var suppressLiveAssetDirty: Bool = false
+    @ObservationIgnored
+    private var suppressPrimaryIndexDirty: Bool = false
+    @ObservationIgnored
+    private var cachedFilteredInboxKey: FilteredInboxCacheKey? = nil
+    @ObservationIgnored
+    private var cachedFilteredInboxResult: [AssetRecord] = []
+    @ObservationIgnored
+    private var cacheStatsRefreshTask: Task<Void, Never>? = nil
     @ObservationIgnored
     private var reloadAssetsGeneration: UInt64 = 0
     @ObservationIgnored
@@ -478,6 +576,11 @@ final class MobileAppStore {
         return cachedFlattenedFolders
     }
 
+    func folder(byID id: UUID) -> FolderRecord? {
+        _ = folders
+        return cachedFolderByID[id]
+    }
+
     private func rebuildFolderCaches() {
         let tree = FolderHierarchyNode.buildTree(from: folders)
         cachedFolderTree = tree
@@ -493,38 +596,176 @@ final class MobileAppStore {
         }
         append(tree)
         cachedFlattenedFolders = flat
-    }
 
-    /// Instant live asset lookup across current library scope, Inbox, and all folded Version Stack siblings
-    /// so Quick Look, Document Diff, and Inspector never display stale snapshots.
-    func liveAsset(id: UUID) -> AssetRecord? {
-        if let hit = assets.first(where: { $0.id == id }) {
-            return hit
-        }
-        if let hit = unfoldedAssets.first(where: { $0.id == id }) {
-            return hit
-        }
-        if let hit = inboxAssets.first(where: { $0.id == id }) {
-            return hit
-        }
-        if let hit = unfoldedInboxAssets.first(where: { $0.id == id }) {
-            return hit
-        }
-        for members in stackMembersByGroupID.values {
-            if let hit = members.first(where: { $0.id == id }) {
-                return hit
+        var byID: [UUID: FolderRecord] = Dictionary(minimumCapacity: folders.count)
+        var byParent: [UUID: [UUID]] = [:]
+        for folder in folders {
+            byID[folder.id] = folder
+            if let pid = folder.parentID {
+                byParent[pid, default: []].append(folder.id)
             }
         }
-        return nil
+        cachedFolderByID = byID
+
+        var subtrees: [UUID: Set<UUID>] = Dictionary(minimumCapacity: folders.count)
+        for folder in folders {
+            var seen: Set<UUID> = [folder.id]
+            var queue: [UUID] = [folder.id]
+            while let current = queue.popLast() {
+                for child in byParent[current] ?? [] where seen.insert(child).inserted {
+                    queue.append(child)
+                }
+            }
+            subtrees[folder.id] = seen
+        }
+        cachedSubtreeIDsByFolderID = subtrees
+    }
+
+    private func ensureLiveAssetIndex() {
+        guard liveAssetIndexDirty else { return }
+        let estimated = max(assets.count, unfoldedAssets.count) + inboxAssets.count
+        var map: [UUID: AssetRecord] = Dictionary(minimumCapacity: estimated)
+        // Reverse precedence so `assets` > `unfoldedAssets` > `inboxAssets` > `unfoldedInboxAssets` > `stackMembersByGroupID`
+        // matches the exact resolution order of the previous 5 sequential scans.
+        for members in stackMembersByGroupID.values {
+            for item in members {
+                map[item.id] = item
+            }
+        }
+        for item in unfoldedInboxAssets {
+            map[item.id] = item
+        }
+        for item in inboxAssets {
+            map[item.id] = item
+        }
+        for item in unfoldedAssets {
+            map[item.id] = item
+        }
+        for item in assets {
+            map[item.id] = item
+        }
+        cachedLiveAssetByID = map
+        liveAssetIndexDirty = false
+    }
+
+    private func ensurePrimaryByGroupID() -> [UUID: AssetRecord] {
+        guard primaryByGroupIndexDirty else { return cachedPrimaryByGroupID }
+        var map: [UUID: AssetRecord] = Dictionary(minimumCapacity: stackMembersByGroupID.count)
+        for (gid, members) in stackMembersByGroupID {
+            if let primary = AssetVersionStackMetadata.resolvePrimaryAsset(in: members) {
+                map[gid] = primary
+            }
+        }
+        cachedPrimaryByGroupID = map
+        primaryByGroupIndexDirty = false
+        return map
+    }
+
+    private func visibleAssetIndex(for id: UUID) -> Int? {
+        if cachedVisibleAssetIndexByID == nil {
+            var map: [UUID: Int] = Dictionary(minimumCapacity: assets.count)
+            for (idx, item) in assets.enumerated() where map[item.id] == nil {
+                map[item.id] = idx
+            }
+            cachedVisibleAssetIndexByID = map
+        }
+        return cachedVisibleAssetIndexByID?[id]
+    }
+
+    private func inboxAssetIndex(for id: UUID) -> Int? {
+        if cachedInboxAssetIndexByID == nil {
+            var map: [UUID: Int] = Dictionary(minimumCapacity: inboxAssets.count)
+            for (idx, item) in inboxAssets.enumerated() where map[item.id] == nil {
+                map[item.id] = idx
+            }
+            cachedInboxAssetIndexByID = map
+        }
+        return cachedInboxAssetIndexByID?[id]
+    }
+
+    private func unfoldedAssetIndex(for id: UUID) -> Int? {
+        if cachedUnfoldedAssetIndexByID == nil {
+            var map: [UUID: Int] = Dictionary(minimumCapacity: unfoldedAssets.count)
+            for (idx, item) in unfoldedAssets.enumerated() where map[item.id] == nil {
+                map[item.id] = idx
+            }
+            cachedUnfoldedAssetIndexByID = map
+        }
+        return cachedUnfoldedAssetIndexByID?[id]
+    }
+
+    private func unfoldedInboxIndex(for id: UUID) -> Int? {
+        if cachedUnfoldedInboxIndexByID == nil {
+            var map: [UUID: Int] = Dictionary(minimumCapacity: unfoldedInboxAssets.count)
+            for (idx, item) in unfoldedInboxAssets.enumerated() where map[item.id] == nil {
+                map[item.id] = idx
+            }
+            cachedUnfoldedInboxIndexByID = map
+        }
+        return cachedUnfoldedInboxIndexByID?[id]
+    }
+
+    private func activeRepIndex(for id: UUID) -> Int? {
+        if cachedActiveRepIndexByID == nil {
+            var map: [UUID: Int] = Dictionary(minimumCapacity: allActiveRepresentatives.count)
+            for (idx, item) in allActiveRepresentatives.enumerated() where map[item.id] == nil {
+                map[item.id] = idx
+            }
+            cachedActiveRepIndexByID = map
+        }
+        return cachedActiveRepIndexByID?[id]
+    }
+
+    /// Instant O(1) live asset lookup across current library scope, Inbox, and all folded Version Stack siblings
+    /// so Quick Look, Document Diff, and Inspector never display stale snapshots.
+    func liveAsset(id: UUID) -> AssetRecord? {
+        ensureLiveAssetIndex()
+        return cachedLiveAssetByID[id]
+    }
+
+    private func hydrationRequiresRefold(previous: AssetRecord?, updated: AssetRecord) -> Bool {
+        guard let previous else { return true }
+        if previous.isTrashed != updated.isTrashed { return true }
+        if previous.folderID != updated.folderID { return true }
+        if previous.richMetadata?.versionStack != updated.richMetadata?.versionStack { return true }
+        if case .smartFolder = scope { return true }
+        let effective = lastAppliedCriteria ?? effectiveCriteria()
+        if effective.minRating > 0 && previous.rating != updated.rating { return true }
+        if effective.onlyPinnedOffline && previous.pinnedOffline != updated.pinnedOffline { return true }
+        if (effective.onlyUntagged || !effective.tags.isEmpty) && previous.tags != updated.tags { return true }
+        if let shape = effective.shape, previous.aspectShape != shape || updated.aspectShape != shape {
+            if previous.aspectShape != updated.aspectShape { return true }
+        }
+        switch effective.sortBy {
+        case .nameAsc:
+            if previous.title != updated.title { return true }
+        case .ratingDesc:
+            if previous.rating != updated.rating { return true }
+        case .fileSizeDesc:
+            if previous.fileSizeBytes != updated.fileSizeBytes { return true }
+        case .newest, .oldest, .custom, .relevance:
+            if previous.createdAt != updated.createdAt { return true }
+        }
+        return false
     }
 
     func applyHydratedAsset(_ updated: AssetRecord) {
+        let previous = liveAsset(id: updated.id)
+        let needsRefold = hydrationRequiresRefold(previous: previous, updated: updated)
+
+        suppressAssetIndexInvalidation = true
+        suppressLiveAssetDirty = true
+        defer {
+            suppressAssetIndexInvalidation = false
+            suppressLiveAssetDirty = false
+        }
+
         var touchedUnfolded = false
-        if let idx = unfoldedAssets.firstIndex(where: { $0.id == updated.id }) {
+        if let idx = unfoldedAssetIndex(for: updated.id), unfoldedAssets.indices.contains(idx) {
             unfoldedAssets[idx] = updated
             touchedUnfolded = true
         }
-        if let idx = unfoldedInboxAssets.firstIndex(where: { $0.id == updated.id }) {
+        if let idx = unfoldedInboxIndex(for: updated.id), unfoldedInboxAssets.indices.contains(idx) {
             unfoldedInboxAssets[idx] = updated
             touchedUnfolded = true
         }
@@ -532,19 +773,31 @@ final class MobileAppStore {
            var members = stackMembersByGroupID[gid],
            let mIdx = members.firstIndex(where: { $0.id == updated.id }) {
             members[mIdx] = updated
-            stackMembersByGroupID[gid] = AssetVersionStackMetadata.sortedVersions(members)
+            let sorted = needsRefold ? AssetVersionStackMetadata.sortedVersions(members) : members
+            suppressPrimaryIndexDirty = !needsRefold
+            stackMembersByGroupID[gid] = sorted
+            suppressPrimaryIndexDirty = false
+            if !needsRefold, !primaryByGroupIndexDirty, cachedPrimaryByGroupID[gid]?.id == updated.id {
+                cachedPrimaryByGroupID[gid] = updated
+            }
         }
-        if let idx = allActiveRepresentatives.firstIndex(where: { $0.id == updated.id }) {
+        if let idx = activeRepIndex(for: updated.id), allActiveRepresentatives.indices.contains(idx) {
             allActiveRepresentatives[idx] = updated
         }
-        if touchedUnfolded {
+
+        if touchedUnfolded && needsRefold {
+            suppressAssetIndexInvalidation = false
+            suppressLiveAssetDirty = false
             recomputeFoldedLists()
         } else {
-            if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
+            if let idx = visibleAssetIndex(for: updated.id), assets.indices.contains(idx) {
                 assets[idx] = updated
             }
-            if let idx = inboxAssets.firstIndex(where: { $0.id == updated.id }) {
+            if let idx = inboxAssetIndex(for: updated.id), inboxAssets.indices.contains(idx) {
                 inboxAssets[idx] = updated
+            }
+            if !liveAssetIndexDirty {
+                cachedLiveAssetByID[updated.id] = updated
             }
         }
     }
@@ -658,21 +911,24 @@ final class MobileAppStore {
         return (folded, sortedGroups)
     }
 
+    private static func groupVersionStacks(_ raw: [AssetRecord]) -> [UUID: [AssetRecord]] {
+        guard !raw.isEmpty else { return [:] }
+        var membersByGroup: [UUID: [AssetRecord]] = [:]
+        for item in raw {
+            if let gid = item.richMetadata?.versionStack?.groupID {
+                membersByGroup[gid, default: []].append(item)
+            }
+        }
+        guard !membersByGroup.isEmpty else { return [:] }
+        var sortedGroups: [UUID: [AssetRecord]] = Dictionary(minimumCapacity: membersByGroup.count)
+        for (gid, list) in membersByGroup {
+            sortedGroups[gid] = AssetVersionStackMetadata.sortedVersions(list)
+        }
+        return sortedGroups
+    }
+
     private func folderSubtreeIDSet(rootID: UUID) -> Set<UUID> {
-        var byParent: [UUID: [UUID]] = [:]
-        for folder in folders {
-            if let pid = folder.parentID {
-                byParent[pid, default: []].append(folder.id)
-            }
-        }
-        var seen: Set<UUID> = [rootID]
-        var queue: [UUID] = [rootID]
-        while let current = queue.popLast() {
-            for child in byParent[current] ?? [] where seen.insert(child).inserted {
-                queue.append(child)
-            }
-        }
-        return seen
+        cachedSubtreeIDsByFolderID[rootID] ?? [rootID]
     }
 
     private func isCompatibleWithActiveScope(_ candidate: AssetRecord) -> Bool {
@@ -707,29 +963,39 @@ final class MobileAppStore {
         unfoldedAssets = raw
         let effective = activeCriteria ?? lastAppliedCriteria ?? effectiveCriteria()
         lastAppliedCriteria = effective
-        let (folded, groups) = Self.foldVersionStacks(raw)
-        if mergeIntoStackLookup {
-            for (gid, members) in groups {
-                if let existing = stackMembersByGroupID[gid], existing.count > members.count {
-                    var combinedByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
-                    for m in members { combinedByID[m.id] = m }
-                    let merged = AssetVersionStackMetadata.sortedVersions(Array(combinedByID.values.filter { !$0.isTrashed || scope == .trash }))
-                    stackMembersByGroupID[gid] = merged
-                } else {
-                    stackMembersByGroupID[gid] = members
-                }
-            }
-        }
+
         let resolvedFolded: [AssetRecord]
         if scope == .trash {
-            resolvedFolded = folded
-        } else {
-            var cachedPrimaryByGroupID: [UUID: AssetRecord] = [:]
-            for (gid, members) in stackMembersByGroupID {
-                if let primary = AssetVersionStackMetadata.resolvePrimaryAsset(in: members) {
-                    cachedPrimaryByGroupID[gid] = primary
+            let (folded, groups) = Self.foldVersionStacks(raw)
+            if mergeIntoStackLookup && !groups.isEmpty {
+                for (gid, members) in groups {
+                    if let existing = stackMembersByGroupID[gid], existing.count > members.count {
+                        var combinedByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+                        for m in members { combinedByID[m.id] = m }
+                        stackMembersByGroupID[gid] = AssetVersionStackMetadata.sortedVersions(Array(combinedByID.values))
+                    } else {
+                        stackMembersByGroupID[gid] = members
+                    }
                 }
             }
+            resolvedFolded = folded
+        } else {
+            if mergeIntoStackLookup {
+                let groups = Self.groupVersionStacks(raw)
+                if !groups.isEmpty {
+                    for (gid, members) in groups {
+                        if let existing = stackMembersByGroupID[gid], existing.count > members.count {
+                            var combinedByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+                            for m in members { combinedByID[m.id] = m }
+                            let merged = AssetVersionStackMetadata.sortedVersions(Array(combinedByID.values.filter { !$0.isTrashed }))
+                            stackMembersByGroupID[gid] = merged
+                        } else {
+                            stackMembersByGroupID[gid] = members
+                        }
+                    }
+                }
+            }
+            let cachedPrimaryByGroupID = ensurePrimaryByGroupID()
             let subtree: Set<UUID>? = {
                 if case .folder(let rootID) = scope { return folderSubtreeIDSet(rootID: rootID) }
                 return nil
@@ -769,7 +1035,18 @@ final class MobileAppStore {
     /// full inbox so the remaining count stays stable). Media kinds use `matchesMediaKindFilter`, so
     /// video bookmarks count as video exactly like the database query.
     var filteredInboxAssets: [AssetRecord] {
+        _ = inboxAssets
+        _ = customAssetOrder
         let filter = criteria
+        let cacheKey = FilteredInboxCacheKey(
+            inboxMutationVersion: inboxMutationVersion,
+            criteria: filter,
+            customOrderVersion: customOrderVersion
+        )
+        if filter.onlyRecentDays == nil, cachedFilteredInboxKey == cacheKey {
+            return cachedFilteredInboxResult
+        }
+
         let query = filter.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let colorTarget = filter.selectedColorHex.flatMap { hex -> LabColor? in
             let trimmed = hex.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -788,28 +1065,36 @@ final class MobileAppStore {
             }
             return true
         }
+        let result: [AssetRecord]
         switch filter.sortBy {
         case .custom:
-            return applyCustomOrderIfNeeded(narrowed, sortBy: .custom)
+            result = applyCustomOrderIfNeeded(narrowed, sortBy: .custom)
         case .newest, .relevance:
-            return narrowed
+            result = narrowed
         default:
-            return CustomAssetOrderEngine.sortByBuiltInOrder(narrowed, sortBy: filter.sortBy)
+            result = CustomAssetOrderEngine.sortByBuiltInOrder(narrowed, sortBy: filter.sortBy)
         }
+        if filter.onlyRecentDays == nil {
+            cachedFilteredInboxKey = cacheKey
+            cachedFilteredInboxResult = result
+        }
+        return result
     }
 
-    private func applyUnfoldedInboxAssets(_ raw: [AssetRecord]) {
+    private func applyUnfoldedInboxAssets(_ raw: [AssetRecord], mergeIntoStackLookup: Bool = true) {
         unfoldedInboxAssets = raw
         let (folded, groups) = Self.foldVersionStacks(raw)
-        for (gid, members) in groups {
-            if let existing = stackMembersByGroupID[gid] {
-                var combinedByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
-                for m in members { combinedByID[m.id] = m }
-                stackMembersByGroupID[gid] = AssetVersionStackMetadata.sortedVersions(
-                    Array(combinedByID.values.filter { !$0.isTrashed })
-                )
-            } else {
-                stackMembersByGroupID[gid] = members
+        if mergeIntoStackLookup && !groups.isEmpty {
+            for (gid, members) in groups {
+                if let existing = stackMembersByGroupID[gid] {
+                    var combinedByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+                    for m in members { combinedByID[m.id] = m }
+                    stackMembersByGroupID[gid] = AssetVersionStackMetadata.sortedVersions(
+                        Array(combinedByID.values.filter { !$0.isTrashed })
+                    )
+                } else {
+                    stackMembersByGroupID[gid] = members
+                }
             }
         }
         if inboxAssets != folded {
@@ -910,7 +1195,7 @@ final class MobileAppStore {
         case .recent: "最近"
         case .untagged: "未打标"
         case .trash: "回收站"
-        case .folder(let id): folders.first(where: { $0.id == id })?.name ?? "文件夹"
+        case .folder(let id): folder(byID: id)?.name ?? "文件夹"
         case .smartFolder(let id): smartFolders.first(where: { $0.id == id })?.name ?? "智能文件夹"
         case .tag(let tag): "#\(tag)"
         }
@@ -1762,28 +2047,140 @@ final class MobileAppStore {
         async let fetchedSmart = (try? engine.fetchSmartFolders()) ?? []
         async let fetchedBoards = (try? engine.fetchBoards()) ?? []
         async let fetchedTags = (try? engine.fetchTagCounts()) ?? []
-        async let fetchedInboxItems = (try? engine.fetchAssets(matching: FilterCriteria(onlyInbox: true))) ?? []
         async let fetchedAllWithTrashed = (try? engine.fetchAssets(matching: FilterCriteria(includeSubfolders: true, includeTrashed: true))) ?? []
-        async let fetchedStats = engine.cacheStats()
 
-        folders = await fetchedFolders
-        smartFolders = await fetchedSmart
-        boards = await fetchedBoards
-        tagCounts = await fetchedTags
+        let nextFolders = await fetchedFolders
+        let foldersChanged = nextFolders != folders
+        if foldersChanged {
+            folders = nextFolders
+        }
+        let nextSmart = await fetchedSmart
+        if nextSmart != smartFolders {
+            smartFolders = nextSmart
+        }
+        let nextBoards = await fetchedBoards
+        if nextBoards != boards {
+            boards = nextBoards
+        }
+        let nextTags = await fetchedTags
+        if nextTags != tagCounts {
+            tagCounts = nextTags
+        }
+
         let allFetched = await fetchedAllWithTrashed
-        libraryAssetCount = allFetched.count
+        if libraryAssetCount != allFetched.count {
+            libraryAssetCount = allFetched.count
+        }
         quickstartHints.observeLibraryAssetCount(allFetched.count)
+
         let allActive = allFetched.filter { !$0.isTrashed }
         let (globalFolded, globalGroups) = Self.foldVersionStacks(allActive)
         stackMembersByGroupID = globalGroups
         handOffCustomOrderSlots(from: allActiveRepresentatives, to: globalFolded)
         allActiveRepresentatives = globalFolded
-        let rawInbox = await fetchedInboxItems
-        applyUnfoldedInboxAssets(rawInbox)
-        inboxCount = (try? await engine.inboxCount()) ?? inboxAssets.count
-        cacheStats = await fetchedStats
-        publishSharedFoldersSnapshot()
-        await reloadAssets()
+
+        // Derive Inbox directly from `allActive` (identical `createdAt DESC` order as `onlyInbox: true`),
+        // skipping a second full SQLite fetch and a separate `inboxCount()` round-trip.
+        let rawInbox = allActive.filter { $0.folderID == nil }
+        applyUnfoldedInboxAssets(rawInbox, mergeIntoStackLookup: false)
+        let nextInboxCount = inboxAssets.count
+        if inboxCount != nextInboxCount {
+            inboxCount = nextInboxCount
+        }
+
+        if foldersChanged || !hasPublishedSharedFoldersSnapshot {
+            hasPublishedSharedFoldersSnapshot = true
+            publishSharedFoldersSnapshot()
+        }
+
+        let requestedScope = scope
+        let query = effectiveCriteria()
+        if let derived = deriveScopedAssetsInMemory(from: allFetched, scope: requestedScope, criteria: query) {
+            semanticEnhancementDelayTask?.cancel()
+            semanticEnhancementDelayTask = nil
+            semanticSearchTask?.cancel()
+            semanticSearchTask = nil
+            semanticSearchGeneration &+= 1
+            isRunningSemanticSearch = false
+            semanticSearchReport = nil
+            reloadAssetsGeneration &+= 1
+            applyUnfoldedAssets(
+                derived,
+                criteria: query,
+                mergeIntoStackLookup: requestedScope == .trash
+            )
+        } else {
+            await reloadAssets()
+        }
+    }
+
+    /// Derives the active scope's unfolded asset list directly from the whole-library snapshot when neither
+    /// full-text search nor Lab ΔE color matching is active, eliminating a redundant SQLite round-trip.
+    private func deriveScopedAssetsInMemory(
+        from allFetched: [AssetRecord],
+        scope requestedScope: MobileScope,
+        criteria query: FilterCriteria
+    ) -> [AssetRecord]? {
+        guard query.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              query.selectedColorHex == nil else {
+            return nil
+        }
+
+        let allowedSubtree: Set<UUID>?
+        if let folderID = query.folderID {
+            allowedSubtree = query.includeSubfolders ? folderSubtreeIDSet(rootID: folderID) : [folderID]
+        } else {
+            allowedSubtree = nil
+        }
+        let recentCutoff: Date? = query.onlyRecentDays.map { days in
+            Date().addingTimeInterval(-Double(max(0, days)) * 86_400)
+        }
+
+        var filtered: [AssetRecord] = []
+        filtered.reserveCapacity(allFetched.count)
+        for asset in allFetched {
+            if query.onlyTrashed {
+                guard asset.isTrashed else { continue }
+            } else if !query.includeTrashed {
+                guard !asset.isTrashed else { continue }
+            }
+            if query.onlyInbox {
+                guard asset.folderID == nil && !asset.isTrashed else { continue }
+            }
+            if let allowedSubtree {
+                guard let fid = asset.folderID, allowedSubtree.contains(fid) else { continue }
+            }
+            if let shape = query.shape, asset.aspectShape != shape { continue }
+            if query.minRating > 0 && asset.rating < query.minRating { continue }
+            if query.onlyPinnedOffline && !asset.pinnedOffline { continue }
+            if let recentCutoff, asset.createdAt < recentCutoff { continue }
+            if !query.kinds.isEmpty && !asset.matchesMediaKindFilter(query.kinds) { continue }
+            if query.onlyUntagged && !asset.tags.allSatisfy(\.isEmpty) { continue }
+            if !query.tags.isEmpty && !query.tags.isSubset(of: Set(asset.tags)) { continue }
+            filtered.append(asset)
+        }
+
+        if case .smartFolder = requestedScope {
+            filtered = applyScopeSmartFolderIfNeeded(filtered, scope: requestedScope)
+        }
+
+        switch query.sortBy {
+        case .newest, .custom, .relevance:
+            // `allFetched` is already ordered `createdAt DESC` by SQLite.
+            return filtered
+        case .oldest, .nameAsc, .ratingDesc, .fileSizeDesc:
+            return CustomAssetOrderEngine.sortByBuiltInOrder(filtered, sortBy: query.sortBy)
+        }
+    }
+
+    private func scheduleBackgroundCacheStatsRefresh() {
+        cacheStatsRefreshTask?.cancel()
+        cacheStatsRefreshTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let stats = await self.engine.cacheStats()
+            guard !Task.isCancelled else { return }
+            self.cacheStats = stats
+        }
     }
 
     func reloadAssets(semanticEnhancementDelayMs: Int? = 300) async {
@@ -2746,17 +3143,29 @@ final class MobileAppStore {
     }
 
     private func replaceCachedAsset(_ fresh: AssetRecord) {
-        for idx in assets.indices where assets[idx].id == fresh.id {
+        suppressAssetIndexInvalidation = true
+        suppressLiveAssetDirty = true
+        defer {
+            suppressAssetIndexInvalidation = false
+            suppressLiveAssetDirty = false
+        }
+        if let idx = visibleAssetIndex(for: fresh.id), assets.indices.contains(idx) {
             assets[idx] = fresh
         }
-        for idx in unfoldedAssets.indices where unfoldedAssets[idx].id == fresh.id {
+        if let idx = unfoldedAssetIndex(for: fresh.id), unfoldedAssets.indices.contains(idx) {
             unfoldedAssets[idx] = fresh
         }
-        for idx in inboxAssets.indices where inboxAssets[idx].id == fresh.id {
+        if let idx = inboxAssetIndex(for: fresh.id), inboxAssets.indices.contains(idx) {
             inboxAssets[idx] = fresh
         }
-        for idx in unfoldedInboxAssets.indices where unfoldedInboxAssets[idx].id == fresh.id {
+        if let idx = unfoldedInboxIndex(for: fresh.id), unfoldedInboxAssets.indices.contains(idx) {
             unfoldedInboxAssets[idx] = fresh
+        }
+        if let idx = activeRepIndex(for: fresh.id), allActiveRepresentatives.indices.contains(idx) {
+            allActiveRepresentatives[idx] = fresh
+        }
+        if !liveAssetIndexDirty {
+            cachedLiveAssetByID[fresh.id] = fresh
         }
     }
 
@@ -2826,20 +3235,13 @@ final class MobileAppStore {
                 selectedAssetID = nil
             }
         }
-        for idx in assets.indices {
-            if let fresh = updatedByID[assets[idx].id] {
-                assets[idx] = fresh
-            }
-        }
-        for idx in inboxAssets.indices {
-            if let fresh = updatedByID[inboxAssets[idx].id] {
-                inboxAssets[idx] = fresh
-            }
+        for fresh in updatedByID.values {
+            replaceCachedAsset(fresh)
         }
         if requiresFullReload(for: patch) || outcome.missingCount > 0 {
             await reloadAll()
         } else if patch.pinnedOffline != nil {
-            cacheStats = await engine.cacheStats()
+            scheduleBackgroundCacheStatsRefresh()
         }
         if let successMessage {
             var message = successMessage(outcome)
@@ -3404,7 +3806,7 @@ final class MobileAppStore {
         if asset.isTrashed {
             targetScope = .trash
             label = "回收站"
-        } else if let fid = asset.folderID, let folder = folders.first(where: { $0.id == fid }) {
+        } else if let fid = asset.folderID, let folder = folder(byID: fid) {
             targetScope = .folder(fid)
             label = folder.name
         } else {
@@ -3760,10 +4162,9 @@ final class MobileAppStore {
     }
 
     func fetchAssetsByID(_ ids: [UUID]) async -> [UUID: AssetRecord] {
-        var result: [UUID: AssetRecord] = [:]
-        let localMap = Dictionary(uniqueKeysWithValues: assets.map { ($0.id, $0) })
+        var result: [UUID: AssetRecord] = Dictionary(minimumCapacity: ids.count)
         for id in ids {
-            if let hit = localMap[id] {
+            if let hit = liveAsset(id: id) {
                 result[id] = hit
             } else if let fetched = try? await engine.fetchAsset(id: id) {
                 result[id] = fetched
@@ -4145,14 +4546,34 @@ final class MobileAppStore {
     // MARK: - Google Drive Bidirectional Sync
 
     func loadSyncAndStorageState() async {
-        syncConfig = await engine.syncConfig()
-        syncStatus = await engine.syncStatus()
-        iCloudAvailability = await engine.probeICloudDriveAvailability()
-        hasGoogleOAuthClient = await engine.hasGoogleOAuthClientConfig()
-        hasWebDAVPassword = await engine.hasWebDAVPassword()
-        await refreshVideoCacheState()
-        await refreshVideoAuthStatuses()
-        await loadTypeSafeState()
+        async let cfg = engine.syncConfig()
+        async let status = engine.syncStatus()
+        async let icloud = engine.probeICloudDriveAvailability()
+        async let googleClient = engine.hasGoogleOAuthClientConfig()
+        async let webdavPwd = engine.hasWebDAVPassword()
+        async let stats = engine.cacheStats()
+        async let videoItems = (try? engine.listDownloadedVideoCache()) ?? []
+        async let authStatuses = engine.videoAuthStatuses()
+        async let tsConfig = engine.typeSafeConfig()
+        async let tsKey = engine.hasStoredTypeSafeKey()
+        async let aiCfg = engine.aiConfig()
+
+        let nextCfg = await cfg
+        if syncConfig != nextCfg { syncConfig = nextCfg }
+        let nextStatus = await status
+        if syncStatus != nextStatus { syncStatus = nextStatus }
+        let nextICloud = await icloud
+        if iCloudAvailability != nextICloud { iCloudAvailability = nextICloud }
+        let nextGoogleClient = await googleClient
+        if hasGoogleOAuthClient != nextGoogleClient { hasGoogleOAuthClient = nextGoogleClient }
+        let nextWebDAVPwd = await webdavPwd
+        if hasWebDAVPassword != nextWebDAVPwd { hasWebDAVPassword = nextWebDAVPwd }
+        cacheStats = await stats
+        downloadedVideoCacheItems = await videoItems
+        videoAuthStatuses = await authStatuses
+        typeSafeConfig = await tsConfig
+        hasStoredTypeSafeKey = await tsKey
+        isCloudAIProviderEnabled = (await aiCfg).provider != .disabled
     }
 
     func refreshSyncStatus() async {

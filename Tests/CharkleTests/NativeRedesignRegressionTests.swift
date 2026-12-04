@@ -583,7 +583,7 @@ struct NativeRedesignRegressionTests {
         #expect(iosDetail.contains("MobileVideoPlaybackBridge"))
         #expect(iosDetail.contains("MobileLocalVideoStageView"))
         #expect(iosDetail.contains("takeSnapshot(configuration:"))
-        #expect(iosDetail.contains("thumbnails.revision"))
+        #expect(iosDetail.contains("thumbnails.observableRevision(for:") || iosDetail.contains("thumbnails.revision"))
     }
 
     @Test("iOS scroll views dismiss keyboard across sibling search overlays and gallery uses continuous Photos-style pinch zoom")

@@ -82,7 +82,7 @@ struct RootShellView: View {
 
     private var activeFolderScopeTitle: String? {
         guard let id = rememberedFolderID ?? store.activeFolderIDForCapture else { return nil }
-        return store.folders.first(where: { $0.id == id })?.name
+        return store.folder(byID: id)?.name
     }
 
     private var isMainGalleryVisibleForQuickstart: Bool {
@@ -506,7 +506,7 @@ struct RootShellView: View {
 
                     Button("") {
                         if let targetID = store.nextRecentFolderTarget(),
-                           let folder = store.folders.first(where: { $0.id == targetID }) {
+                           let folder = store.folder(byID: targetID) {
                             requestScopeChange(.folder(targetID), afterSwitchToast: "已切换到「\(folder.name)」")
                         } else {
                             store.showToast("打开过至少两个文件夹后，可用 ⌃Tab 快速来回切换", tone: .info)

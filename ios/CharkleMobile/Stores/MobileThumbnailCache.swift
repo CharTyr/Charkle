@@ -69,6 +69,62 @@ private actor ThumbnailDecodeGate {
     }
 }
 
+/// Zero-string-allocation `NSCache` key for `(assetID, tier)` lookups on 120Hz scroll paths.
+private final class MobileThumbnailCacheKey: NSObject {
+    nonisolated let assetID: UUID
+    nonisolated let tier: ThumbnailTier
+    nonisolated private let cachedHash: Int
+
+    nonisolated init(assetID: UUID, tier: ThumbnailTier) {
+        self.assetID = assetID
+        self.tier = tier
+        var hasher = Hasher()
+        hasher.combine(assetID)
+        hasher.combine(tier)
+        self.cachedHash = hasher.finalize()
+        super.init()
+    }
+
+    nonisolated override var hash: Int { cachedHash }
+
+    nonisolated override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? MobileThumbnailCacheKey else { return false }
+        return assetID == other.assetID && tier == other.tier
+    }
+}
+
+/// Zero-string-allocation `NSCache` key for decoded full-resolution originals.
+private final class MobileOriginalCacheKey: NSObject {
+    nonisolated let assetID: UUID
+    nonisolated private let cachedHash: Int
+
+    nonisolated init(assetID: UUID) {
+        self.assetID = assetID
+        self.cachedHash = assetID.hashValue
+        super.init()
+    }
+
+    nonisolated override var hash: Int { cachedHash }
+
+    nonisolated override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? MobileOriginalCacheKey else { return false }
+        return assetID == other.assetID
+    }
+}
+
+private struct MobileThumbnailInFlightKey: Hashable {
+    let assetID: UUID
+    let tier: ThumbnailTier
+}
+
+/// Per-asset observable revision token so invalidating one cover wakes only that asset's views
+/// instead of broadcasting to every mounted gallery card, filmstrip cell, and moodboard node.
+@Observable
+@MainActor
+fileprivate final class MobileAssetRevisionToken {
+    var version: Int = 0
+}
+
 /// Memory-bounded, off-main-thread decoded image loader for Charkle thumbnails & previews:
 /// - Moves both local cache path checks (`cachedThumbnailURL` / `cachedOriginalURL`) and
 ///   ImageIO downsampling + `preparingForDisplay()` off the MainActor inside `autoreleasepool`.
@@ -76,6 +132,7 @@ private actor ThumbnailDecodeGate {
 ///   with cancellation propagation + LIFO visible priority so fast scrolling never stalls behind
 ///   off-screen backlog.
 /// - Stamps per-asset invalidation generations so in-flight decodes never re-poison updated covers.
+/// - Isolates SwiftUI `@Observable` invalidation per asset via `observableRevision(for:)`.
 /// - Adapts original decode bounds for tall long-strip images and purges caches on iOS memory warning.
 @Observable
 @MainActor
@@ -93,16 +150,16 @@ final class MobileThumbnailCache {
     private let engine: any CharkleEngineProtocol
 
     @ObservationIgnored
-    private let memoryCache: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
+    private let memoryCache: NSCache<MobileThumbnailCacheKey, UIImage> = {
+        let cache = NSCache<MobileThumbnailCacheKey, UIImage>()
         cache.countLimit = 640
         cache.totalCostLimit = 128 * 1024 * 1024
         return cache
     }()
 
     @ObservationIgnored
-    private let originalCache: NSCache<NSString, UIImage> = {
-        let cache = NSCache<NSString, UIImage>()
+    private let originalCache: NSCache<MobileOriginalCacheKey, UIImage> = {
+        let cache = NSCache<MobileOriginalCacheKey, UIImage>()
         cache.countLimit = 12
         cache.totalCostLimit = 96 * 1024 * 1024
         return cache
@@ -115,7 +172,7 @@ final class MobileThumbnailCache {
     private let previewDecodeGate = ThumbnailDecodeGate(limit: 2)
 
     @ObservationIgnored
-    private var inFlight: [String: InFlightDecode] = [:]
+    private var inFlight: [MobileThumbnailInFlightKey: InFlightDecode] = [:]
 
     @ObservationIgnored
     private var inFlightOriginals: [UUID: InFlightDecode] = [:]
@@ -130,9 +187,19 @@ final class MobileThumbnailCache {
     private var assetGenerations: [UUID: UInt64] = [:]
 
     @ObservationIgnored
+    private var perAssetRevisionTokens: [UUID: MobileAssetRevisionToken] = [:]
+
+    @ObservationIgnored
+    private static let maxRevisionTokens = 2_048
+
+    @ObservationIgnored
     private nonisolated(unsafe) var memoryWarningObserver: NSObjectProtocol?
 
-    /// Incremented whenever background sync or cover-frame updates land new thumbnails.
+    /// Global generation incremented only on full cache clears (`invalidate(assetIDs: [])`).
+    private var fullClearGeneration: Int = 0
+
+    /// Legacy monotonic counter retained for callers that do not pass an asset ID.
+    /// Views should prefer `observableRevision(for:)` so single-asset invalidations never wake the whole gallery.
     var revision: Int = 0
 
     init(engine: any CharkleEngineProtocol) {
@@ -160,12 +227,28 @@ final class MobileThumbnailCache {
         memoryCache.removeAllObjects()
     }
 
+    /// Fine-grained SwiftUI observation hook: subscribes ONLY to full-cache clears and this specific `assetID`.
+    func observableRevision(for assetID: UUID) -> Int {
+        let token: MobileAssetRevisionToken
+        if let existing = perAssetRevisionTokens[assetID] {
+            token = existing
+        } else {
+            if perAssetRevisionTokens.count >= Self.maxRevisionTokens {
+                perAssetRevisionTokens.removeAll(keepingCapacity: true)
+            }
+            let created = MobileAssetRevisionToken()
+            perAssetRevisionTokens[assetID] = created
+            token = created
+        }
+        return (fullClearGeneration &* 1_000_003) &+ token.version
+    }
+
     func cachedImage(for assetID: UUID, tier: ThumbnailTier) -> UIImage? {
-        memoryCache.object(forKey: cacheKey(assetID: assetID, tier: tier))
+        memoryCache.object(forKey: MobileThumbnailCacheKey(assetID: assetID, tier: tier))
     }
 
     func cachedOriginalImage(for assetID: UUID) -> UIImage? {
-        originalCache.object(forKey: assetID.uuidString as NSString)
+        originalCache.object(forKey: MobileOriginalCacheKey(assetID: assetID))
     }
 
     /// Instant synchronous Frame-0 lookup for Quick Look stages:
@@ -190,13 +273,14 @@ final class MobileThumbnailCache {
             inFlightOriginals.removeAll()
             memoryCache.removeAllObjects()
             originalCache.removeAllObjects()
+            fullClearGeneration &+= 1
         } else {
             for id in assetIDs {
                 assetGenerations[id, default: 0] &+= 1
                 for tier in [ThumbnailTier.grid520, .preview1400] {
-                    let key = cacheKey(assetID: id, tier: tier)
-                    let keyString = key as String
-                    if let entry = inFlight.removeValue(forKey: keyString) {
+                    let key = MobileThumbnailCacheKey(assetID: id, tier: tier)
+                    let flightKey = MobileThumbnailInFlightKey(assetID: id, tier: tier)
+                    if let entry = inFlight.removeValue(forKey: flightKey) {
                         entry.task.cancel()
                     }
                     if let prefetch = prefetchTasksByTier[tier]?.removeValue(forKey: id) {
@@ -207,7 +291,10 @@ final class MobileThumbnailCache {
                 if let origEntry = inFlightOriginals.removeValue(forKey: id) {
                     origEntry.task.cancel()
                 }
-                originalCache.removeObject(forKey: id.uuidString as NSString)
+                originalCache.removeObject(forKey: MobileOriginalCacheKey(assetID: id))
+                if let token = perAssetRevisionTokens[id] {
+                    token.version &+= 1
+                }
             }
         }
         revision &+= 1
@@ -220,11 +307,15 @@ final class MobileThumbnailCache {
         // A bumped generation makes any in-flight JPEG decode for this asset discard its result.
         assetGenerations[assetID, default: 0] &+= 1
         for tier in [ThumbnailTier.grid520, .preview1400] {
-            let key = cacheKey(assetID: assetID, tier: tier)
-            if let entry = inFlight.removeValue(forKey: key as String) {
+            let key = MobileThumbnailCacheKey(assetID: assetID, tier: tier)
+            let flightKey = MobileThumbnailInFlightKey(assetID: assetID, tier: tier)
+            if let entry = inFlight.removeValue(forKey: flightKey) {
                 entry.task.cancel()
             }
             memoryCache.removeObject(forKey: key)
+        }
+        if let token = perAssetRevisionTokens[assetID] {
+            token.version &+= 1
         }
         revision &+= 1
     }
@@ -242,9 +333,10 @@ final class MobileThumbnailCache {
         }
 
         for id in assetIDs {
-            let key = cacheKey(assetID: id, tier: tier)
+            let key = MobileThumbnailCacheKey(assetID: id, tier: tier)
             if memoryCache.object(forKey: key) != nil { continue }
-            if inFlight[key as String] != nil { continue }
+            let flightKey = MobileThumbnailInFlightKey(assetID: id, tier: tier)
+            if inFlight[flightKey] != nil { continue }
             if prefetchTasksByTier[tier]?[id] != nil { continue }
 
             let prefetchTask = Task(priority: tier == .preview1400 ? .userInitiated : .utility) { [weak self] in
@@ -268,19 +360,19 @@ final class MobileThumbnailCache {
     }
 
     func loadImage(for assetID: UUID, tier: ThumbnailTier, highPriority: Bool = true) async -> UIImage? {
-        let key = cacheKey(assetID: assetID, tier: tier)
+        let key = MobileThumbnailCacheKey(assetID: assetID, tier: tier)
         if let hit = memoryCache.object(forKey: key) {
             return hit
         }
         guard !Task.isCancelled else { return nil }
 
-        let keyString = key as String
+        let flightKey = MobileThumbnailInFlightKey(assetID: assetID, tier: tier)
         let expectedGlobal = globalGeneration
         let expectedAsset = assetGenerations[assetID] ?? 0
         let callerToken = UUID()
 
         let entry: InFlightDecode
-        if let existing = inFlight[keyString] {
+        if let existing = inFlight[flightKey] {
             entry = existing
         } else {
             let maxPixelSize = tier == .grid520 ? 640 : 1_600
@@ -297,7 +389,7 @@ final class MobileThumbnailCache {
                 )
             }
             let created = InFlightDecode(task: task)
-            inFlight[keyString] = created
+            inFlight[flightKey] = created
             entry = created
         }
 
@@ -308,13 +400,13 @@ final class MobileThumbnailCache {
             await entry.task.value
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.releaseInFlightThumbnailWaiter(key: keyString, entryID: entryID, token: callerToken)
+                self?.releaseInFlightThumbnailWaiter(key: flightKey, entryID: entryID, token: callerToken)
             }
         }
 
         entry.waiterTokens.remove(callerToken)
-        if inFlight[keyString]?.id == entryID {
-            inFlight[keyString] = nil
+        if inFlight[flightKey]?.id == entryID {
+            inFlight[flightKey] = nil
         }
 
         if let image,
@@ -328,7 +420,7 @@ final class MobileThumbnailCache {
     }
 
     func loadOriginalImage(for asset: AssetRecord) async -> UIImage? {
-        let cacheID = asset.id.uuidString as NSString
+        let cacheID = MobileOriginalCacheKey(assetID: asset.id)
         if let hit = originalCache.object(forKey: cacheID) {
             return hit
         }
@@ -386,7 +478,7 @@ final class MobileThumbnailCache {
         return await loadImage(for: asset.id, tier: .preview1400, highPriority: true)
     }
 
-    private func releaseInFlightThumbnailWaiter(key: String, entryID: UUID, token: UUID) {
+    private func releaseInFlightThumbnailWaiter(key: MobileThumbnailInFlightKey, entryID: UUID, token: UUID) {
         guard let entry = inFlight[key], entry.id == entryID else { return }
         entry.waiterTokens.remove(token)
         if entry.waiterTokens.isEmpty {
@@ -402,10 +494,6 @@ final class MobileThumbnailCache {
             entry.task.cancel()
             inFlightOriginals[assetID] = nil
         }
-    }
-
-    private func cacheKey(assetID: UUID, tier: ThumbnailTier) -> NSString {
-        "\(assetID.uuidString):\(tier.rawValue)" as NSString
     }
 
     /// Preserves crisp readable width (~1400px) on tall long-strip UI screenshots & panoramas

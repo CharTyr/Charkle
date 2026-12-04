@@ -2,6 +2,114 @@ import CharkleCore
 import SwiftUI
 import UIKit
 
+/// Non-reactive render cache for `MoodboardStudioView` so 120Hz pan, pinch, selection, and ink frames
+/// never re-sort all nodes, rebuild `[UUID: BoardNode]` dictionaries, or re-solve Auto Editorial layouts.
+@MainActor
+private final class MoodboardRenderCache {
+    struct DerivedNodes {
+        let allSorted: [BoardNode]
+        let groupNodes: [BoardNode]
+        let foregroundNodes: [BoardNode]
+        let nodeByID: [UUID: BoardNode]
+    }
+
+    private struct EditorialCacheKey: Equatable {
+        let nodesVersion: UInt64
+        let config: AutoLayoutConfig
+        let widthHalfPt: Int
+        let assetsCount: Int
+    }
+
+    private var lastNodes: [BoardNode] = []
+    private var lastNodesPointer: UInt = 0
+    private var lastNodesCount: Int = -1
+    private var nodesVersion: UInt64 = 0
+    private var cachedDerived: DerivedNodes?
+
+    private var lastEditorialKey: EditorialCacheKey?
+    private var cachedEditorial: (frames: [UUID: BoardRect], contentHeight: Double)?
+
+    func derivedNodes(for nodes: [BoardNode]) -> DerivedNodes {
+        let ptr: UInt = nodes.withUnsafeBufferPointer { buf in
+            buf.baseAddress.map { UInt(bitPattern: $0) } ?? 0
+        }
+        if let cached = cachedDerived,
+           ((ptr == lastNodesPointer && nodes.count == lastNodesCount) || lastNodes == nodes) {
+            return cached
+        }
+        lastNodes = nodes
+        lastNodesPointer = ptr
+        lastNodesCount = nodes.count
+        nodesVersion &+= 1
+
+        let allSorted = nodes.sorted { $0.zIndex < $1.zIndex }
+        var groups: [BoardNode] = []
+        var foreground: [BoardNode] = []
+        var byID: [UUID: BoardNode] = Dictionary(minimumCapacity: nodes.count)
+        foreground.reserveCapacity(nodes.count)
+        for node in allSorted {
+            byID[node.id] = node
+            if case .groupFrame = node.kind {
+                groups.append(node)
+            } else {
+                foreground.append(node)
+            }
+        }
+        let derived = DerivedNodes(
+            allSorted: allSorted,
+            groupNodes: groups,
+            foregroundNodes: foreground,
+            nodeByID: byID
+        )
+        cachedDerived = derived
+        return derived
+    }
+
+    func autoEditorialLayout(
+        nodes: [BoardNode],
+        config: AutoLayoutConfig,
+        width: Double,
+        assetsCount: Int,
+        compute: () -> (frames: [UUID: BoardRect], contentHeight: Double)
+    ) -> (frames: [UUID: BoardRect], contentHeight: Double) {
+        _ = derivedNodes(for: nodes)
+        let key = EditorialCacheKey(
+            nodesVersion: nodesVersion,
+            config: config,
+            widthHalfPt: Int((width * 2).rounded()),
+            assetsCount: assetsCount
+        )
+        if let cached = cachedEditorial, lastEditorialKey == key {
+            return cached
+        }
+        let result = compute()
+        lastEditorialKey = key
+        cachedEditorial = result
+        return result
+    }
+
+    static func compareUUID(_ lhs: UUID, _ rhs: UUID) -> Bool {
+        let a = lhs.uuid
+        let b = rhs.uuid
+        if a.0 != b.0 { return a.0 < b.0 }
+        if a.1 != b.1 { return a.1 < b.1 }
+        if a.2 != b.2 { return a.2 < b.2 }
+        if a.3 != b.3 { return a.3 < b.3 }
+        if a.4 != b.4 { return a.4 < b.4 }
+        if a.5 != b.5 { return a.5 < b.5 }
+        if a.6 != b.6 { return a.6 < b.6 }
+        if a.7 != b.7 { return a.7 < b.7 }
+        if a.8 != b.8 { return a.8 < b.8 }
+        if a.9 != b.9 { return a.9 < b.9 }
+        if a.10 != b.10 { return a.10 < b.10 }
+        if a.11 != b.11 { return a.11 < b.11 }
+        if a.12 != b.12 { return a.12 < b.12 }
+        if a.13 != b.13 { return a.13 < b.13 }
+        if a.14 != b.14 { return a.14 < b.14 }
+        return a.15 < b.15
+    }
+}
+
 /// Interactive Moodboard Studio for iPadOS & iOS:
 /// - 1:1 compatible with desktop `MoodboardDocument` (`/.charkle/boards/<UUID>.json`).
 /// - Supports both **自由画布** (pan, pinch zoom, drag nodes, corner resize, rotate, flip, lock, z-order)
@@ -51,6 +159,7 @@ struct MoodboardStudioView: View {
     @State private var redoStack: [MoodboardDocument] = []
     @State private var viewportSize: CGSize = .zero
     @State private var lastFittedBoardID: UUID? = nil
+    @State private var renderCache = MoodboardRenderCache()
 
     private let maxUndoHistoryCount = 30
 
@@ -413,8 +522,16 @@ struct MoodboardStudioView: View {
     // MARK: - Auto Editorial Mode (Balanced / Magazine / Compact)
 
     private func autoEditorialCanvas(doc: MoodboardDocument, config: AutoLayoutConfig) -> some View {
-        GeometryReader { proxy in
-            let layout = computeAutoEditorialFrames(nodes: doc.nodes, config: config, width: Double(proxy.size.width))
+        let derived = renderCache.derivedNodes(for: doc.nodes)
+        return GeometryReader { proxy in
+            let layout = renderCache.autoEditorialLayout(
+                nodes: doc.nodes,
+                config: config,
+                width: Double(proxy.size.width),
+                assetsCount: assetsByID.count
+            ) {
+                computeAutoEditorialFrames(nodes: doc.nodes, config: config, width: Double(proxy.size.width))
+            }
             ScrollView {
                 ZStack(alignment: .topLeading) {
                     Color.clear
@@ -422,7 +539,7 @@ struct MoodboardStudioView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { selectedNodeID = nil }
 
-                    ForEach(doc.nodes.sorted(by: { $0.zIndex < $1.zIndex })) { node in
+                    ForEach(derived.allSorted) { node in
                         if let rect = layout.frames[node.id] {
                             MoodboardNodeTile(
                                 node: node,
@@ -450,60 +567,87 @@ struct MoodboardStudioView: View {
     // MARK: - Freeform Interactive Infinite Canvas (Pan / Pinch / Drag Nodes / Connectors / Ink)
 
     private func freeformInteractiveCanvas(doc: MoodboardDocument) -> some View {
-        GeometryReader { proxy in
+        let derived = renderCache.derivedNodes(for: doc.nodes)
+        return GeometryReader { proxy in
+            let safeZoom = max(0.25, canvasZoom)
+            let worldMargin = max(280.0, 340.0 / safeZoom)
+            let expandedVisibleWorld = CGRect(
+                x: (-canvasOffset.width / safeZoom) - worldMargin,
+                y: (-canvasOffset.height / safeZoom) - worldMargin,
+                width: (max(1, proxy.size.width) / safeZoom) + worldMargin * 2,
+                height: (max(1, proxy.size.height) / safeZoom) + worldMargin * 2
+            )
+            let visibleGroups: [BoardNode] = derived.groupNodes.filter { node in
+                node.id == selectedNodeID
+                    || node.id == activeDraggingNodeID
+                    || CGRect(x: node.frame.x, y: node.frame.y, width: node.frame.width, height: node.frame.height).intersects(expandedVisibleWorld)
+            }
+            let visibleForeground: [BoardNode] = derived.foregroundNodes.filter { node in
+                node.id == selectedNodeID
+                    || node.id == activeDraggingNodeID
+                    || CGRect(x: node.frame.x, y: node.frame.y, width: node.frame.width, height: node.frame.height).intersects(expandedVisibleWorld)
+            }
+
             ZStack(alignment: .topLeading) {
-                // Subtle dot-grid studio background
+                // Subtle dot-grid studio background (single batched Path draw call per frame)
                 Canvas { context, size in
                     let step = max(18.0, 28.0 * canvasZoom)
                     let offX = canvasOffset.width.truncatingRemainder(dividingBy: step)
                     let offY = canvasOffset.height.truncatingRemainder(dividingBy: step)
                     let dotColor = colorScheme == .dark ? Color.white.opacity(0.08) : Color.black.opacity(0.08)
+                    var dotsPath = Path()
                     var y = offY
                     while y < size.height {
                         var x = offX
                         while x < size.width {
-                            context.fill(Path(ellipseIn: CGRect(x: x, y: y, width: 2, height: 2)), with: .color(dotColor))
+                            dotsPath.addEllipse(in: CGRect(x: x, y: y, width: 2, height: 2))
                             x += step
                         }
                         y += step
                     }
+                    context.fill(dotsPath, with: .color(dotColor))
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
                     selectedNodeID = nil
                 }
 
-                // World layer 1: Group frames behind everything
+                // World layer 1: Group frames behind everything (viewport-culled, keeping active/selected mounted)
                 ZStack(alignment: .topLeading) {
-                    ForEach(doc.nodes.filter { if case .groupFrame = $0.kind { return true }; return false }.sorted(by: { $0.zIndex < $1.zIndex })) { node in
+                    ForEach(visibleGroups) { node in
                         draggableBoardNode(node)
                     }
                 }
                 .scaleEffect(canvasZoom, anchor: .topLeading)
                 .offset(canvasOffset)
 
-                // World layer 2: Unclipped viewport-space Connectors
+                // World layer 2: Unclipped viewport-space Connectors (reusing cached nodeByID + world culling)
                 Canvas { context, _ in
                     context.translateBy(x: canvasOffset.width, y: canvasOffset.height)
                     context.scaleBy(x: canvasZoom, y: canvasZoom)
-                    drawConnectors(doc.connectors, nodes: doc.nodes, in: &context)
+                    drawConnectors(
+                        doc.connectors,
+                        nodeByID: derived.nodeByID,
+                        visibleWorld: expandedVisibleWorld,
+                        in: &context
+                    )
                 }
                 .allowsHitTesting(false)
 
-                // World layer 3: Asset cards, Notes, Palette strips
+                // World layer 3: Asset cards, Notes, Palette strips (viewport-culled, keeping active/selected mounted)
                 ZStack(alignment: .topLeading) {
-                    ForEach(doc.nodes.filter { if case .groupFrame = $0.kind { return false }; return true }.sorted(by: { $0.zIndex < $1.zIndex })) { node in
+                    ForEach(visibleForeground) { node in
                         draggableBoardNode(node)
                     }
                 }
                 .scaleEffect(canvasZoom, anchor: .topLeading)
                 .offset(canvasOffset)
 
-                // World layer 4: Unclipped viewport-space persisted + live Ink Strokes
+                // World layer 4: Unclipped viewport-space persisted + live Ink Strokes (world-culled)
                 Canvas { context, _ in
                     context.translateBy(x: canvasOffset.width, y: canvasOffset.height)
                     context.scaleBy(x: canvasZoom, y: canvasZoom)
-                    for stroke in doc.inkStrokes {
+                    for stroke in doc.inkStrokes where Self.strokeIntersects(stroke.points, rect: expandedVisibleWorld) {
                         drawInkStroke(stroke.points, colorHex: stroke.colorHex, lineWidth: stroke.lineWidth, opacity: stroke.opacity, in: &context)
                     }
                     if activeStrokePoints.count >= 2 {
@@ -1244,7 +1388,7 @@ struct MoodboardStudioView: View {
 
         let sorted = nodes.sorted {
             if $0.editorialOrder != $1.editorialOrder { return $0.editorialOrder < $1.editorialOrder }
-            return $0.id.uuidString < $1.id.uuidString
+            return MoodboardRenderCache.compareUUID($0.id, $1.id)
         }
 
         for (index, node) in sorted.enumerated() {
@@ -1292,12 +1436,23 @@ struct MoodboardStudioView: View {
 
     // MARK: - Canvas Rendering for Connectors & Ink Strokes
 
-    private func drawConnectors(_ connectors: [BoardConnector], nodes: [BoardNode], in context: inout GraphicsContext) {
-        let byID = Dictionary(uniqueKeysWithValues: nodes.map { ($0.id, $0) })
+    private func drawConnectors(
+        _ connectors: [BoardConnector],
+        nodeByID: [UUID: BoardNode],
+        visibleWorld: CGRect,
+        in context: inout GraphicsContext
+    ) {
         for conn in connectors {
-            guard let fromNode = byID[conn.fromNodeID], let toNode = byID[conn.toNodeID] else { continue }
+            guard let fromNode = nodeByID[conn.fromNodeID], let toNode = nodeByID[conn.toNodeID] else { continue }
             let start = CGPoint(x: fromNode.frame.midX, y: fromNode.frame.midY)
             let end = CGPoint(x: toNode.frame.midX, y: toNode.frame.midY)
+            let bounds = CGRect(
+                x: min(start.x, end.x) - 16,
+                y: min(start.y, end.y) - 16,
+                width: abs(end.x - start.x) + 32,
+                height: abs(end.y - start.y) + 32
+            )
+            guard bounds.intersects(visibleWorld) else { continue }
             var path = Path()
             path.move(to: start)
             if conn.style == .straight {
@@ -1309,6 +1464,21 @@ struct MoodboardStudioView: View {
             let style = StrokeStyle(lineWidth: 2.2, lineCap: .round, dash: conn.dashed ? [6, 5] : [])
             context.stroke(path, with: .color(Color(charkleHex: conn.colorHex)), style: style)
         }
+    }
+
+    private static func strokeIntersects(_ points: [InkStrokePoint], rect: CGRect) -> Bool {
+        guard points.count >= 2 else { return false }
+        var minX = points[0].x
+        var maxX = points[0].x
+        var minY = points[0].y
+        var maxY = points[0].y
+        for pt in points.dropFirst() {
+            if pt.x < minX { minX = pt.x }
+            if pt.x > maxX { maxX = pt.x }
+            if pt.y < minY { minY = pt.y }
+            if pt.y > maxY { maxY = pt.y }
+        }
+        return CGRect(x: minX - 12, y: minY - 12, width: (maxX - minX) + 24, height: (maxY - minY) + 24).intersects(rect)
     }
 
     private func drawInkStroke(_ points: [InkStrokePoint], colorHex: String, lineWidth: Double, opacity: Double, in context: inout GraphicsContext) {
@@ -1356,7 +1526,7 @@ private struct MoodboardNodeTile: View {
                 .clipShape(RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous))
                 .scaleEffect(x: node.flipHorizontal ? -1 : 1, y: node.flipVertical ? -1 : 1)
                 .shadow(color: .black.opacity(colorScheme == .dark ? 0.34 : 0.10), radius: 10, y: 4)
-                .task(id: "\(assetID.uuidString)-\(thumbnails.revision)") {
+                .task(id: "\(assetID.uuidString)-\(thumbnails.observableRevision(for: assetID))") {
                     if let hit = thumbnails.cachedImage(for: assetID, tier: .grid520) {
                         image = hit
                         return

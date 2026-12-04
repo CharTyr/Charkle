@@ -112,9 +112,16 @@ final class PinterestSpatialUIView: UIView, UIGestureRecognizerDelegate {
     private var hasCenteredInitialCamera: Bool = false
     private var lastCommandID: UUID?
 
-    // Recycled tile views
+    // Recycled tile views (bounded so zooming out never retains hundreds of idle UIViews)
     private var activeTiles: [String: PinterestSpatialTileUIView] = [:]
     private var recycledTiles: [PinterestSpatialTileUIView] = []
+    private static let maxRecycledTiles = 64
+
+    // 512pt 2D spatial hash grid for O(visible) viewport culling on 120Hz pan/pinch/inertia frames
+    private static let spatialCellSize: CGFloat = 512
+    private var spatialGrid: [Int64: [Int]] = [:]
+    private var seenCardGeneration: [UInt64] = []
+    private var spatialQueryGeneration: UInt64 = 0
 
     // Gesture state
     private var panGesture: UIPanGestureRecognizer!
@@ -220,6 +227,7 @@ final class PinterestSpatialUIView: UIView, UIGestureRecognizerDelegate {
             self.cards = cards
             self.firstCardID = nextFirstID
             self.lastLayoutRevision = layoutRevision
+            rebuildSpatialGrid()
             if wasReset && bounds.width > 40 && bounds.height > 40 {
                 stopAnimationLoop()
                 let initialScale: CGFloat = bounds.width < 520 ? 0.68 : 0.88
@@ -409,6 +417,64 @@ final class PinterestSpatialUIView: UIView, UIGestureRecognizerDelegate {
 
     // MARK: - Viewport Culling & Recycled Tile Sync
 
+    private static func spatialCellKey(cx: Int, cy: Int) -> Int64 {
+        (Int64(cx) << 32) ^ Int64(UInt32(bitPattern: Int32(cy)))
+    }
+
+    private func rebuildSpatialGrid() {
+        spatialGrid.removeAll(keepingCapacity: true)
+        seenCardGeneration = Array(repeating: 0, count: cards.count)
+        spatialQueryGeneration = 0
+        guard !cards.isEmpty else { return }
+
+        let cellSize = Self.spatialCellSize
+        for (idx, card) in cards.enumerated() {
+            let minX = Int(floor(card.frame.minX / cellSize))
+            let maxX = Int(floor(card.frame.maxX / cellSize))
+            let minY = Int(floor(card.frame.minY / cellSize))
+            let maxY = Int(floor(card.frame.maxY / cellSize))
+            for cy in minY...maxY {
+                for cx in minX...maxX {
+                    spatialGrid[Self.spatialCellKey(cx: cx, cy: cy), default: []].append(idx)
+                }
+            }
+        }
+    }
+
+    private func queryVisibleCardIndices(in expandedWorld: CGRect) -> [Int] {
+        guard !cards.isEmpty else { return [] }
+        if seenCardGeneration.count != cards.count {
+            rebuildSpatialGrid()
+        }
+        spatialQueryGeneration &+= 1
+        if spatialQueryGeneration == 0 {
+            seenCardGeneration = Array(repeating: 0, count: cards.count)
+            spatialQueryGeneration = 1
+        }
+        let gen = spatialQueryGeneration
+        let cellSize = Self.spatialCellSize
+        let minX = Int(floor(expandedWorld.minX / cellSize))
+        let maxX = Int(floor(expandedWorld.maxX / cellSize))
+        let minY = Int(floor(expandedWorld.minY / cellSize))
+        let maxY = Int(floor(expandedWorld.maxY / cellSize))
+
+        var visibleIndices: [Int] = []
+        visibleIndices.reserveCapacity(72)
+        for cy in minY...maxY {
+            for cx in minX...maxX {
+                guard let bucket = spatialGrid[Self.spatialCellKey(cx: cx, cy: cy)] else { continue }
+                for idx in bucket where seenCardGeneration[idx] != gen {
+                    seenCardGeneration[idx] = gen
+                    if cards[idx].frame.intersects(expandedWorld) {
+                        visibleIndices.append(idx)
+                    }
+                }
+            }
+        }
+        visibleIndices.sort()
+        return visibleIndices
+    }
+
     private func syncVisibleTiles() {
         guard bounds.width > 10, bounds.height > 10 else { return }
 
@@ -416,15 +482,10 @@ final class PinterestSpatialUIView: UIView, UIGestureRecognizerDelegate {
         let overscanWorld = max(240, 320 / max(0.25, camera.scale))
         let expandedWorld = visibleWorld.insetBy(dx: -overscanWorld, dy: -overscanWorld)
 
-        var visibleSet = Set<String>()
-        var visibleList: [PinterestSpatialCard] = []
-        visibleList.reserveCapacity(72)
-
-        for card in cards {
-            if card.frame.intersects(expandedWorld) {
-                visibleSet.insert(card.id)
-                visibleList.append(card)
-            }
+        let visibleIndices = queryVisibleCardIndices(in: expandedWorld)
+        var visibleSet = Set<String>(minimumCapacity: visibleIndices.count)
+        for idx in visibleIndices {
+            visibleSet.insert(cards[idx].id)
         }
 
         CATransaction.begin()
@@ -435,7 +496,9 @@ final class PinterestSpatialUIView: UIView, UIGestureRecognizerDelegate {
             toRecycle.append(pinID)
             tile.removeFromSuperview()
             tile.prepareForReuse()
-            recycledTiles.append(tile)
+            if recycledTiles.count < Self.maxRecycledTiles {
+                recycledTiles.append(tile)
+            }
         }
         for key in toRecycle {
             activeTiles.removeValue(forKey: key)
@@ -443,7 +506,8 @@ final class PinterestSpatialUIView: UIView, UIGestureRecognizerDelegate {
 
         let cornerRadius = max(6, min(16, 12 * sqrt(camera.scale)))
 
-        for card in visibleList {
+        for idx in visibleIndices {
+            let card = cards[idx]
             let screenOrigin = camera.screenPoint(from: card.frame.origin)
             let screenSize = CGSize(
                 width: card.frame.width * camera.scale,
@@ -583,11 +647,41 @@ private final class PinterestSpatialTileUIView: UIView {
     private let importedLabel = UILabel()
     private let videoIcon = UIImageView()
 
+    private struct BorderPresentationState: Equatable {
+        let inTray: Bool
+        let isDark: Bool
+    }
+
+    private struct BadgePresentationState: Equatable {
+        let inTray: Bool
+        let fastPickMode: Bool
+        let isSmall: Bool
+    }
+
+    private static let checkmarkSmall = UIImage(
+        systemName: "checkmark",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 24 * 0.44, weight: .bold)
+    )
+    private static let checkmarkRegular = UIImage(
+        systemName: "checkmark",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 28 * 0.44, weight: .bold)
+    )
+    private static let plusSmall = UIImage(
+        systemName: "plus",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 24 * 0.46, weight: .bold)
+    )
+    private static let plusRegular = UIImage(
+        systemName: "plus",
+        withConfiguration: UIImage.SymbolConfiguration(pointSize: 28 * 0.46, weight: .bold)
+    )
+
     private var loadedURL: URL?
     private var inFlightURL: URL?
     private var imageLoadTask: Task<Void, Never>?
     private var isDark: Bool = false
     private var accentColor: UIColor = UIColor(red: 0.165, green: 0.376, blue: 0.878, alpha: 1)
+    private var lastBorderState: BorderPresentationState?
+    private var lastBadgeState: BadgePresentationState?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -636,8 +730,12 @@ private final class PinterestSpatialTileUIView: UIView {
     }
 
     func applyTheme(isDark: Bool, accent: UIColor) {
-        self.isDark = isDark
-        self.accentColor = accent
+        if self.isDark != isDark || self.accentColor != accent {
+            self.isDark = isDark
+            self.accentColor = accent
+            lastBorderState = nil
+            lastBadgeState = nil
+        }
     }
 
     func prepareForReuse() {
@@ -646,6 +744,8 @@ private final class PinterestSpatialTileUIView: UIView {
         pin = nil
         loadedURL = nil
         inFlightURL = nil
+        lastBorderState = nil
+        lastBadgeState = nil
         imageView.image = nil
         imageView.alpha = 0
     }
@@ -678,12 +778,16 @@ private final class PinterestSpatialTileUIView: UIView {
         layer.cornerRadius = cornerRadius
         imageView.frame = bounds
 
-        if inTray {
-            layer.borderColor = accentColor.cgColor
-            layer.borderWidth = 2.2
-        } else {
-            layer.borderColor = (isDark ? UIColor.white.withAlphaComponent(0.09) : UIColor.black.withAlphaComponent(0.06)).cgColor
-            layer.borderWidth = 0.6
+        let borderState = BorderPresentationState(inTray: inTray, isDark: isDark)
+        if lastBorderState != borderState {
+            lastBorderState = borderState
+            if inTray {
+                layer.borderColor = accentColor.cgColor
+                layer.borderWidth = 2.2
+            } else {
+                layer.borderColor = (isDark ? UIColor.white.withAlphaComponent(0.09) : UIColor.black.withAlphaComponent(0.06)).cgColor
+                layer.borderWidth = 0.6
+            }
         }
 
         // Browse mode stays completely clean (no '+' on images; only already-in-tray cards show '✓').
@@ -691,28 +795,27 @@ private final class PinterestSpatialTileUIView: UIView {
         let showBadge = bounds.width >= 68 && bounds.height >= 68 && (inTray || fastPickMode)
         cartBadge.isHidden = !showBadge
         if showBadge {
-            let dim: CGFloat = bounds.width < 115 ? 24 : 28
-            let inset: CGFloat = bounds.width < 115 ? 6 : 8
+            let isSmall = bounds.width < 115
+            let dim: CGFloat = isSmall ? 24 : 28
+            let inset: CGFloat = isSmall ? 6 : 8
             cartBadge.frame = CGRect(x: bounds.width - dim - inset, y: inset, width: dim, height: dim)
             cartBadge.layer.cornerRadius = dim * 0.5
             cartIcon.frame = cartBadge.bounds
 
-            if inTray {
-                cartBadge.backgroundColor = accentColor
-                cartBadge.layer.borderColor = UIColor.white.withAlphaComponent(0.45).cgColor
-                cartBadge.layer.borderWidth = 1.0
-                cartIcon.image = UIImage(
-                    systemName: "checkmark",
-                    withConfiguration: UIImage.SymbolConfiguration(pointSize: dim * 0.44, weight: .bold)
-                )
-            } else {
-                cartBadge.backgroundColor = UIColor.black.withAlphaComponent(fastPickMode ? 0.56 : 0.46)
-                cartBadge.layer.borderColor = UIColor.white.withAlphaComponent(0.32).cgColor
-                cartBadge.layer.borderWidth = 0.75
-                cartIcon.image = UIImage(
-                    systemName: "plus",
-                    withConfiguration: UIImage.SymbolConfiguration(pointSize: dim * 0.46, weight: .bold)
-                )
+            let badgeState = BadgePresentationState(inTray: inTray, fastPickMode: fastPickMode, isSmall: isSmall)
+            if lastBadgeState != badgeState {
+                lastBadgeState = badgeState
+                if inTray {
+                    cartBadge.backgroundColor = accentColor
+                    cartBadge.layer.borderColor = UIColor.white.withAlphaComponent(0.45).cgColor
+                    cartBadge.layer.borderWidth = 1.0
+                    cartIcon.image = isSmall ? Self.checkmarkSmall : Self.checkmarkRegular
+                } else {
+                    cartBadge.backgroundColor = UIColor.black.withAlphaComponent(fastPickMode ? 0.56 : 0.46)
+                    cartBadge.layer.borderColor = UIColor.white.withAlphaComponent(0.32).cgColor
+                    cartBadge.layer.borderWidth = 0.75
+                    cartIcon.image = isSmall ? Self.plusSmall : Self.plusRegular
+                }
             }
         }
 

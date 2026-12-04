@@ -61,34 +61,116 @@ struct MobileCompactIndexGalleryView: View {
     /// Reorder mode: row frames in the list's coordinate space and the active drag.
     @State private var cellFrames: [UUID: CGRect] = [:]
     @State private var reorderDrag: (draggedID: UUID, targetID: UUID?, zone: AssetReorderZone?)?
+    @State private var partitionCache = CompactIndexPartitionCache()
+
+    /// Single-pass cached partition so SwiftUI body passes never run 5x `.filter`,
+    /// copy `Array(items.enumerated())`, or rebuild Bento rows when the asset list is unchanged.
+    @MainActor
+    private final class CompactIndexPartitionCache {
+        struct Partition {
+            let documentCount: Int
+            let mediaCount: Int
+            let items: [AssetRecord]
+            let indexByID: [UUID: Int]
+            let bentoRows: [CompactBentoRow]
+        }
+
+        private struct CacheKey: Equatable {
+            let mutationVersion: UInt64
+            let pointer: UInt
+            let count: Int
+            let firstID: UUID?
+            let midID: UUID?
+            let lastID: UUID?
+            let category: QuickCategoryFilter
+            let columns: Int
+        }
+
+        private var lastKey: CacheKey?
+        private var cached: Partition?
+
+        func partition(
+            displayedAssets: [AssetRecord],
+            mutationVersion: UInt64,
+            category: QuickCategoryFilter,
+            columns: Int
+        ) -> Partition {
+            let ptr: UInt = displayedAssets.withUnsafeBufferPointer { buf in
+                buf.baseAddress.map { UInt(bitPattern: $0) } ?? 0
+            }
+            let key = CacheKey(
+                mutationVersion: mutationVersion,
+                pointer: ptr,
+                count: displayedAssets.count,
+                firstID: displayedAssets.first?.id,
+                midID: displayedAssets.isEmpty ? nil : displayedAssets[displayedAssets.count / 2].id,
+                lastID: displayedAssets.last?.id,
+                category: category,
+                columns: columns
+            )
+            if let cached, lastKey == key {
+                return cached
+            }
+
+            var docCount = 0
+            var filtered: [AssetRecord] = []
+            if category != .all {
+                filtered.reserveCapacity(displayedAssets.count)
+            }
+            for asset in displayedAssets {
+                let isDoc = asset.mediaKind == .document
+                if isDoc { docCount += 1 }
+                switch category {
+                case .all:
+                    break
+                case .documents:
+                    if isDoc { filtered.append(asset) }
+                case .media:
+                    if !isDoc { filtered.append(asset) }
+                }
+            }
+            let items = category == .all ? displayedAssets : filtered
+            var indexByID: [UUID: Int] = Dictionary(minimumCapacity: items.count)
+            for (idx, item) in items.enumerated() where indexByID[item.id] == nil {
+                indexByID[item.id] = idx
+            }
+
+            let bentoRows: [CompactBentoRow]
+            if columns == 2 {
+                var rows: [CompactBentoRow] = []
+                rows.reserveCapacity((items.count + 1) / 2)
+                var index = 0
+                while index < items.count {
+                    if index + 1 < items.count {
+                        rows.append(.pair(items[index], items[index + 1]))
+                        index += 2
+                    } else {
+                        rows.append(.single(items[index]))
+                        index += 1
+                    }
+                }
+                bentoRows = rows
+            } else {
+                bentoRows = []
+            }
+
+            let result = Partition(
+                documentCount: docCount,
+                mediaCount: displayedAssets.count - docCount,
+                items: items,
+                indexByID: indexByID,
+                bentoRows: bentoRows
+            )
+            lastKey = key
+            cached = result
+            return result
+        }
+    }
 
     private func isAssetSelected(_ item: AssetRecord) -> Bool {
         store.isMultiSelectMode
             ? store.selectedAssetIDs.contains(item.id)
             : (store.selectedAssetID == item.id || store.highlightedAssetID == item.id)
-    }
-
-    private var documentCount: Int {
-        displayedAssets.filter { $0.mediaKind == .document }.count
-    }
-
-    private var mediaCount: Int {
-        displayedAssets.count - documentCount
-    }
-
-    private var shouldShowCategoryPills: Bool {
-        (documentCount > 0 && mediaCount > 0) || quickCategory != .all
-    }
-
-    private var filteredItems: [AssetRecord] {
-        switch quickCategory {
-        case .all:
-            return displayedAssets
-        case .documents:
-            return displayedAssets.filter { $0.mediaKind == .document }
-        case .media:
-            return displayedAssets.filter { $0.mediaKind != .document }
-        }
     }
 
     private func resolvedColumnCount(for width: CGFloat) -> Int {
@@ -101,30 +183,16 @@ struct MobileCompactIndexGalleryView: View {
         return 2
     }
 
-    /// Pairs items strictly 2-by-2 in 2-column mode and NEVER splits `.pair` into `.single`.
-    private func buildRows(items: [AssetRecord], columns: Int) -> [CompactBentoRow] {
-        guard columns == 2 else {
-            return items.map { .single($0) }
-        }
-        var rows: [CompactBentoRow] = []
-        rows.reserveCapacity((items.count + 1) / 2)
-        var index = 0
-        while index < items.count {
-            if index + 1 < items.count {
-                rows.append(.pair(items[index], items[index + 1]))
-                index += 2
-            } else {
-                rows.append(.single(items[index]))
-                index += 1
-            }
-        }
-        return rows
-    }
-
     var body: some View {
         GeometryReader { proxy in
             let columns = resolvedColumnCount(for: proxy.size.width)
-            let items = filteredItems
+            let partition = partitionCache.partition(
+                displayedAssets: displayedAssets,
+                mutationVersion: store.assetsMutationVersion,
+                category: quickCategory,
+                columns: columns
+            )
+            let items = partition.items
             let horizontalPad: CGFloat = isCompact ? 12 : 18
             let tableShape = RoundedRectangle(cornerRadius: MobileTheme.Radius.cardOuter, style: .continuous)
 
@@ -137,7 +205,12 @@ struct MobileCompactIndexGalleryView: View {
                         compactSyncBanner(fraction: fraction)
                     }
 
-                    studioSubToolbar(columns: columns, canToggleBento: !isCompact && proxy.size.width >= 620)
+                    studioSubToolbar(
+                        columns: columns,
+                        canToggleBento: !isCompact && proxy.size.width >= 620,
+                        documentCount: partition.documentCount,
+                        mediaCount: partition.mediaCount
+                    )
 
                     if isReorderModeActive(items) {
                         GalleryReorderModeBanner {
@@ -163,7 +236,8 @@ struct MobileCompactIndexGalleryView: View {
                         // 1-Column Mode: Sleek Unified Hairline Tracklist Table with Smart Divider Suppression
                         let dividerLeading: CGFloat = store.isMultiSelectMode ? 88 : 60
                         LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(items.enumerated()), id: \.element.id) { idx, item in
+                            ForEach(items) { item in
+                                let idx = partition.indexByID[item.id] ?? 0
                                 CompactItemCellView(
                                     store: store,
                                     asset: item,
@@ -182,7 +256,15 @@ struct MobileCompactIndexGalleryView: View {
                                     onRequestPermanentDelete: onRequestPermanentDelete,
                                     isReorderMode: isReorderModeActive(items),
                                     isBeingDragged: reorderDrag?.draggedID == item.id,
-                                    onReorderDrag: { phase in handleReorder(phase, assetID: item.id, items: items, columns: columns) }
+                                    onReorderDrag: { phase in
+                                        handleReorder(
+                                            phase,
+                                            assetID: item.id,
+                                            items: items,
+                                            indexByID: partition.indexByID,
+                                            columns: columns
+                                        )
+                                    }
                                 )
 
                                 if idx < items.count - 1 {
@@ -210,9 +292,8 @@ struct MobileCompactIndexGalleryView: View {
                         )
                     } else {
                         // 2-Column Mode on iPad: Tight 8pt Non-Splitting Bento Grid
-                        let bentoRows = buildRows(items: items, columns: 2)
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(bentoRows) { row in
+                            ForEach(partition.bentoRows) { row in
                                 switch row {
                                 case .pair(let left, let right):
                                     HStack(alignment: .center, spacing: 8) {
@@ -234,7 +315,15 @@ struct MobileCompactIndexGalleryView: View {
                                             onRequestPermanentDelete: onRequestPermanentDelete,
                                             isReorderMode: isReorderModeActive(items),
                                             isBeingDragged: reorderDrag?.draggedID == left.id,
-                                            onReorderDrag: { phase in handleReorder(phase, assetID: left.id, items: items, columns: columns) }
+                                            onReorderDrag: { phase in
+                                                handleReorder(
+                                                    phase,
+                                                    assetID: left.id,
+                                                    items: items,
+                                                    indexByID: partition.indexByID,
+                                                    columns: columns
+                                                )
+                                            }
                                         )
                                         .frame(maxWidth: .infinity)
 
@@ -256,7 +345,15 @@ struct MobileCompactIndexGalleryView: View {
                                             onRequestPermanentDelete: onRequestPermanentDelete,
                                             isReorderMode: isReorderModeActive(items),
                                             isBeingDragged: reorderDrag?.draggedID == right.id,
-                                            onReorderDrag: { phase in handleReorder(phase, assetID: right.id, items: items, columns: columns) }
+                                            onReorderDrag: { phase in
+                                                handleReorder(
+                                                    phase,
+                                                    assetID: right.id,
+                                                    items: items,
+                                                    indexByID: partition.indexByID,
+                                                    columns: columns
+                                                )
+                                            }
                                         )
                                         .frame(maxWidth: .infinity)
                                     }
@@ -281,7 +378,15 @@ struct MobileCompactIndexGalleryView: View {
                                             onRequestPermanentDelete: onRequestPermanentDelete,
                                             isReorderMode: isReorderModeActive(items),
                                             isBeingDragged: reorderDrag?.draggedID == lone.id,
-                                            onReorderDrag: { phase in handleReorder(phase, assetID: lone.id, items: items, columns: columns) }
+                                            onReorderDrag: { phase in
+                                                handleReorder(
+                                                    phase,
+                                                    assetID: lone.id,
+                                                    items: items,
+                                                    indexByID: partition.indexByID,
+                                                    columns: columns
+                                                )
+                                            }
                                         )
                                         .frame(maxWidth: .infinity)
 
@@ -365,6 +470,7 @@ struct MobileCompactIndexGalleryView: View {
         _ phase: GalleryCardView.ReorderHandlePhase,
         assetID: UUID,
         items: [AssetRecord],
+        indexByID: [UUID: Int],
         columns: Int
     ) {
         switch phase {
@@ -385,9 +491,8 @@ struct MobileCompactIndexGalleryView: View {
                 reorderDrag = drag
                 return
             }
-            let ids = items.map(\.id)
-            let sourceIndex = ids.firstIndex(of: drag.draggedID) ?? -1
-            let targetIndex = ids.firstIndex(of: targetID) ?? -1
+            let sourceIndex = indexByID[drag.draggedID] ?? -1
+            let targetIndex = indexByID[targetID] ?? -1
             let zone = columns == 1
                 ? CustomAssetOrderEngine.resolveReorderZone(
                     point: CGPoint(x: point.y, y: point.x),
@@ -425,8 +530,14 @@ struct MobileCompactIndexGalleryView: View {
 
     // MARK: - Minimal Sub-Toolbar
 
-    private func studioSubToolbar(columns: Int, canToggleBento: Bool) -> some View {
-        HStack(spacing: 8) {
+    private func studioSubToolbar(
+        columns: Int,
+        canToggleBento: Bool,
+        documentCount: Int,
+        mediaCount: Int
+    ) -> some View {
+        let shouldShowCategoryPills = (documentCount > 0 && mediaCount > 0) || quickCategory != .all
+        return HStack(spacing: 8) {
             if shouldShowCategoryPills {
                 HStack(spacing: 2) {
                     categoryPill(.all, count: displayedAssets.count)
@@ -865,7 +976,7 @@ private struct CompactItemCellView: View {
                 compactCardContextMenu
             }
         }
-        .task(id: "\(primaryAsset.id.uuidString)-\(store.thumbnails.revision)") {
+        .task(id: "\(primaryAsset.id.uuidString)-\(store.thumbnails.observableRevision(for: primaryAsset.id))") {
             if primaryAsset.mediaKind == .audio { return }
             if primaryAsset.mediaKind == .document {
                 let ext = (primaryAsset.fileName as NSString).pathExtension.lowercased()

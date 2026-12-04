@@ -89,7 +89,9 @@ struct MobileVisualVersionCompareView: View {
     }
 
     private var resolvedPairTaskID: String {
-        "\(baseAsset?.id.uuidString ?? "none"):\(targetAsset?.id.uuidString ?? "none"):\(store.thumbnails.revision)"
+        let baseRev = baseAsset.map { store.thumbnails.observableRevision(for: $0.id) } ?? 0
+        let targetRev = targetAsset.map { store.thumbnails.observableRevision(for: $0.id) } ?? 0
+        return "\(baseAsset?.id.uuidString ?? "none"):\(baseRev):\(targetAsset?.id.uuidString ?? "none"):\(targetRev)"
     }
 
     private func versionNumber(for asset: AssetRecord) -> Int {

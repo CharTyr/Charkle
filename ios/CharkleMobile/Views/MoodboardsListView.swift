@@ -249,7 +249,7 @@ private struct BoardPreviewImageCell: View {
                 }
             }
             .clipped()
-            .task(id: "\(assetID.uuidString)-\(thumbnails.revision)") {
+            .task(id: "\(assetID.uuidString)-\(thumbnails.observableRevision(for: assetID))") {
                 if let hit = thumbnails.cachedImage(for: assetID, tier: .grid520) {
                     image = hit
                     return

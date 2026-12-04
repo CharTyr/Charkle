@@ -1940,7 +1940,7 @@ private struct FilmstripThumbCell: View {
                 }
             }
             .clipped()
-            .task(id: "\(asset.id.uuidString)-\(thumbnails.revision)") {
+            .task(id: "\(asset.id.uuidString)-\(thumbnails.observableRevision(for: asset.id))") {
                 if thumbnails.cachedImage(for: asset.id, tier: .grid520) != nil {
                     return
                 }
@@ -2043,7 +2043,7 @@ private struct AssetStageContentView: View {
         .onChange(of: isActivePage && visualComparePair != nil) { _, comparing in
             onBlockPagingChanged(comparing)
         }
-        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
+        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.observableRevision(for: asset.id))") {
             // Fast path: load lightweight preview1400 (or grid520 fallback) for immediate display
             if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
                 image = cachedOrig
@@ -2053,7 +2053,7 @@ private struct AssetStageContentView: View {
                 image = grid
             }
         }
-        .task(id: "\(asset.id.uuidString)-active-\(isActivePage)-\(store.thumbnails.revision)") {
+        .task(id: "\(asset.id.uuidString)-active-\(isActivePage)-\(store.thumbnails.observableRevision(for: asset.id))") {
             guard isActivePage else { return }
             if asset.mediaKind == .image || asset.mediaKind == .designFile {
                 if let cachedOrig = store.thumbnails.cachedOriginalImage(for: asset.id) {
@@ -5669,7 +5669,7 @@ private struct DetailInspectorPanel: View {
     private var resolvedInspectorPreviewImage: UIImage? {
         if let loaded = inspectorPreviewImage,
            loaded.assetID == asset.id,
-           loaded.revision == store.thumbnails.revision {
+           loaded.revision == store.thumbnails.observableRevision(for: asset.id) {
             return loaded.image
         }
         return store.thumbnails.cachedImage(for: asset.id, tier: .preview1400)
@@ -5758,9 +5758,9 @@ private struct DetailInspectorPanel: View {
                     store.setInspectorPreviewHeight(height + step)
                 }
         }
-        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
+        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.observableRevision(for: asset.id))") {
             let assetID = asset.id
-            let revision = store.thumbnails.revision
+            let revision = store.thumbnails.observableRevision(for: assetID)
             let loaded = await store.thumbnails.loadImage(for: assetID, tier: .preview1400)
             guard !Task.isCancelled, let loaded, asset.id == assetID else { return }
             inspectorPreviewImage = (assetID, revision, loaded)
@@ -6090,7 +6090,7 @@ private struct DetailInspectorPanel: View {
     private var folderName: String {
         guard let fid = asset.folderID else { return "收件箱" }
         return FolderHierarchyNode.breadcrumbPath(for: fid, in: store.folderTree)
-            ?? store.folders.first(where: { $0.id == fid })?.name
+            ?? store.folder(byID: fid)?.name
             ?? "文件夹"
     }
 

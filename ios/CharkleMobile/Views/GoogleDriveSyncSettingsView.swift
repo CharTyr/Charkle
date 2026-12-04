@@ -240,8 +240,14 @@ struct GoogleDriveSyncSettingsView: View {
                 }
             }
         }
-        .onAppear { populateFromStore() }
+        .onAppear {
+            populateFromStore()
+            Task { await store.loadSyncAndStorageState() }
+        }
         .onChange(of: store.syncConfig) { _, _ in populateFromStore() }
+        .onChange(of: store.cacheStats.budgetBytes) { _, bytes in
+            cacheBudgetGB = max(1.0, min(16.0, Double(bytes) / 1_073_741_824.0))
+        }
         .fileImporter(
             isPresented: $isCredentialImporterPresented,
             allowedContentTypes: [.json, .propertyList, .xml],

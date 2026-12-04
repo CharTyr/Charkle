@@ -153,7 +153,7 @@ struct MobileVideoPlaybackReliabilityTests {
         #expect(ext.contains("个离线保留项未改动"))
         #expect(ext.contains("report.skippedPinnedCount > 0"))
         // Hydrated records also refresh the global representatives used by custom order.
-        #expect(store.contains("if let idx = allActiveRepresentatives.firstIndex(where: { $0.id == updated.id }) {"))
+        #expect(store.contains("if let idx = activeRepIndex(for: updated.id), allActiveRepresentatives.indices.contains(idx) {\n            allActiveRepresentatives[idx] = updated"))
         #expect(store.contains("await refreshVideoCacheState()"))
 
         #expect(masonry.contains("struct MobileBookmarkVideoCacheMenuItems"))

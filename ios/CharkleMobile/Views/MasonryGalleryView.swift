@@ -65,6 +65,7 @@ private struct VirtualizedMasonrySnapshot {
     let contentHeight: CGFloat
     let items: [VirtualizedMasonryItem]
     let rectByID: [UUID: CGRect]
+    let indexByID: [UUID: Int]
     private let prefixMaxY: [CGFloat]
 
     static func build(
@@ -83,6 +84,7 @@ private struct VirtualizedMasonrySnapshot {
         var items: [VirtualizedMasonryItem] = []
         items.reserveCapacity(assets.count)
         var rectByID: [UUID: CGRect] = Dictionary(minimumCapacity: assets.count)
+        var indexByID: [UUID: Int] = Dictionary(minimumCapacity: assets.count)
         var prefixMaxY: [CGFloat] = []
         prefixMaxY.reserveCapacity(assets.count)
         var runningMaxY: CGFloat = 0
@@ -103,6 +105,7 @@ private struct VirtualizedMasonrySnapshot {
             let rect = CGRect(x: x, y: y, width: colWidth, height: cardHeight)
             items.append(VirtualizedMasonryItem(id: asset.id, index: idx, rect: rect))
             rectByID[asset.id] = rect
+            indexByID[asset.id] = idx
             if rect.maxY > runningMaxY {
                 runningMaxY = rect.maxY
             }
@@ -117,6 +120,7 @@ private struct VirtualizedMasonrySnapshot {
             contentHeight: totalHeight,
             items: items,
             rectByID: rectByID,
+            indexByID: indexByID,
             prefixMaxY: prefixMaxY
         )
     }
@@ -1053,9 +1057,8 @@ struct MasonryGalleryView: View {
         session.contentPoint = point
         if let targetID = snapshot.closestAssetID(to: point), targetID != session.draggedID,
            let rect = snapshot.rectByID[targetID] {
-            let ids = displayedAssets.map(\.id)
-            let sourceIndex = ids.firstIndex(of: session.draggedID) ?? -1
-            let targetIndex = ids.firstIndex(of: targetID) ?? -1
+            let sourceIndex = snapshot.indexByID[session.draggedID] ?? -1
+            let targetIndex = snapshot.indexByID[targetID] ?? -1
             // One column stacks cards vertically: judge before / after along Y.
             let zone = snapshot.colCount == 1
                 ? CustomAssetOrderEngine.resolveReorderZone(
@@ -2614,7 +2617,7 @@ struct MasonryGalleryView: View {
                         preDragSelection = store.selectedAssetIDs
                         dragAddsSelection = !store.selectedAssetIDs.contains(startID)
                         lastSweptAssetID = startID
-                        applyRangeSelection(from: startID, to: startID)
+                        applyRangeSelection(from: startID, to: startID, snapshot: snapshot)
                         MobileHaptics.light()
                     } else {
                         dragDecision = .scroll
@@ -2628,7 +2631,7 @@ struct MasonryGalleryView: View {
                 }
                 if hitID != lastSweptAssetID {
                     lastSweptAssetID = hitID
-                    applyRangeSelection(from: anchorID, to: hitID)
+                    applyRangeSelection(from: anchorID, to: hitID, snapshot: snapshot)
                     MobileHaptics.light()
                 }
             }
@@ -2640,9 +2643,9 @@ struct MasonryGalleryView: View {
             }
     }
 
-    private func applyRangeSelection(from startID: UUID, to endID: UUID) {
-        guard let startIdx = displayedAssets.firstIndex(where: { $0.id == startID }),
-              let endIdx = displayedAssets.firstIndex(where: { $0.id == endID }) else {
+    private func applyRangeSelection(from startID: UUID, to endID: UUID, snapshot: VirtualizedMasonrySnapshot) {
+        guard let startIdx = snapshot.indexByID[startID] ?? displayedAssets.firstIndex(where: { $0.id == startID }),
+              let endIdx = snapshot.indexByID[endID] ?? displayedAssets.firstIndex(where: { $0.id == endID }) else {
             return
         }
         let lower = min(startIdx, endIdx)
@@ -3209,7 +3212,7 @@ struct GalleryCardView: View {
         } isTargeted: { targeted in
             isDropTargeted = targeted
         }
-        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.revision)") {
+        .task(id: "\(asset.id.uuidString)-\(store.thumbnails.observableRevision(for: asset.id))") {
             if store.thumbnails.cachedImage(for: asset.id, tier: .grid520) != nil {
                 return
             }
