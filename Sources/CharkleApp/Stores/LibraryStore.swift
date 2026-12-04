@@ -1741,7 +1741,11 @@ public final class LibraryStore {
     }
 
     @discardableResult
-    public func copyAssetsToPasteboard(_ ids: [UUID], preferStackPrimary: Bool = true) async -> PasteboardCopyResult {
+    public func copyAssetsToPasteboard(
+        _ ids: [UUID],
+        preferStackPrimary: Bool = true,
+        extraPayloads: [(NSPasteboard.PasteboardType, Data)] = []
+    ) async -> PasteboardCopyResult {
         guard !ids.isEmpty else { return PasteboardCopyResult(copied: 0, failed: 0, cancelled: false) }
         let resolvedIDs = preferStackPrimary ? deduplicatedPrimaryAssetIDs(for: ids) : ids
         let (requestID, changeCount, task) = startPasteboardPreparation(for: resolvedIDs, source: .copy)
@@ -1752,19 +1756,31 @@ public final class LibraryStore {
         }
         let resolution = prepared.resolution
         let result = PasteboardCopyResult(copied: resolution.resolved.count, failed: resolution.failed, cancelled: false)
-        guard result.copied > 0 else { return result }
-        writeFilesToGeneralPasteboard(prepared)
-        copiedAssetIDs = resolution.resolved.map(\.id)
-        cutAssetIDs.removeAll()
+        if result.copied > 0 {
+            writeFilesToGeneralPasteboard(prepared, extraPayloads: extraPayloads)
+            copiedAssetIDs = resolution.resolved.map(\.id)
+            cutAssetIDs.removeAll()
+        } else if !extraPayloads.isEmpty {
+            // Even if cloud-only originals couldn't download, still write the Moodboard fragment so in-board paste works.
+            writeExtraPayloadsOnlyToGeneralPasteboard(extraPayloads)
+        }
         return result
     }
 
     @discardableResult
-    func copyAssetsWithFeedback(_ ids: [UUID], preferStackPrimary: Bool = true) async -> Int {
-        let result = await copyAssetsToPasteboard(ids, preferStackPrimary: preferStackPrimary)
+    func copyAssetsWithFeedback(
+        _ ids: [UUID],
+        preferStackPrimary: Bool = true,
+        extraPayloads: [(NSPasteboard.PasteboardType, Data)] = []
+    ) async -> Int {
+        let result = await copyAssetsToPasteboard(ids, preferStackPrimary: preferStackPrimary, extraPayloads: extraPayloads)
         guard !result.cancelled else { return 0 }
         if result.copied == 0, result.failed > 0 {
-            coordinator?.showToast("原文件下载失败，没有拷贝任何素材", icon: "exclamationmark.triangle", tone: .warning)
+            if !extraPayloads.isEmpty {
+                coordinator?.showToast("已拷贝画布元素（原文件暂未下载）", icon: "doc.on.doc")
+            } else {
+                coordinator?.showToast("原文件下载失败，没有拷贝任何素材", icon: "exclamationmark.triangle", tone: .warning)
+            }
         } else if result.failed > 0 {
             coordinator?.showToast(
                 "已拷贝 \(result.copied) 项素材到剪贴板；\(result.failed) 项原文件下载失败，未拷贝",
@@ -1836,14 +1852,19 @@ public final class LibraryStore {
     }
 
     @discardableResult
-    public func cutAssets(_ ids: [UUID]) async -> Int {
+    public func cutAssets(
+        _ ids: [UUID],
+        extraPayloads: [(NSPasteboard.PasteboardType, Data)] = []
+    ) async -> Int {
         guard !ids.isEmpty else { return 0 }
         let (requestID, changeCount, task) = startPasteboardPreparation(for: ids, source: .cut)
         guard let prepared = await finishPasteboardPreparation(requestID, task: task),
               requestID == pasteboardPreparationID, !Task.isCancelled,
               NSPasteboard.general.changeCount == changeCount else { return 0 }
         if !prepared.resolution.resolved.isEmpty {
-            writeFilesToGeneralPasteboard(prepared)
+            writeFilesToGeneralPasteboard(prepared, extraPayloads: extraPayloads)
+        } else if !extraPayloads.isEmpty {
+            writeExtraPayloadsOnlyToGeneralPasteboard(extraPayloads)
         }
         cutAssetIDs = Set(ids)
         copiedAssetIDs.removeAll()
@@ -1981,23 +2002,42 @@ public final class LibraryStore {
         return (urls, cachedIDs)
     }
 
-    private func writeFilesToGeneralPasteboard(_ prepared: PreparedPasteboardFiles) {
+    private func writeExtraPayloadsOnlyToGeneralPasteboard(_ extraPayloads: [(NSPasteboard.PasteboardType, Data)]) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        for (type, data) in extraPayloads {
+            item.setData(data, forType: type)
+        }
+        pb.writeObjects([item])
+        lastInternalPasteboardChangeCount = pb.changeCount
+    }
+
+    private func writeFilesToGeneralPasteboard(
+        _ prepared: PreparedPasteboardFiles,
+        extraPayloads: [(NSPasteboard.PasteboardType, Data)] = []
+    ) {
         let urls = prepared.resolution.resolved.map(\.url)
         let pb = NSPasteboard.general
         pb.clearContents()
-        if urls.count == 1, let single = urls.first {
-            // Keep fileURL and image pixels on a SINGLE NSPasteboardItem so apps that read
-            // pasteboardItems (such as PureRef) never paste duplicate copies of one image,
-            // while chat/document apps that read TIFF/PNG data still paste cleanly.
+        var items: [NSPasteboardItem] = []
+        items.reserveCapacity(urls.count)
+        for (idx, url) in urls.enumerated() {
             let item = NSPasteboardItem()
-            item.setString(single.absoluteString, forType: .fileURL)
-            if let preparedImage = prepared.image {
-                item.setData(preparedImage.data, forType: preparedImage.isPNG ? .png : .tiff)
+            item.setString(url.absoluteString, forType: .fileURL)
+            if idx == 0 {
+                // Keep fileURL, image pixels, and optional Moodboard fragment atomically on the first item
+                // so external apps paste exact file counts while Moodboard restores full node transforms.
+                if urls.count == 1, let preparedImage = prepared.image {
+                    item.setData(preparedImage.data, forType: preparedImage.isPNG ? .png : .tiff)
+                }
+                for (type, data) in extraPayloads {
+                    item.setData(data, forType: type)
+                }
             }
-            pb.writeObjects([item])
-        } else {
-            pb.writeObjects(urls.map { $0 as NSURL })
+            items.append(item)
         }
+        pb.writeObjects(items)
         let changeCount = pb.changeCount
         lastInternalPasteboardChangeCount = changeCount
         pasteboardLeaseMonitor?.cancel()

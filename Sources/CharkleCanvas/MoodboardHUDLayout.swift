@@ -18,6 +18,11 @@ public nonisolated enum MoodboardHUDMetrics {
     public static let zoomPillFullWidth: CGFloat = 152
     public static let zoomPillCompactWidth: CGFloat = 132
 
+    // Contextual selection bar budgets
+    public static let selectionBarDefaultWidth: CGFloat = 360
+    public static let connectorBarFullWidth: CGFloat = 508
+    public static let connectorBarCompactWidth: CGFloat = 316
+
     // Top palette header strip budgets
     public static let paletteLabelWidth: CGFloat = 78
     public static let paletteChipWidth: CGFloat = 88
@@ -94,6 +99,7 @@ public nonisolated struct MoodboardHUDLayout: Equatable, Sendable {
     public var topTrailingClearance: CGFloat
     public var showsFloatingToolOptionsBar: Bool
     public var showsSelectionBar: Bool
+    public var showsCompactConnectorBar: Bool
     public var rows: [[MoodboardHUDSlot]]
     public var intervals: [MoodboardHUDSlot: ClosedRange<CGFloat>]
 
@@ -242,13 +248,23 @@ public nonisolated struct MoodboardHUDLayout: Equatable, Sendable {
             rows.append([.dock, .zoomPill])
         }
 
+        var showsCompactConnectorBar = false
         if showsFloatingToolOptionsBar {
             let barW = min(usable, activeToolOptions == .pen ? 280 : 210)
             let start = max(margin, (width - barW) * 0.5)
             intervals[.toolOptionsBar] = start...(start + barW)
             rows.append([.toolOptionsBar])
         } else if showsSelectionBar {
-            let barW = min(usable, 360)
+            let targetW: CGFloat
+            if effectiveSelection == .connector {
+                showsCompactConnectorBar = usable < MoodboardHUDMetrics.connectorBarFullWidth
+                targetW = showsCompactConnectorBar
+                    ? MoodboardHUDMetrics.connectorBarCompactWidth
+                    : MoodboardHUDMetrics.connectorBarFullWidth
+            } else {
+                targetW = MoodboardHUDMetrics.selectionBarDefaultWidth
+            }
+            let barW = min(usable, targetW)
             let start = max(margin, (width - barW) * 0.5)
             intervals[.selectionBar] = start...(start + barW)
             rows.append([.selectionBar])
@@ -266,6 +282,7 @@ public nonisolated struct MoodboardHUDLayout: Equatable, Sendable {
             topTrailingClearance: topTrailing,
             showsFloatingToolOptionsBar: showsFloatingToolOptionsBar,
             showsSelectionBar: showsSelectionBar,
+            showsCompactConnectorBar: showsCompactConnectorBar,
             rows: rows,
             intervals: intervals
         )

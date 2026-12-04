@@ -21,6 +21,7 @@ public struct MoodboardGeneratorSheet: View {
     @State private var promptText: String = ""
     @State private var scopeFolderIDs: Set<UUID> = []
     @State private var selectedSeedIDs: Set<UUID> = []
+    @State private var selectedSeedOrder: [UUID] = []
     @State private var selectedPaletteHexes: [String] = []
     @State private var colorTolerance: Double = 26.0
     @State private var preferredCount: Int = 10
@@ -138,6 +139,7 @@ public struct MoodboardGeneratorSheet: View {
             case .selection:
                 if !library.selectedAssetIDs.isEmpty {
                     let picked = Array(library.selectedAssetIDs.prefix(16))
+                    selectedSeedOrder = picked
                     selectedSeedIDs = Set(picked)
                     if picked.count > 10 {
                         preferredCount = 16
@@ -146,7 +148,9 @@ public struct MoodboardGeneratorSheet: View {
                 }
             case .seedAssets:
                 if !library.selectedAssetIDs.isEmpty {
-                    selectedSeedIDs = Set(library.selectedAssetIDs.prefix(4))
+                    let picked = Array(library.selectedAssetIDs.prefix(4))
+                    selectedSeedOrder = picked
+                    selectedSeedIDs = Set(picked)
                 }
                 showSeedPicker = true
             case .palette:
@@ -156,7 +160,9 @@ public struct MoodboardGeneratorSheet: View {
                 }
             case .prompt:
                 if !library.selectedAssetIDs.isEmpty {
-                    selectedSeedIDs = Set(library.selectedAssetIDs.prefix(4))
+                    let picked = Array(library.selectedAssetIDs.prefix(4))
+                    selectedSeedOrder = picked
+                    selectedSeedIDs = Set(picked)
                     showSeedPicker = true
                 }
             }
@@ -288,7 +294,10 @@ public struct MoodboardGeneratorSheet: View {
                                 .buttonStyle(.plain)
                             }
                             if !selectedSeedIDs.isEmpty {
-                                Button("清空") { selectedSeedIDs.removeAll() }
+                                Button("清空") {
+                                    selectedSeedIDs.removeAll()
+                                    selectedSeedOrder.removeAll()
+                                }
                                     .font(CharkleTheme.text(.caption))
                                     .buttonStyle(.plain)
                                     .foregroundStyle(.secondary)
@@ -323,11 +332,14 @@ public struct MoodboardGeneratorSheet: View {
                                     Button {
                                         if isPicked {
                                             selectedSeedIDs.remove(asset.id)
+                                            selectedSeedOrder.removeAll { $0 == asset.id }
                                         } else {
                                             let cap = max(4, preferredCount)
-                                            if selectedSeedIDs.count >= cap, let first = selectedSeedIDs.first {
-                                                selectedSeedIDs.remove(first)
+                                            while selectedSeedOrder.count >= cap {
+                                                let oldest = selectedSeedOrder.removeFirst()
+                                                selectedSeedIDs.remove(oldest)
                                             }
+                                            selectedSeedOrder.append(asset.id)
                                             selectedSeedIDs.insert(asset.id)
                                         }
                                     } label: {
@@ -674,13 +686,15 @@ public struct MoodboardGeneratorSheet: View {
             uniquingKeysWith: { first, _ in first }
         )
 
+        let visiblePrimaryCount = prop.primaryMatches.filter { !excludedAssetIDs.contains($0.id) }.count
+
         // Curator Art-Direction Summary + Palette + Rejections
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(prop.draftDocument.title)
                     .font(CharkleTheme.text(.headline, weight: .semibold))
                 Spacer()
-                Text("入选 \(prop.primaryMatches.count) 张，候选池 +\(prop.candidatePool.count)")
+                Text("入选 \(visiblePrimaryCount) 张，候选池 +\(prop.candidatePool.count)")
                     .font(CharkleTheme.text(.caption, weight: .medium))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -875,6 +889,7 @@ public struct MoodboardGeneratorSheet: View {
                             Button {
                                 lockedAssetIDs.remove(scored.id)
                                 selectedSeedIDs.remove(scored.id)
+                                selectedSeedOrder.removeAll { $0 == scored.id }
                                 excludedAssetIDs.insert(scored.id)
                             } label: {
                                 Image(systemName: "xmark")
@@ -982,12 +997,19 @@ public struct MoodboardGeneratorSheet: View {
                     if moodboards.proposal == nil {
                         await runCuration(refinement: nil)
                     } else if !excludedAssetIDs.isEmpty, var prop = moodboards.proposal {
+                        // Directly remove excluded nodes even if harness marked seed nodes as locked,
+                        // and prune orphan connectors & primaryMatches so excluded seeds never leak onto the new board.
                         let excludedNodeIDs = Set(prop.draftDocument.nodes.compactMap { node -> UUID? in
                             guard let aid = node.referencedAssetID, excludedAssetIDs.contains(aid) else { return nil }
                             return node.id
                         })
                         if !excludedNodeIDs.isEmpty {
-                            prop.draftDocument = BoardCommands.delete(prop.draftDocument, ids: excludedNodeIDs)
+                            prop.draftDocument.nodes.removeAll { excludedNodeIDs.contains($0.id) }
+                            let remainingIDs = Set(prop.draftDocument.nodes.map(\.id))
+                            prop.draftDocument.connectors.removeAll {
+                                !remainingIDs.contains($0.fromNodeID) || !remainingIDs.contains($0.toNodeID)
+                            }
+                            prop.primaryMatches.removeAll { excludedAssetIDs.contains($0.id) }
                             moodboards.proposal = prop
                         }
                     }
@@ -1015,7 +1037,11 @@ public struct MoodboardGeneratorSheet: View {
                 }
             }
             .buttonStyle(.charkle(.accent, size: .sm))
-            .disabled(moodboards.isGeneratingProposal || (moodboards.proposal != nil && moodboards.proposal?.primaryMatches.isEmpty == true))
+            .disabled(
+                moodboards.isGeneratingProposal
+                    || (moodboards.proposal != nil
+                        && (moodboards.proposal?.primaryMatches.filter { !excludedAssetIDs.contains($0.id) }.isEmpty == true))
+            )
             .keyboardShortcut(.defaultAction)
         }
         .padding(.horizontal, 20)
@@ -1060,6 +1086,11 @@ public struct MoodboardGeneratorSheet: View {
         await moodboards.curateProposal(req)
         guard !Task.isCancelled else { return }
         if let prop = moodboards.proposal {
+            // Clear excluded banner once replacement curation returns a fresh proposal without those excluded assets
+            let remainingInProposal = Set(prop.primaryMatches.map(\.id))
+            if excludedAssetIDs.isDisjoint(with: remainingInProposal) {
+                excludedAssetIDs.removeAll()
+            }
             if boardTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || refinement == nil {
                 boardTitle = prop.draftDocument.title
             }
@@ -1074,8 +1105,10 @@ public struct MoodboardGeneratorSheet: View {
         var ordered: [AssetRecord] = []
         var seen = Set<UUID>()
 
-        // Always prepend pre-selected seeds (even if older than the 18 most recent assets)
-        for id in selectedSeedIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+        // Always prepend pre-selected seeds in stable selection order (even if older than the 18 most recent assets)
+        let orderedSeedIDs = selectedSeedOrder.filter { selectedSeedIDs.contains($0) }
+            + selectedSeedIDs.subtracting(selectedSeedOrder).sorted(by: { $0.uuidString < $1.uuidString })
+        for id in orderedSeedIDs {
             if let asset = library.allAssetsByID[id], !asset.isTrashed, seen.insert(asset.id).inserted {
                 ordered.append(asset)
             }

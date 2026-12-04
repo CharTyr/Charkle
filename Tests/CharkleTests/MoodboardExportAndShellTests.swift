@@ -1,4 +1,5 @@
 import AppKit
+@testable import CharkleApp
 @testable import CharkleCanvas
 @testable import CharkleCore
 import CoreGraphics
@@ -200,5 +201,116 @@ struct MoodboardExportAndShellTests {
         #expect(!generator.contains("Color.orange"))
         #expect(generator.contains("resolvedSeedPickerAssets()"))
         #expect(generator.contains("重新补位"))
+    }
+
+    @Test("PDF export preserves transparent cutout alpha instead of turning transparent pixels black")
+    @MainActor
+    func pdfExportPreservesAlphaNoBlackBoxes() throws {
+        // Create a 200x200 image with alpha=0 outer border and opaque red center square
+        guard let ctx = CGContext(
+            data: nil,
+            width: 200,
+            height: 200,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            Issue.record("Failed to allocate alpha context")
+            return
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: 200, height: 200))
+        ctx.setFillColor(CGColor(red: 0.9, green: 0.2, blue: 0.2, alpha: 1.0))
+        ctx.fill(CGRect(x: 70, y: 70, width: 60, height: 60))
+        let cutoutCG = try #require(ctx.makeImage())
+
+        let assetID = UUID()
+        let asset = AssetRecord(id: assetID, title: "Cutout", fileName: "cutout.png", mediaKind: .image, pixelWidth: 200, pixelHeight: 200)
+        let node = BoardNode(
+            kind: .assetRef(assetID: assetID, crop: nil, weight: 1, autoplayLoop: false),
+            frame: BoardRect(x: 100, y: 100, width: 200, height: 200),
+            zIndex: 1
+        )
+        let doc = MoodboardDocument(title: "透明抠图 PDF", mode: .freeform, nodes: [node])
+        let loader = ThumbnailImageLoader(engine: PlaceholderCharkleEngine())
+        let opts = MoodboardExportOptions(scale: 1.0, includeAnnotations: false, includePaletteStrip: false, darkAppearance: false, background: .light)
+
+        let pdfResult = try #require(MoodboardExporter.renderPDFData(
+            document: doc,
+            assetsByID: [assetID: asset],
+            loader: loader,
+            options: opts,
+            resolveImage: { $0 == assetID ? cutoutCG : nil }
+        ))
+        let pdfDoc = try #require(PDFDocument(data: pdfResult.data))
+        let page = try #require(pdfDoc.page(at: 0))
+        let mediaBounds = page.bounds(for: .mediaBox)
+        let thumb = page.thumbnail(of: mediaBounds.size, for: .mediaBox)
+        let tiffData = try #require(thumb.tiffRepresentation)
+        let rep = try #require(NSBitmapImageRep(data: tiffData))
+
+        // Sample the top-left corner inside the image node rect (where alpha == 0 on the PNG):
+        // in PDF light mode (#F5F5F6), it must blend to light gray (> 0.85), NEVER black (< 0.2)!
+        let layout = MoodboardExporter.computeLayout(document: doc, assetsByID: [assetID: asset], options: opts)
+        let sampleX = Int((layout.padding + 12).rounded())
+        let sampleY = Int((layout.padding + layout.headerHeight + 12).rounded())
+        let sampled = try #require(rep.colorAt(x: sampleX, y: sampleY)?.usingColorSpace(.deviceRGB))
+        #expect(sampled.redComponent > 0.85)
+        #expect(sampled.greenComponent > 0.85)
+        #expect(sampled.blueComponent > 0.85)
+    }
+
+    @Test("MoodboardStore cancels empty note creation without ghost Undo and skips refinement overwrite on concurrent edit")
+    @MainActor
+    func storeCancelEmptyNoteAndRefinementRevisionGuard() async throws {
+        let engine = PlaceholderCharkleEngine()
+        let store = MoodboardStore(engine: engine)
+        let blank = try #require(await store.createBlankBoard(title: "并发保护测试"))
+        _ = await store.openBoard(id: blank.id)
+
+        // 1. Create empty note then cancel it -> Undo stack stays clean
+        var withNote = try #require(store.activeBoard)
+        let note = BoardNode(kind: .note(title: "", text: "", style: .warm, fontSize: 14), frame: BoardRect(x: 100, y: 100, width: 240, height: 160), zIndex: 1)
+        withNote.nodes.append(note)
+        store.commitMutation(withNote, actionName: "新建便签")
+        #expect(store.canUndo)
+
+        let cleaned = BoardCommands.delete(withNote, ids: [note.id])
+        store.cancelEmptyNodeCreation(cleaned, expectedActionName: "新建便签")
+        #expect(store.activeBoard?.nodes.isEmpty == true)
+        #expect(!store.canUndo)
+
+        // 2. Concurrent canvas edit while AI refinement is in flight prevents silent overwrite
+        let result = await store.refineActiveBoard(instruction: "重排") { req, _ in
+            // Simulate user editing canvas while AI request is in flight
+            await MainActor.run {
+                if var live = store.activeBoard {
+                    live.nodes.append(BoardNode(
+                        kind: .note(title: "用户新便签", text: "不要覆盖我", style: .paper, fontSize: 14),
+                        frame: BoardRect(x: 20, y: 20, width: 200, height: 120),
+                        zIndex: 5
+                    ))
+                    store.commitMutation(live, actionName: "用户编辑")
+                }
+            }
+            var aiDoc = req.existingBoard ?? blank
+            aiDoc.nodes = [BoardNode(kind: .note(title: "AI 覆盖", text: "stale", style: .ink, fontSize: 14), frame: BoardRect(x: 0, y: 0, width: 180, height: 100), zIndex: 1)]
+            return MoodboardProposal(
+                draftDocument: aiDoc,
+                primaryMatches: [],
+                candidatePool: [],
+                extractedPalette: [],
+                usedCloudAI: false,
+                curatedSummary: "stale"
+            )
+        }
+        #expect(result == nil)
+        #expect(store.lastError?.contains("跳过覆盖") == true)
+        #expect(store.activeBoard?.nodes.count == 1)
+        if case .note(let title, _, _, _) = store.activeBoard?.nodes.first?.kind {
+            #expect(title == "用户新便签")
+        } else {
+            Issue.record("Expected user's concurrent note to survive intact")
+        }
     }
 }

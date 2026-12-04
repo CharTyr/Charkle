@@ -36,6 +36,7 @@ public enum MoodboardTool: String, CaseIterable, Sendable {
 public struct MoodboardCanvasCallbacks {
     public var onCommitDocument: (MoodboardDocument) -> Void
     public var onCommitAction: ((MoodboardDocument, String?, String?) -> Void)?
+    public var onCancelEmptyNodeCreation: ((MoodboardDocument, String) -> Void)?
     public var onPersistViewport: (BoardPoint, Double) -> Void
     public var onUndo: () -> Void
     public var onRedo: () -> Void
@@ -49,7 +50,9 @@ public struct MoodboardCanvasCallbacks {
     public var onRevealInFinder: (UUID) -> Void
     public var onOpenWithDefaultApp: ([UUID]) -> Void
     public var onCopyAssets: ([UUID]) -> Void
+    public var onCopyAssetsWithFragment: (([UUID], Data?) -> Void)?
     public var onCutAssets: ([UUID]) -> Void
+    public var onCutAssetsWithFragment: (([UUID], Data?) -> Void)?
     public var onPasteIntoBoard: (BoardPoint?, LocalImportMode?) -> Void
     public var onDropExternalInputs: ([CaptureInput], BoardPoint?, NSEvent.ModifierFlags) -> Void
     public var onDropLibraryAssetIDs: ([UUID], BoardPoint?) -> Void
@@ -69,6 +72,7 @@ public struct MoodboardCanvasCallbacks {
     public init(
         onCommitDocument: @escaping (MoodboardDocument) -> Void = { _ in },
         onCommitAction: ((MoodboardDocument, String?, String?) -> Void)? = nil,
+        onCancelEmptyNodeCreation: ((MoodboardDocument, String) -> Void)? = nil,
         onPersistViewport: @escaping (BoardPoint, Double) -> Void = { _, _ in },
         onUndo: @escaping () -> Void = {},
         onRedo: @escaping () -> Void = {},
@@ -82,7 +86,9 @@ public struct MoodboardCanvasCallbacks {
         onRevealInFinder: @escaping (UUID) -> Void = { _ in },
         onOpenWithDefaultApp: @escaping ([UUID]) -> Void = { _ in },
         onCopyAssets: @escaping ([UUID]) -> Void = { _ in },
+        onCopyAssetsWithFragment: (([UUID], Data?) -> Void)? = nil,
         onCutAssets: @escaping ([UUID]) -> Void = { _ in },
+        onCutAssetsWithFragment: (([UUID], Data?) -> Void)? = nil,
         onPasteIntoBoard: @escaping (BoardPoint?, LocalImportMode?) -> Void = { _, _ in },
         onDropExternalInputs: @escaping ([CaptureInput], BoardPoint?, NSEvent.ModifierFlags) -> Void = { _, _, _ in },
         onDropLibraryAssetIDs: @escaping ([UUID], BoardPoint?) -> Void = { _, _ in },
@@ -101,6 +107,7 @@ public struct MoodboardCanvasCallbacks {
     ) {
         self.onCommitDocument = onCommitDocument
         self.onCommitAction = onCommitAction
+        self.onCancelEmptyNodeCreation = onCancelEmptyNodeCreation
         self.onPersistViewport = onPersistViewport
         self.onUndo = onUndo
         self.onRedo = onRedo
@@ -114,7 +121,9 @@ public struct MoodboardCanvasCallbacks {
         self.onRevealInFinder = onRevealInFinder
         self.onOpenWithDefaultApp = onOpenWithDefaultApp
         self.onCopyAssets = onCopyAssets
+        self.onCopyAssetsWithFragment = onCopyAssetsWithFragment
         self.onCutAssets = onCutAssets
+        self.onCutAssetsWithFragment = onCutAssetsWithFragment
         self.onPasteIntoBoard = onPasteIntoBoard
         self.onDropExternalInputs = onDropExternalInputs
         self.onDropLibraryAssetIDs = onDropLibraryAssetIDs
@@ -179,6 +188,7 @@ public struct MoodboardCanvasView: View {
     @State var connectorStyle: ConnectorStyle = .curved
     @State var connectorDashed: Bool = false
     @State var connectorLabelDraftInline: String = ""
+    @FocusState var isConnectorLabelFocused: Bool
 
     // Freehand Ink Pen & Unified Export Popover options
     @State var inkColorHex: String = "#D95D48"
@@ -384,7 +394,7 @@ public struct MoodboardCanvasView: View {
 
                         if layout.showsSelectionBar {
                             FreeformHUDInteractionHider(interaction: interaction, hoverState: hoverState) {
-                                contextualSelectionHUD
+                                contextualSelectionHUD(compactConnectorBar: layout.showsCompactConnectorBar)
                             }
                             .transition(
                                 reduceMotion
@@ -419,6 +429,12 @@ public struct MoodboardCanvasView: View {
                 ensureFreeformModeIfLegacy()
                 prefetchBoardThumbnails()
             }
+            .onDisappear {
+                if let oldConnID = selectedConnectorID {
+                    commitConnectorInlineLabel(for: oldConnID, clearFocus: false)
+                }
+                callbacks.onSelectionChanged([])
+            }
             .onChange(of: isAnyLocalModalPresented) { _, suspended in
                 hoverState.setSuspended(suspended)
             }
@@ -429,6 +445,7 @@ public struct MoodboardCanvasView: View {
                 editingNoteID = nil
                 isNewlyCreatedEditingNote = false
                 isExportPopoverPresented = false
+                lastContextMenuWorldPoint = nil
                 connectorLabelDraftInline = ""
                 activeTool = .select
                 interaction.resetAll()
@@ -436,19 +453,35 @@ public struct MoodboardCanvasView: View {
                 ensureFreeformModeIfLegacy()
                 prefetchBoardThumbnails()
             }
-            .onChange(of: selectedConnectorID) { _, nextID in
+            .onChange(of: selectedConnectorID) { oldID, nextID in
+                if let oldID, oldID != nextID {
+                    commitConnectorInlineLabel(for: oldID, clearFocus: false)
+                }
                 if let nextID, let conn = document.connectors.first(where: { $0.id == nextID }) {
                     connectorLabelDraftInline = conn.label ?? ""
                 } else {
                     connectorLabelDraftInline = ""
                 }
             }
+            .onChange(of: isConnectorLabelFocused) { wasFocused, nowFocused in
+                if wasFocused && !nowFocused, let connID = selectedConnectorID {
+                    commitConnectorInlineLabel(for: connID, clearFocus: false)
+                }
+            }
             .onChange(of: activeTool) { _, nextTool in
+                if interaction.isActivelyInteracting {
+                    interaction.resetAll()
+                }
                 if nextTool != .select, editingNoteID != nil {
                     NotificationCenter.default.post(name: MoodboardCanvasNotifications.willCheckUnsavedChanges, object: nil)
                     editingNoteID = nil
                     isNewlyCreatedEditingNote = false
                     NSApp.keyWindow?.makeFirstResponder(nil)
+                }
+            }
+            .onChange(of: isSpaceKeyPanning) { _, active in
+                if active && interaction.isActivelyInteracting {
+                    interaction.resetAll()
                 }
             }
             .onChange(of: document.mode.isAutoEditorial) { _, isAuto in
@@ -663,24 +696,28 @@ public struct MoodboardCanvasView: View {
                 .contentShape(Rectangle())
                 .gesture(canvasBackgroundGesture)
                 .contextMenu {
-                    let spawnPoint = lastContextMenuWorldPoint ?? BoardPoint(camera.center)
+                    // Evaluate `camera.center` ONLY inside button actions so `body` NEVER subscribes to 120Hz camera ticks!
                     Button {
+                        let spawnPoint = lastContextMenuWorldPoint ?? BoardPoint(camera.center)
                         pasteIntoBoard(at: spawnPoint, importMode: nil)
                     } label: {
                         Label("粘贴到此位置", systemImage: "doc.on.clipboard")
                     }
                     Divider()
                     Button {
+                        let spawnPoint = lastContextMenuWorldPoint ?? BoardPoint(camera.center)
                         addNoteNode(at: spawnPoint)
                     } label: {
                         Label("新建便签", systemImage: "note.text.badge.plus")
                     }
                     Button {
+                        let spawnPoint = lastContextMenuWorldPoint ?? BoardPoint(camera.center)
                         addGroupFrameNode(at: spawnPoint)
                     } label: {
                         Label("新建分组框", systemImage: "rectangle.dashed")
                     }
                     Button {
+                        let spawnPoint = lastContextMenuWorldPoint ?? BoardPoint(camera.center)
                         addPaletteStripNode(at: spawnPoint)
                     } label: {
                         Label("新建色卡条", systemImage: "paintpalette")
@@ -742,7 +779,7 @@ public struct MoodboardCanvasView: View {
                                     }
                                 }
                             )
-                            .gesture(activeTool == .select && !isSpaceKeyPanning ? nodeDragGesture(for: node) : nil)
+                            .gesture(nodeDragGesture(for: node))
                     }
                 )
             }

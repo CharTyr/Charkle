@@ -27,6 +27,7 @@ struct NoteEditOverlay: View {
     @State private var draftText: String
     @State private var saveTask: Task<Void, Never>?
     @State private var keyMonitor: Any?
+    @State private var didFinish: Bool = false
     @FocusState private var focusedField: Field?
 
     init(
@@ -80,6 +81,8 @@ struct NoteEditOverlay: View {
     }
 
     private func finishAndClose() {
+        guard !didFinish else { return }
+        didFinish = true
         saveTask?.cancel()
         saveTask = nil
         teardownKeyMonitor()
@@ -190,6 +193,13 @@ struct NoteEditOverlay: View {
         .onAppear {
             focusedField = .body
             keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+                // Only intercept keys while this editor actually holds focus in the key window (never hijack Settings/modals)
+                guard focusedField != nil,
+                      event.window === NSApp.keyWindow,
+                      NSApp.keyWindow?.attachedSheet == nil,
+                      NSApp.modalWindow == nil else {
+                    return event
+                }
                 let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
                 // Escape: if IME is actively composing marked text, let AppKit cancel IME composition ONLY!
                 if event.keyCode == 53 && mods.isEmpty {
@@ -211,14 +221,19 @@ struct NoteEditOverlay: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: MoodboardCanvasNotifications.willCheckUnsavedChanges)) { _ in
+            guard !didFinish else { return }
             saveTask?.cancel()
             saveTask = nil
-            onCommitDraft(normalizedTitle(), draftText, style, fontSize, true)
+            let titleEmpty = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let bodyEmpty = draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if isNewlyCreated && titleEmpty && bodyEmpty {
+                finishAndClose()
+            } else {
+                onCommitDraft(normalizedTitle(), draftText, style, fontSize, true)
+            }
         }
         .onDisappear {
-            saveTask?.cancel()
-            saveTask = nil
-            teardownKeyMonitor()
+            finishAndClose()
         }
     }
 }

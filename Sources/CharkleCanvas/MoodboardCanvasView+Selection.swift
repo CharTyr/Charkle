@@ -368,16 +368,10 @@ extension MoodboardCanvasView {
 
         let encoded = frag.encodeData()
         if !assetIDs.isEmpty {
-            callbacks.onCopyAssets(assetIDs)
-            // Attach full-fidelity BoardFragment onto the pasteboard alongside asset clipboard data
-            // after async `onCopyAssets` finishes writing so pasting inside Moodboard restores all nodes & transforms.
-            if let encoded {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(80))
-                    let pb = NSPasteboard.general
-                    pb.addTypes([Self.boardFragmentPasteboardType], owner: nil)
-                    pb.setData(encoded, forType: Self.boardFragmentPasteboardType)
-                }
+            if let atomicCopy = callbacks.onCopyAssetsWithFragment {
+                atomicCopy(assetIDs, encoded)
+            } else {
+                callbacks.onCopyAssets(assetIDs)
             }
         } else if let encoded {
             let pb = NSPasteboard.general
@@ -598,10 +592,10 @@ extension MoodboardCanvasView {
     /// Quiet, context-sensitive bottom action bar (strictly ≤5 top-level slots, zero card-top clutter).
     /// Replaces both the old transform-only bar and the drifting root connector popover.
     @ViewBuilder
-    var contextualSelectionHUD: some View {
+    func contextualSelectionHUD(compactConnectorBar: Bool) -> some View {
         if let connID = selectedConnectorID,
            let connector = document.connectors.first(where: { $0.id == connID }) {
-            selectedConnectorContextualBar(connector: connector)
+            selectedConnectorContextualBar(connector: connector, compact: compactConnectorBar)
         } else if selectedNodeIDs.count >= 2 {
             multiSelectContextualBar
         } else if let onlyID = selectedNodeIDs.first,
@@ -933,7 +927,7 @@ extension MoodboardCanvasView {
         .charkleTooltip("更多操作", group: "moodboard-transform", edge: .top)
     }
 
-    private func selectedConnectorContextualBar(connector: BoardConnector) -> some View {
+    private func selectedConnectorContextualBar(connector: BoardConnector, compact: Bool) -> some View {
         let styleBinding = Binding<ConnectorStyle>(
             get: { connector.style },
             set: { nextStyle in
@@ -941,56 +935,106 @@ extension MoodboardCanvasView {
             }
         )
 
-        return HStack(spacing: 6) {
-            Picker("", selection: styleBinding) {
-                Text("曲线").tag(ConnectorStyle.curved)
-                Text("折线").tag(ConnectorStyle.elbow)
-                Text("直线").tag(ConnectorStyle.straight)
-            }
-            .pickerStyle(.segmented)
-            .frame(width: 112)
+        return HStack(spacing: compact ? 4 : 6) {
+            if compact {
+                Menu {
+                    Button { _ = updateSelectedConnector(actionName: "更改连线样式") { $0.style = .curved } } label: {
+                        connector.style == .curved ? AnyView(Label("曲线", systemImage: "checkmark")) : AnyView(Text("曲线"))
+                    }
+                    Button { _ = updateSelectedConnector(actionName: "更改连线样式") { $0.style = .elbow } } label: {
+                        connector.style == .elbow ? AnyView(Label("折线", systemImage: "checkmark")) : AnyView(Text("折线"))
+                    }
+                    Button { _ = updateSelectedConnector(actionName: "更改连线样式") { $0.style = .straight } } label: {
+                        connector.style == .straight ? AnyView(Label("直线", systemImage: "checkmark")) : AnyView(Text("直线"))
+                    }
+                    Divider()
+                    Button { _ = updateSelectedConnector(actionName: "切换虚线") { $0.dashed.toggle() } } label: {
+                        connector.dashed ? AnyView(Label("虚线", systemImage: "checkmark")) : AnyView(Text("虚线"))
+                    }
+                } label: {
+                    Image(systemName: "scribble.variable")
+                        .font(.system(size: 12, weight: .medium))
+                        .frame(width: 26, height: 24)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .charkleTooltip("线型与虚线", group: "moodboard-connector", edge: .top)
+            } else {
+                Picker("", selection: styleBinding) {
+                    Text("曲线").tag(ConnectorStyle.curved)
+                    Text("折线").tag(ConnectorStyle.elbow)
+                    Text("直线").tag(ConnectorStyle.straight)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 112)
 
-            Button {
-                _ = updateSelectedConnector(actionName: "切换虚线") { $0.dashed.toggle() }
-            } label: {
-                Text("虚线")
-                    .font(CanvasSurface.text(.caption, weight: .medium))
-                    .foregroundStyle(connector.dashed ? Color.accentColor : .secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(
-                        connector.dashed ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06),
-                        in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous)
-                    )
+                Button {
+                    _ = updateSelectedConnector(actionName: "切换虚线") { $0.dashed.toggle() }
+                } label: {
+                    Text("虚线")
+                        .font(CanvasSurface.text(.caption, weight: .medium))
+                        .foregroundStyle(connector.dashed ? Color.accentColor : .secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(
+                            connector.dashed ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06),
+                            in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .charkleTooltip("虚线", group: "moodboard-connector", edge: .top)
             }
-            .buttonStyle(.plain)
-            .charkleTooltip("虚线", group: "moodboard-connector", edge: .top)
 
             hudHairlineDivider
 
-            HStack(spacing: 2) {
-                ForEach(Self.connectorColorSwatches, id: \.hex) { swatch in
-                    let active = connector.colorHex.caseInsensitiveCompare(swatch.hex) == .orderedSame
-                    Button {
-                        _ = updateSelectedConnector(actionName: "更改连线颜色") { $0.colorHex = swatch.hex }
-                    } label: {
-                        ZStack {
-                            Circle()
-                                .fill(Color(charkleHex: swatch.hex))
-                                .frame(width: 12, height: 12)
-                                .overlay(
-                                    Circle().strokeBorder(
-                                        active ? Color.accentColor : Color.white.opacity(0.35),
-                                        lineWidth: active ? 1.8 : CanvasSurface.hairlineWidth
-                                    )
-                                )
+            if compact {
+                Menu {
+                    ForEach(Self.connectorColorSwatches, id: \.hex) { swatch in
+                        let active = connector.colorHex.caseInsensitiveCompare(swatch.hex) == .orderedSame
+                        Button {
+                            _ = updateSelectedConnector(actionName: "更改连线颜色") { $0.colorHex = swatch.hex }
+                        } label: {
+                            if active { Label(swatch.name, systemImage: "checkmark") }
+                            else { Text(swatch.name) }
                         }
-                        .frame(width: 18, height: 18)
-                        .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(swatch.name)
-                    .charkleTooltip(swatch.name, group: "moodboard-connector", edge: .top)
+                } label: {
+                    Circle()
+                        .fill(Color(charkleHex: connector.colorHex))
+                        .frame(width: 14, height: 14)
+                        .overlay(Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: CanvasSurface.hairlineWidth))
+                        .frame(width: 24, height: 24)
+                }
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
+                .charkleTooltip("连线颜色", group: "moodboard-connector", edge: .top)
+            } else {
+                HStack(spacing: 2) {
+                    ForEach(Self.connectorColorSwatches, id: \.hex) { swatch in
+                        let active = connector.colorHex.caseInsensitiveCompare(swatch.hex) == .orderedSame
+                        Button {
+                            _ = updateSelectedConnector(actionName: "更改连线颜色") { $0.colorHex = swatch.hex }
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .fill(Color(charkleHex: swatch.hex))
+                                    .frame(width: 12, height: 12)
+                                    .overlay(
+                                        Circle().strokeBorder(
+                                            active ? Color.accentColor : Color.white.opacity(0.35),
+                                            lineWidth: active ? 1.8 : CanvasSurface.hairlineWidth
+                                        )
+                                    )
+                            }
+                            .frame(width: 18, height: 18)
+                            .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(swatch.name)
+                        .charkleTooltip(swatch.name, group: "moodboard-connector", edge: .top)
+                    }
                 }
             }
 
@@ -1002,16 +1046,18 @@ extension MoodboardCanvasView {
 
             TextField("连线标签…", text: $connectorLabelDraftInline)
                 .textFieldStyle(.plain)
+                .focused($isConnectorLabelFocused)
                 .font(CanvasSurface.text(.caption))
-                .frame(width: 96)
+                .frame(width: compact ? 72 : 96)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 4)
                 .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: CanvasSurface.Radius.chip, style: .continuous))
                 .onSubmit {
-                    commitConnectorInlineLabel()
+                    commitConnectorInlineLabel(for: connector.id, clearFocus: true)
                 }
                 .onExitCommand {
                     connectorLabelDraftInline = connector.label ?? ""
+                    isConnectorLabelFocused = false
                     NSApp.keyWindow?.makeFirstResponder(nil)
                 }
 
@@ -1019,17 +1065,31 @@ extension MoodboardCanvasView {
                 deleteCurrentSelection()
             }
         }
-        .padding(.horizontal, 9)
+        .padding(.horizontal, compact ? 7 : 9)
         .padding(.vertical, 5)
         .canvasLiquidGlass(in: Capsule(style: .continuous))
     }
 
-    func commitConnectorInlineLabel() {
-        let trimmed = connectorLabelDraftInline.trimmingCharacters(in: .whitespacesAndNewlines)
-        _ = updateSelectedConnector(actionName: "编辑连线标签") {
-            $0.label = trimmed.isEmpty ? nil : trimmed
+    func commitConnectorInlineLabel(for connID: UUID? = nil, clearFocus: Bool = true) {
+        guard let targetID = connID ?? selectedConnectorID,
+              let baseDoc = liveDocRef.document ?? Optional(document),
+              let existing = baseDoc.connectors.first(where: { $0.id == targetID }) else {
+            return
         }
-        NSApp.keyWindow?.makeFirstResponder(nil)
+        let trimmed = connectorLabelDraftInline.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalized = trimmed.isEmpty ? nil : trimmed
+        if existing.label != normalized {
+            let next = BoardCommands.updateConnector(baseDoc, id: targetID) {
+                $0.label = normalized
+            }
+            if next != baseDoc {
+                commitBoard(next, actionName: "编辑连线标签")
+            }
+        }
+        if clearFocus {
+            isConnectorLabelFocused = false
+            NSApp.keyWindow?.makeFirstResponder(nil)
+        }
     }
 
     func transformPillButton(
@@ -1105,14 +1165,10 @@ extension MoodboardCanvasView {
 
         let encoded = frag.encodeData()
         if !assetIDs.isEmpty {
-            callbacks.onCutAssets(assetIDs)
-            if let encoded {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(80))
-                    let pb = NSPasteboard.general
-                    pb.addTypes([Self.boardFragmentPasteboardType], owner: nil)
-                    pb.setData(encoded, forType: Self.boardFragmentPasteboardType)
-                }
+            if let atomicCut = callbacks.onCutAssetsWithFragment {
+                atomicCut(assetIDs, encoded)
+            } else {
+                callbacks.onCutAssets(assetIDs)
             }
         } else if let encoded {
             let pb = NSPasteboard.general

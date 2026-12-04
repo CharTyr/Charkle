@@ -504,7 +504,8 @@ public struct MainWindowView: View {
                     && coordinator.selectedDestination != .trash
                     && !isMainWorkspaceOverlayPresented
                 let inspectorInset = coordinator.isInspectorVisible && !isMainWorkspaceOverlayPresented
-                    && coordinator.selectedDestination != .pinterest ? effectiveInspectorWidth : 0
+                    && coordinator.selectedDestination != .pinterest
+                    && coordinator.selectedDestination != .moodboardsHome ? effectiveInspectorWidth : 0
                 SubjectCutoutProgressView(library: library, shownInSelectionBar: shownInSelectionBar)
                     .padding(.trailing, 20 + inspectorInset)
                     .padding(.bottom, coordinator.quickLookAssetID != nil ? 76 : downloadActivityBottomClearance)
@@ -515,6 +516,7 @@ public struct MainWindowView: View {
             // Contextual One-Time Quickstart Hint Capsule (bottom-center, non-focus-stealing, clears multi-select pill)
             let showHintInspectorChrome = coordinator.isInspectorVisible
                 && coordinator.selectedDestination != .pinterest
+                && coordinator.selectedDestination != .moodboardsHome
                 && !isMainWorkspaceOverlayPresented
             let showHintSidebarChrome = isSidebarVisible && !isMainWorkspaceOverlayPresented
             QuickstartHintCapsuleOverlay(
@@ -611,6 +613,7 @@ public struct MainWindowView: View {
             if !library.originalDownloads.batches.isEmpty {
                 let showInspectorChrome = coordinator.isInspectorVisible
                     && coordinator.selectedDestination != .pinterest
+                    && coordinator.selectedDestination != .moodboardsHome
                     && !isMainWorkspaceOverlayPresented
                 let showSidebarChrome = isSidebarVisible && !isMainWorkspaceOverlayPresented
                 OriginalDownloadActivityView(center: library.originalDownloads) { ids in
@@ -4147,6 +4150,9 @@ public struct MainWindowView: View {
                     onCommitAction: { nextDoc, actionName, coalescingKey in
                         moodboards.commitMutation(nextDoc, actionName: actionName, coalescingKey: coalescingKey)
                     },
+                    onCancelEmptyNodeCreation: { cleanedDoc, expectedActionName in
+                        moodboards.cancelEmptyNodeCreation(cleanedDoc, expectedActionName: expectedActionName)
+                    },
                     onPersistViewport: { center, zoom in
                         moodboards.persistViewportQuietly(center: center, zoom: zoom)
                     },
@@ -4190,9 +4196,27 @@ public struct MainWindowView: View {
                             await library.copyAssetsWithFeedback(ids)
                         }
                     },
+                    onCopyAssetsWithFragment: { ids, fragmentData in
+                        let extras: [(NSPasteboard.PasteboardType, Data)] = fragmentData.map {
+                            [(NSPasteboard.PasteboardType(BoardFragment.pasteboardTypeIdentifier), $0)]
+                        } ?? []
+                        Task {
+                            await library.copyAssetsWithFeedback(ids, extraPayloads: extras)
+                        }
+                    },
                     onCutAssets: { ids in
                         Task {
                             let count = await library.cutAssets(ids)
+                            guard count > 0 else { return }
+                            coordinator.showToast("已剪切 \(count) 项素材，可按 ⌘V 粘贴到其他情绪板或文件夹", icon: "scissors")
+                        }
+                    },
+                    onCutAssetsWithFragment: { ids, fragmentData in
+                        let extras: [(NSPasteboard.PasteboardType, Data)] = fragmentData.map {
+                            [(NSPasteboard.PasteboardType(BoardFragment.pasteboardTypeIdentifier), $0)]
+                        } ?? []
+                        Task {
+                            let count = await library.cutAssets(ids, extraPayloads: extras)
                             guard count > 0 else { return }
                             coordinator.showToast("已剪切 \(count) 项素材，可按 ⌘V 粘贴到其他情绪板或文件夹", icon: "scissors")
                         }
@@ -4521,6 +4545,10 @@ public struct MainWindowView: View {
                         duration: 6.5,
                         actionTitle: "返回「\(boardTitle)」",
                         onAction: {
+                            guard moodboards.boards.contains(where: { $0.id == boardID }) else {
+                                coordinator.showToast("该情绪板已被删除", icon: "info.circle")
+                                return
+                            }
                             navigate(to: .moodboard(boardID))
                         }
                     )
@@ -4591,6 +4619,10 @@ public struct MainWindowView: View {
                     duration: 6.5,
                     actionTitle: "返回「\(boardLabel)」",
                     onAction: {
+                        guard moodboards.boards.contains(where: { $0.id == sourceBoardID }) else {
+                            coordinator.showToast("该情绪板已被删除", icon: "info.circle")
+                            return
+                        }
                         navigate(to: .moodboard(sourceBoardID))
                     }
                 )
@@ -5181,6 +5213,8 @@ public struct MainWindowView: View {
     }
 
     private func copyCurrentBoardImage(options: MoodboardExportOptions) {
+        // Synchronously flush any debounced note/group drafts before snapshotting the board for export
+        NotificationCenter.default.post(name: MoodboardCanvasNotifications.willCheckUnsavedChanges, object: nil)
         guard let board = moodboards.activeBoard else { return }
         let selectedIDs = moodboards.selectedCanvasNodeIDs
         let assetsSnapshot = library.allAssetsByID
@@ -5209,6 +5243,7 @@ public struct MainWindowView: View {
     }
 
     private func saveCurrentBoardImage(format: MoodboardExportFormat, options: MoodboardExportOptions) {
+        NotificationCenter.default.post(name: MoodboardCanvasNotifications.willCheckUnsavedChanges, object: nil)
         guard let board = moodboards.activeBoard else { return }
         let panel = NSSavePanel()
         panel.title = format == .pdf ? "导出情绪板 PDF" : "导出高清情绪板"
@@ -5254,7 +5289,14 @@ public struct MainWindowView: View {
     }
 
     private func exportCurrentBoardToFigmaBundle(options: MoodboardExportOptions) {
-        guard let board = moodboards.activeBoard else { return }
+        NotificationCenter.default.post(name: MoodboardCanvasNotifications.willCheckUnsavedChanges, object: nil)
+        guard let activeBoard = moodboards.activeBoard else { return }
+        let selectedIDs = moodboards.selectedCanvasNodeIDs
+        let board: MoodboardDocument = if options.exportSelectionOnly && !selectedIDs.isEmpty {
+            BoardCommands.exportSubset(activeBoard, ids: selectedIDs)
+        } else {
+            activeBoard
+        }
         let panel = NSSavePanel()
         panel.title = "导出到 Figma / FigJam"
         panel.message = "导出为 .charkleboard 文件，可在 Figma / FigJam 插件中导入。"
@@ -6122,7 +6164,7 @@ private extension MainWindowView {
                         : effectiveExpandedSidebarWidth
                 },
                 onDragChanged: { deltaX in
-                    let inspectorVisibleForClamp = coordinator.isInspectorVisible && coordinator.selectedDestination != .pinterest
+                    let inspectorVisibleForClamp = coordinator.isInspectorVisible && coordinator.selectedDestination != .pinterest && coordinator.selectedDestination != .moodboardsHome
                     if sidebarDragStartedCollapsed {
                         if deltaX >= 40 {
                             if coordinator.isSidebarCollapsed {

@@ -55,7 +55,7 @@ public enum GroupTintPalette {
     }
 }
 
-// MARK: - FigJam-Style Hollow Section Hit Shape (Header + Border Ring Only)
+// MARK: - Hollow Section Hit Shape (Header + Border Ring Only)
 
 /// Even-odd hit shape covering the group frame's top header strip and outer border band,
 /// leaving the interior empty so users can start marquee selections right inside a group frame.
@@ -782,7 +782,7 @@ struct BoardNoteNodeView: View {
     }
 }
 
-// MARK: - Smart Auto-Layout Group Frame Node (FigJam Section Hit Zone)
+// MARK: - Smart Auto-Layout Group Frame Node (Hollow Section Hit Zone)
 
 struct BoardGroupFrameView: View {
     @Environment(\.colorScheme) private var colorScheme

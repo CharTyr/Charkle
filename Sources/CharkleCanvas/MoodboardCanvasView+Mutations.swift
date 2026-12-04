@@ -441,14 +441,21 @@ extension MoodboardCanvasView {
         fontSize: Double,
         deleteIfEmpty: Bool
     ) {
-        editingNoteID = nil
-        isNewlyCreatedEditingNote = false
+        let wasActiveEditor = (editingNoteID == nodeID)
+        if wasActiveEditor {
+            editingNoteID = nil
+            isNewlyCreatedEditingNote = false
+        }
         guard var latest = liveDocRef.document, latest.id == document.id else { return }
         if deleteIfEmpty {
             let cleaned = BoardCommands.delete(latest, ids: [nodeID])
             if cleaned != latest {
                 selectedNodeIDs.remove(nodeID)
-                commitBoard(cleaned, actionName: "取消空白便签")
+                if let cancelEmpty = callbacks.onCancelEmptyNodeCreation {
+                    cancelEmpty(cleaned, "新建便签")
+                } else {
+                    commitBoard(cleaned, actionName: "取消空白便签")
+                }
             }
             return
         }
@@ -460,7 +467,9 @@ extension MoodboardCanvasView {
             latest.nodes[idx].updatedAt = Date()
             commitBoard(latest, actionName: "编辑便签", coalescingKey: "note-\(nodeID.uuidString)")
         }
-        selectedNodeIDs = [nodeID]
+        if wasActiveEditor {
+            selectedNodeIDs = [nodeID]
+        }
     }
 
     func addGroupFrameNode(at worldPoint: BoardPoint? = nil) {

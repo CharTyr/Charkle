@@ -53,8 +53,21 @@ extension MoodboardCanvasView {
                                 height: abs(w2.y - w1.y)
                             )
                             var nextCandidates = interaction.freeformMarqueeBaseSelection
-                            for node in document.nodes where Self.nodeIntersectsWorldBox(node, worldBox: worldBox) {
-                                nextCandidates.insert(node.id)
+                            for node in document.nodes {
+                                // Hollow section rule: dragging a marquee INSIDE a group frame only selects
+                                // the group frame itself when the marquee fully encloses the group's bounding box.
+                                if case .groupFrame = node.kind {
+                                    let groupBox = BoardGeometry.rotatedBoundingBox(of: node)
+                                    let fullyContained = groupBox.minX >= worldBox.minX
+                                        && groupBox.minY >= worldBox.minY
+                                        && groupBox.maxX <= worldBox.maxX
+                                        && groupBox.maxY <= worldBox.maxY
+                                    if fullyContained {
+                                        nextCandidates.insert(node.id)
+                                    }
+                                } else if Self.nodeIntersectsWorldBox(node, worldBox: worldBox) {
+                                    nextCandidates.insert(node.id)
+                                }
                             }
                             // Only write isolated marquee preview during 120Hz drag; commit once on mouse-up!
                             if nextCandidates != interaction.marqueeCandidateIDs {
@@ -231,7 +244,8 @@ extension MoodboardCanvasView {
     func nodeDragGesture(for node: BoardNode) -> some Gesture {
         DragGesture(minimumDistance: 3, coordinateSpace: .named("charkle-freeform-stage"))
             .onChanged { value in
-                guard !node.isLocked, interaction.resizingNodeID == nil, interaction.rotatingNodeID == nil else { return }
+                guard activeTool == .select, !isSpaceKeyPanning, !node.isLocked,
+                      interaction.resizingNodeID == nil, interaction.rotatingNodeID == nil else { return }
                 if interaction.activeNodeDragID == nil {
                     interaction.activeNodeDragID = node.id
                     interaction.isOptionDuplicating = NSEvent.modifierFlags.contains(.option)
@@ -297,7 +311,7 @@ extension MoodboardCanvasView {
             }
             .onEnded { _ in
                 let finalDelta = interaction.activeNodeDragDelta
-                let wasOptionDuplicate = interaction.isOptionDuplicating || NSEvent.modifierFlags.contains(.option)
+                let wasOptionDuplicate = interaction.isOptionDuplicating
                 let movingSet = selectedNodeIDs.union(interaction.activeGroupChildIDs).union([node.id])
                 defer {
                     interaction.activeNodeDragID = nil
@@ -313,7 +327,14 @@ extension MoodboardCanvasView {
 
                 if wasOptionDuplicate {
                     let offset = BoardPoint(x: Double(finalDelta.width), y: Double(finalDelta.height))
-                    let (nextDoc, createdIDs) = BoardCommands.duplicate(document, ids: selectedNodeIDs.union([node.id]), offset: offset)
+                    // Only duplicate unlocked members so Option-drag never silently unlocks & clones locked nodes
+                    let unlockedTargets = Set(document.nodes.compactMap { candidate -> UUID? in
+                        guard !candidate.isLocked, (selectedNodeIDs.contains(candidate.id) || candidate.id == node.id) else {
+                            return nil
+                        }
+                        return candidate.id
+                    })
+                    let (nextDoc, createdIDs) = BoardCommands.duplicate(document, ids: unlockedTargets, offset: offset)
                     if !createdIDs.isEmpty {
                         selectedNodeIDs = createdIDs
                         selectedConnectorID = nil

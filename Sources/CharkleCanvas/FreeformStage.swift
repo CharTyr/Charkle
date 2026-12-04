@@ -306,7 +306,7 @@ internal final class FreeformCameraState {
         let safeZ = Self.sanitizedZoom(zoom)
         let bx = Int(floor(safeX / Self.bucketWorldStep))
         let by = Int(floor(safeY / Self.bucketWorldStep))
-        let bz = max(1, Int(floor(safeZ / Self.bucketZoomStep)))
+        let bz = max(0, Int(floor(safeZ / Self.bucketZoomStep)))
         if bx != cullBucketX { cullBucketX = bx }
         if by != cullBucketY { cullBucketY = by }
         if bz != cullZoomBucket { cullZoomBucket = bz }
@@ -571,7 +571,8 @@ struct FreeformSelectionHandlesLayer<HandleContent: View>: View {
     @ViewBuilder let overlayBuilder: (BoardNode, BoardRect, CGPoint, CGFloat, CGFloat, Double, Bool, Bool) -> HandleContent
 
     var body: some View {
-        if activeTool == .pen || activeTool == .eraser || activeTool == .pan || isSpaceKeyPanning {
+        let isMidHandleGesture = interaction.resizingNodeID != nil || interaction.rotatingNodeID != nil
+        if !isMidHandleGesture && (activeTool == .pen || activeTool == .eraser || activeTool == .pan || isSpaceKeyPanning) {
             EmptyView()
         } else {
             let hovered = hoverState.effectiveHoveredNodeID
@@ -1222,10 +1223,16 @@ struct FreeformMultiSelectionBoxOverlay: View {
                                     let denom = baseDX * baseDX + baseDY * baseDY
                                     let rawFactor = denom > 1e-6 ? ((curDX * baseDX + curDY * baseDY) / denom) : 1.0
 
-                                    // Uniform minimum factor across all scaling members
+                                    // Uniform minimum factor across all scaling members (per-kind minimums, capped <= 1.0)
                                     var minFactor = 0.05
                                     for node in allNodes where interaction.groupScaleMemberIDs.contains(node.id) {
-                                        let req = max(24.0 / max(1, node.frame.width), 24.0 / max(1, node.frame.height))
+                                        let (minW, minH): (Double, Double) = switch node.kind {
+                                        case .note: (140, 96)
+                                        case .groupFrame: (180, 120)
+                                        case .paletteStrip: (160, 48)
+                                        case .assetRef: (64, 48)
+                                        }
+                                        let req = min(1.0, max(minW / max(1, node.frame.width), minH / max(1, node.frame.height)))
                                         if req > minFactor { minFactor = req }
                                     }
                                     interaction.groupScaleAnchor = anchor

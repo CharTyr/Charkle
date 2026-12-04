@@ -268,7 +268,9 @@ final class CanvasInputCatcherView: NSView {
         case .keyDown:
             guard window.attachedSheet == nil && NSApp?.modalWindow == nil else { return event }
             guard !isEditingText(in: window), !isResponderInExternalListControl(in: window) else { return event }
+            let hasPressedMouseButton = NSEvent.pressedMouseButtons != 0
             if event.keyCode == 49 { // Spacebar
+                guard !hasPressedMouseButton else { return event }
                 guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty else { return event }
                 if !isSpaceHeld {
                     isSpaceHeld = true
@@ -278,6 +280,10 @@ final class CanvasInputCatcherView: NSView {
                     NSCursor.openHand.set()
                 }
                 return nil
+            }
+            if hasPressedMouseButton && event.keyCode != 53 {
+                // Never switch tools or run shortcuts while an active mouse drag/resize/rotate is in progress
+                return event
             }
             if event.isARepeat {
                 // Allow continuous arrow-key micro-nudging (`123...126`) to pass through cleanly (coalesced in Undo)
@@ -322,6 +328,12 @@ final class CanvasInputCatcherView: NSView {
             return nil
 
         case .leftMouseDown:
+            if event.modifierFlags.contains(.control), window.attachedSheet == nil, NSApp?.modalWindow == nil {
+                let locInView = convert(event.locationInWindow, from: nil)
+                if bounds.contains(locInView) {
+                    onRightClickAt?(CGPoint(x: locInView.x, y: bounds.height - locInView.y))
+                }
+            }
             guard isSpaceHeld, isPointInsideCanvas(event.locationInWindow) else { return event }
             isSpaceLeftDragging = true
             didDragDuringSpace = true

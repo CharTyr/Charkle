@@ -136,5 +136,28 @@ struct MoodboardHUDLayoutTests {
         #expect(camera.lodTier == .near)
         camera.setZoom(1.55)
         #expect(camera.lodTier == .normal)
+
+        // Low-zoom bucket culling remains conservative (never shrinks visible rect at 0.08x)
+        camera.set(center: CGPoint(x: 2500, y: 1200), zoom: 0.08)
+        let exactVisible = camera.visibleWorldRect(viewportSize: CGSize(width: 1200, height: 800), overscan: 0)
+        let bucketVisible = camera.bucketedVisibleWorldRect(viewportSize: CGSize(width: 1200, height: 800), overscan: 600)
+        #expect(bucketVisible.contains(exactVisible))
+    }
+
+    @Test("Connector contextual bar automatically switches to compact layout below 532pt viewport width")
+    func connectorContextualBarCompactBreakpoint() {
+        let narrow = MoodboardHUDLayout.solve(MoodboardHUDInput(
+            viewportWidth: 480,
+            selection: .connector
+        ))
+        #expect(narrow.showsSelectionBar)
+        #expect(narrow.showsCompactConnectorBar)
+
+        let wide = MoodboardHUDLayout.solve(MoodboardHUDInput(
+            viewportWidth: 960,
+            selection: .connector
+        ))
+        #expect(wide.showsSelectionBar)
+        #expect(!wide.showsCompactConnectorBar)
     }
 }

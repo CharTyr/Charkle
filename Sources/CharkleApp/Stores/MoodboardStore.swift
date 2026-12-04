@@ -225,6 +225,7 @@ public final class MoodboardStore {
         viewportSaveTask?.cancel()
         viewportSaveTask = nil
         latestViewportOverride = nil
+        selectedCanvasNodeIDs.removeAll()
         documentEditRevision = 0
         lastPersistedRevision = 0
         inFlightAttemptedRevision = 0
@@ -680,8 +681,9 @@ public final class MoodboardStore {
                 InkStroke(points: stroke.points, colorHex: stroke.colorHex, lineWidth: stroke.lineWidth,
                           opacity: stroke.opacity, zIndex: stroke.zIndex, createdAt: now)
             }
+            let duplicateTitle = Self.nextDuplicateTitle(for: source.title, existingTitles: boards.map(\.title))
             let copy = MoodboardDocument(
-                title: "\(source.title) 副本", subtitle: source.subtitle, mode: source.mode,
+                title: duplicateTitle, subtitle: source.subtitle, mode: source.mode,
                 nodes: nodes, connectors: connectors, inkStrokes: strokes,
                 extractedPalette: source.extractedPalette, candidateAssetIDs: source.candidateAssetIDs,
                 pinnedOffline: source.pinnedOffline, viewportCenter: source.viewportCenter, viewportZoom: source.viewportZoom,
@@ -694,6 +696,25 @@ public final class MoodboardStore {
             lastError = error.localizedDescription
             return nil
         }
+    }
+
+    private static func nextDuplicateTitle(for sourceTitle: String, existingTitles: [String]) -> String {
+        let trimmed = sourceTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let base: String = {
+            if let range = trimmed.range(of: #" 副本(?: \d+)?$"#, options: .regularExpression) {
+                let stripped = String(trimmed[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                return stripped.isEmpty ? trimmed : stripped
+            }
+            return trimmed.isEmpty ? "未命名情绪板" : trimmed
+        }()
+        let existingSet = Set(existingTitles)
+        let first = "\(base) 副本"
+        if !existingSet.contains(first) { return first }
+        var index = 2
+        while existingSet.contains("\(base) 副本 \(index)") {
+            index += 1
+        }
+        return "\(base) 副本 \(index)"
     }
 
     public func deleteBoard(id: UUID) async {
@@ -811,12 +832,21 @@ public final class MoodboardStore {
         recordDocumentMutation(stamped)
     }
 
+    /// Removes a freshly created empty node without leaving a ghost create/delete pair on the Undo stack.
+    public func cancelEmptyNodeCreation(_ cleanedDoc: MoodboardDocument, expectedActionName: String) {
+        guard let currentActive = activeBoard, currentActive.id == cleanedDoc.id else { return }
+        if undoStack.last?.actionName == expectedActionName {
+            undoStack.removeLast()
+        }
+        commitMutation(cleanedDoc, recordUndo: false)
+    }
+
     /// Persists freeform camera pan/zoom quietly to disk without pushing onto the Undo stack,
     /// bumping content edit revision, or triggering unsaved/leave-guard warnings (C2).
     public func persistViewportQuietly(center: BoardPoint, zoom: Double) {
         guard let currentID = activeBoard?.id else { return }
         guard center.x.isFinite, center.y.isFinite, zoom.isFinite, zoom > 0 else { return }
-        let safeZoom = max(0.2, min(3.0, zoom))
+        let safeZoom = max(0.05, min(8.0, zoom))
         latestViewportOverride = (currentID, center, safeZoom)
         viewportSaveTask?.cancel()
         viewportSaveTask = Task { [weak self] in
@@ -1271,6 +1301,7 @@ public final class MoodboardStore {
         cancelRefinement()
         let generation = refinementGeneration
         let sessionToken = editSessionToken
+        let startEditRevision = documentEditRevision
         isRefiningActiveBoard = true
         lastError = nil
         activeBoardAgentTrace = []
@@ -1321,6 +1352,10 @@ public final class MoodboardStore {
                 }
                 guard !Task.isCancelled, let current = activeBoard, current.id == targetBoardID,
                       editSessionToken == sessionToken else { return }
+                if documentEditRevision != startEditRevision {
+                    lastError = "精修期间画布已有新改动，已跳过覆盖以保护你的修改"
+                    return
+                }
                 activeBoardAgentTrace = result.agentTrace
                 activeBoardLastSummary = result.curatedSummary
                 if !result.draftDocument.nodes.isEmpty {

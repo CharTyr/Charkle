@@ -372,7 +372,14 @@ public nonisolated enum BoardCommands {
         for node in document.nodes where movable.contains(node.id) {
             let w = max(1e-6, node.frame.width)
             let h = max(1e-6, node.frame.height)
-            let needed = max(minSide / w, minSide / h)
+            let (kindMinW, kindMinH): (Double, Double) = switch node.kind {
+            case .note: (max(minSide, 140), max(minSide, 96))
+            case .groupFrame: (max(minSide, 180), max(minSide, 120))
+            case .paletteStrip: (max(minSide, 160), max(minSide, 48))
+            case .assetRef: (max(minSide, 64), max(minSide, 48))
+            }
+            // Cap per-node minimum requirement at 1.0 so shrinking a legacy small node never forces upscaling.
+            let needed = min(1.0, max(kindMinW / w, kindMinH / h))
             if needed > minAllowedFactor { minAllowedFactor = needed }
         }
         let effectiveFactor = max(factor, minAllowedFactor)
