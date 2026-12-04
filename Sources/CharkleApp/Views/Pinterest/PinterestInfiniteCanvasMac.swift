@@ -96,6 +96,14 @@ final class PinterestSpatialNSView: NSView {
 
     private var cards: [PinterestSpatialCard] = []
     private var lastLayoutRevision: Int = -1
+    private struct SpatialCellKey: Hashable {
+        let cx: Int
+        let cy: Int
+    }
+    private let spatialCellSize: CGFloat = 512
+    private var spatialBuckets: [SpatialCellKey: [Int]] = [:]
+    private var spatialVisitStamps: [UInt32] = []
+    private var spatialVisitGeneration: UInt32 = 0
     private var trayPinIDs: Set<String> = []
     private var importedPinIDs: Set<String> = []
     private var isDark: Bool = false
@@ -240,6 +248,7 @@ final class PinterestSpatialNSView: NSView {
             let wasReset = cards.count < self.cards.count || (cards.isEmpty && !self.cards.isEmpty)
             self.cards = cards
             self.lastLayoutRevision = layoutRevision
+            rebuildSpatialIndex()
             if wasReset && bounds.width > 40 && bounds.height > 40 {
                 stopAnimationLoop()
                 camera = InfiniteSpatialCamera.centered(in: bounds.size, scale: 0.90)
@@ -278,6 +287,26 @@ final class PinterestSpatialNSView: NSView {
 
     // MARK: - Core Viewport Culling & Recycled Tile Sync (Zero-Diff 120Hz)
 
+    private func rebuildSpatialIndex() {
+        spatialBuckets.removeAll(keepingCapacity: true)
+        spatialVisitStamps = Array(repeating: 0, count: cards.count)
+        spatialVisitGeneration = 0
+        guard cards.count > 64 else { return }
+        let invCell = 1.0 / spatialCellSize
+        for (idx, card) in cards.enumerated() {
+            let rect = card.frame
+            let minCX = Int(floor(rect.minX * invCell))
+            let maxCX = Int(floor(rect.maxX * invCell))
+            let minCY = Int(floor(rect.minY * invCell))
+            let maxCY = Int(floor(rect.maxY * invCell))
+            for cy in minCY...maxCY {
+                for cx in minCX...maxCX {
+                    spatialBuckets[SpatialCellKey(cx: cx, cy: cy), default: []].append(idx)
+                }
+            }
+        }
+    }
+
     private func syncVisibleTiles() {
         guard bounds.width > 10, bounds.height > 10 else { return }
 
@@ -289,10 +318,52 @@ final class PinterestSpatialNSView: NSView {
         var visibleList: [PinterestSpatialCard] = []
         visibleList.reserveCapacity(80)
 
-        for card in cards {
-            if card.frame.intersects(expandedWorld) {
+        let invCell = 1.0 / spatialCellSize
+        let minCX = Int(floor(expandedWorld.minX * invCell))
+        let maxCX = Int(floor(expandedWorld.maxX * invCell))
+        let minCY = Int(floor(expandedWorld.minY * invCell))
+        let maxCY = Int(floor(expandedWorld.maxY * invCell))
+        let spanX = maxCX - minCX + 1
+        let spanY = maxCY - minCY + 1
+        let useSpatialIndex = !spatialBuckets.isEmpty
+            && spanX > 0 && spanY > 0
+            && spanX <= 1_024 && spanY <= 1_024
+            && (spanX * spanY) < cards.count
+
+        if useSpatialIndex {
+            spatialVisitGeneration &+= 1
+            if spatialVisitGeneration == 0 {
+                for i in spatialVisitStamps.indices { spatialVisitStamps[i] = 0 }
+                spatialVisitGeneration = 1
+            }
+            let stamp = spatialVisitGeneration
+            var candidateIndices: [Int] = []
+            candidateIndices.reserveCapacity(96)
+            for cy in minCY...maxCY {
+                for cx in minCX...maxCX {
+                    guard let bucket = spatialBuckets[SpatialCellKey(cx: cx, cy: cy)] else { continue }
+                    for idx in bucket where spatialVisitStamps[idx] != stamp {
+                        spatialVisitStamps[idx] = stamp
+                        if cards[idx].frame.intersects(expandedWorld) {
+                            candidateIndices.append(idx)
+                        }
+                    }
+                }
+            }
+            if candidateIndices.count > 1 {
+                candidateIndices.sort()
+            }
+            for idx in candidateIndices {
+                let card = cards[idx]
                 visibleSet.insert(card.id)
                 visibleList.append(card)
+            }
+        } else {
+            for card in cards {
+                if card.frame.intersects(expandedWorld) {
+                    visibleSet.insert(card.id)
+                    visibleList.append(card)
+                }
             }
         }
 
@@ -305,7 +376,9 @@ final class PinterestSpatialNSView: NSView {
             toRecycle.append(pinID)
             tile.removeFromSuperview()
             tile.prepareForReuse()
-            recycledTiles.append(tile)
+            if recycledTiles.count < 96 {
+                recycledTiles.append(tile)
+            }
         }
         for key in toRecycle {
             activeTiles.removeValue(forKey: key)

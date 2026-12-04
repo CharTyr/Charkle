@@ -133,7 +133,16 @@ public final class AppCoordinatorStore {
     @ObservationIgnored private var collapsedFolderPeekDismissTask: Task<Void, Never>?
 
     public var quickLookAssetID: UUID?
-    public var quickLookPlaylist: [UUID] = []
+    public var quickLookPlaylist: [UUID] = [] {
+        didSet {
+            var map: [UUID: Int] = Dictionary(minimumCapacity: quickLookPlaylist.count)
+            for (idx, id) in quickLookPlaylist.enumerated() where map[id] == nil {
+                map[id] = idx
+            }
+            quickLookPlaylistIndexByID = map
+        }
+    }
+    @ObservationIgnored private var quickLookPlaylistIndexByID: [UUID: Int] = [:]
     public var quickLookSeekRequest: QuickLookSeekRequest? = nil
     public private(set) var quickLookDismissRequestToken: UInt64 = 0
     @ObservationIgnored public var focusedStageAssetID: UUID? = nil
@@ -1049,8 +1058,17 @@ public final class AppCoordinatorStore {
 
     public func stepQuickLook(delta: Int) {
         guard let current = quickLookAssetID,
-              let idx = quickLookPlaylist.firstIndex(of: current),
               !quickLookPlaylist.isEmpty else { return }
+        let idx: Int
+        if let cached = quickLookPlaylistIndexByID[current],
+           cached < quickLookPlaylist.count,
+           quickLookPlaylist[cached] == current {
+            idx = cached
+        } else if let linear = quickLookPlaylist.firstIndex(of: current) {
+            idx = linear
+        } else {
+            return
+        }
         let count = quickLookPlaylist.count
         let nextIdx = ((idx + delta) % count + count) % count
         quickLookAssetID = quickLookPlaylist[nextIdx]

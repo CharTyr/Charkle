@@ -711,12 +711,12 @@ public nonisolated enum SmartDeduplicator {
         let aspectFactor = max(rA / rB, rB / rA)
         guard aspectFactor <= th.maxAspectRatioFactor else { return nil }
 
-        let colorMAD = rgbMeanAbsoluteDifference(lhs.rgb8, rhs.rgb8)
-
         let minStd = min(lhs.lumaStdDev, rhs.lumaStdDev)
         let maxStd = max(lhs.lumaStdDev, rhs.lumaStdDev)
         if minStd < 3.5 {
-            guard maxStd < 6.0, colorMAD <= th.flatImageMaxColorMAD else { return nil }
+            guard maxStd < 6.0 else { return nil }
+            let colorMAD = rgbMeanAbsoluteDifference(lhs.rgb8, rhs.rgb8)
+            guard colorMAD <= th.flatImageMaxColorMAD else { return nil }
             return max(0.0, min(1.0, 1.0 - colorMAD * 4.0))
         }
 
@@ -726,6 +726,7 @@ public nonisolated enum SmartDeduplicator {
             || (pDist <= th.altTightPHash && dDist <= th.altLooseDHash)
         guard passesHash else { return nil }
 
+        let colorMAD = rgbMeanAbsoluteDifference(lhs.rgb8, rhs.rgb8)
         guard colorMAD <= th.maxColorMAD else { return nil }
 
         let zncc = lumaZNCC(lhs.luma16, rhs.luma16)
@@ -1175,22 +1176,119 @@ public nonisolated enum SmartDeduplicator {
             }
 
         case .audio:
-            // Compare audio tracks via duration + normalized waveform envelope ZNCC
-            let audioReps = repIndices.enumerated().filter { items[$0.element].asset.waveformPeaks.count >= 12 }
-            for i in 0..<audioReps.count {
-                let (posA, idxA) = audioReps[i]
-                let a = items[idxA].asset
-                for j in (i + 1)..<audioReps.count {
-                    let (posB, idxB) = audioReps[j]
-                    let b = items[idxB].asset
-                    if let sim = audioWaveformSimilarity(
-                        durationA: a.durationSeconds,
-                        peaksA: a.waveformPeaks,
-                        durationB: b.durationSeconds,
-                        peaksB: b.waveformPeaks,
-                        sensitivity: sensitivity
-                    ) {
-                        verifiedEdges.append((posA, posB, sim, .audioWaveform))
+            // Compare audio tracks via duration window + precomputed 64-point normalized waveform envelope ZNCC.
+            let th = sensitivity.thresholds
+            struct PreparedAudio {
+                let repPos: Int
+                let duration: Double?
+                let envelope: [Double]
+                let centered: [Double]
+                let den: Double
+                let std: Double
+            }
+
+            var timed: [PreparedAudio] = []
+            var untimed: [PreparedAudio] = []
+            for (repPos, itemIdx) in repIndices.enumerated() {
+                let asset = items[itemIdx].asset
+                guard asset.waveformPeaks.count >= 12 else { continue }
+                let env = resampleNormalizedEnvelope(asset.waveformPeaks, targetCount: 64)
+                var sum = 0.0
+                for v in env { sum += v }
+                let mean = sum / 64.0
+                var centered = [Double](repeating: 0, count: 64)
+                var den = 0.0
+                for k in 0..<64 {
+                    let d = env[k] - mean
+                    centered[k] = d
+                    den += d * d
+                }
+                let std = sqrt(den / 64.0)
+                let validDuration: Double? = if let dur = asset.durationSeconds, dur.isFinite, dur > 0.2 {
+                    dur
+                } else {
+                    nil
+                }
+                let prepared = PreparedAudio(
+                    repPos: repPos,
+                    duration: validDuration,
+                    envelope: env,
+                    centered: centered,
+                    den: den,
+                    std: std
+                )
+                if validDuration != nil {
+                    timed.append(prepared)
+                } else {
+                    untimed.append(prepared)
+                }
+            }
+
+            @inline(__always)
+            func preparedSimilarity(_ a: PreparedAudio, _ b: PreparedAudio) -> Double? {
+                var mad = 0.0
+                let envA = a.envelope
+                let envB = b.envelope
+                for k in 0..<64 {
+                    mad += abs(envA[k] - envB[k])
+                }
+                mad /= 64.0
+                guard mad <= th.maxAudioEnvelopeMAD else { return nil }
+
+                if min(a.std, b.std) < 0.015 {
+                    guard max(a.std, b.std) < 0.03, mad <= 0.018 else { return nil }
+                    return max(0.0, min(0.999, 1.0 - mad * 4.0))
+                }
+                let denom = sqrt(a.den * b.den)
+                guard denom > 1e-6 else { return nil }
+                var num = 0.0
+                let cA = a.centered
+                let cB = b.centered
+                for k in 0..<64 {
+                    num += cA[k] * cB[k]
+                }
+                let zncc = num / denom
+                guard zncc >= th.minAudioWaveformZNCC else { return nil }
+                return max(0.0, min(0.999, 0.65 * zncc + 0.35 * max(0.0, 1.0 - mad * 2.0)))
+            }
+
+            // Sort timed tracks by duration ascending so exact window pruning matches brute force 100%:
+            // For dB >= dA > 0.2, min(dA, dB) == dA, so dB - dA <= max(absSec, dA * relRatio).
+            timed.sort { ($0.duration ?? 0, $0.repPos) < ($1.duration ?? 0, $1.repPos) }
+            for i in 0..<timed.count {
+                let a = timed[i]
+                let dA = a.duration ?? 0
+                let maxDiff = max(th.audioDurationAbsSeconds, dA * th.audioDurationRelRatio)
+                let maxAllowed = dA + maxDiff
+                for j in (i + 1)..<timed.count {
+                    let b = timed[j]
+                    let dB = b.duration ?? 0
+                    if dB > maxAllowed { break }
+                    if let sim = preparedSimilarity(a, b) {
+                        let lo = min(a.repPos, b.repPos)
+                        let hi = max(a.repPos, b.repPos)
+                        verifiedEdges.append((lo, hi, sim, .audioWaveform))
+                    }
+                }
+            }
+            // Tracks with missing, non-finite, or <= 0.2s duration skip the duration guard (original fallback).
+            if !untimed.isEmpty {
+                for i in 0..<untimed.count {
+                    let a = untimed[i]
+                    for j in (i + 1)..<untimed.count {
+                        let b = untimed[j]
+                        if let sim = preparedSimilarity(a, b) {
+                            let lo = min(a.repPos, b.repPos)
+                            let hi = max(a.repPos, b.repPos)
+                            verifiedEdges.append((lo, hi, sim, .audioWaveform))
+                        }
+                    }
+                    for b in timed {
+                        if let sim = preparedSimilarity(a, b) {
+                            let lo = min(a.repPos, b.repPos)
+                            let hi = max(a.repPos, b.repPos)
+                            verifiedEdges.append((lo, hi, sim, .audioWaveform))
+                        }
                     }
                 }
             }
@@ -1269,9 +1367,20 @@ public nonisolated enum SmartDeduplicator {
                     let lo = min(i, j)
                     let hi = max(i, j)
                     guard lo != hi else { return }
+                    let left = fpReps[lo]
+                    let right = fpReps[hi]
+                    // Fast 2-cycle pHash/dHash & aspect rejection BEFORE inserting into checkedPairs
+                    // avoids bloating the deduplication Set with millions of LSH false-positive collisions.
+                    let rA = max(0.05, left.fp.aspectRatio)
+                    let rB = max(0.05, right.fp.aspectRatio)
+                    guard max(rA / rB, rB / rA) <= th.maxAspectRatioFactor else { return }
+                    if left.fp.lumaStdDev >= 3.5 && right.fp.lumaStdDev >= 3.5 {
+                        if (left.fp.pHash ^ right.fp.pHash).nonzeroBitCount > maxP { return }
+                        if (left.fp.dHash ^ right.fp.dHash).nonzeroBitCount > maxD { return }
+                    }
                     let pairKey = (UInt64(lo) << 32) | UInt64(hi)
                     guard checkedPairs.insert(pairKey).inserted else { return }
-                    checkVisualPair(fpReps[lo], fpReps[hi])
+                    checkVisualPair(left, right)
                 }
 
                 func evaluateBucket(_ bucketList: [Int], secondaryShift: UInt64) {

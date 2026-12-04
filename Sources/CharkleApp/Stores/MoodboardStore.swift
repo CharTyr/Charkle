@@ -877,12 +877,12 @@ public final class MoodboardStore {
             }
 
             guard let anchorID = targetAssetID else {
-                // Board empty: pull recent library items as candidates
-                if let recent = try? await engine.fetchAssets(matching: FilterCriteria(sortBy: .newest)) {
+                // Board empty: pull recent library items with a bounded SQL limit instead of fetching the whole library.
+                if let recent = try? await engine.fetchRecentAssets(limit: 24) {
                     guard !Task.isCancelled,
                           self.candidateRequestGeneration == gen,
                           self.activeBoard?.id == boardID else { return }
-                    let nextPool = recent.prefix(24).map {
+                    let nextPool = recent.map {
                         ScoredAsset(asset: $0, score: 0.7, matchReasons: ["素材库推荐"])
                     }
                     if self.candidatePool != nextPool {

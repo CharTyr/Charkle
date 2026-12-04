@@ -123,13 +123,35 @@ nonisolated struct SyncClocks: Codable, Sendable {
 nonisolated enum SyncFields {
     private static let jsonOptions: JSONSerialization.WritingOptions = [.fragmentsAllowed, .sortedKeys]
 
+    private static func isIdenticalJSONScalar(_ lhs: Any, _ rhs: Any) -> Bool {
+        if let ls = lhs as? NSString, let rs = rhs as? NSString {
+            return ls.isEqual(to: rs as String)
+        }
+        if lhs is NSNull && rhs is NSNull {
+            return true
+        }
+        if let ln = lhs as? NSNumber, let rn = rhs as? NSNumber {
+            // Distinguish CFBoolean from numeric 0/1 before checking NSNumber equality.
+            guard CFGetTypeID(ln) == CFGetTypeID(rn) else { return false }
+            return ln.isEqual(to: rn)
+        }
+        return false
+    }
+
     static func diff<T: Encodable>(_ value: T, _ previous: T?, excluding: Set<String>) throws -> [String: Data] {
         let fields = try object(value)
         let old: [String: Any] = if let previous { try object(previous) } else { [:] }
         var changes: [String: Data] = [:]
-        for key in Set(fields.keys).union(old.keys).subtracting(excluding) {
-            let newValue = try JSONSerialization.data(withJSONObject: fields[key] ?? NSNull(), options: jsonOptions)
-            let oldValue = try old[key].map { try JSONSerialization.data(withJSONObject: $0, options: jsonOptions) }
+        changes.reserveCapacity(fields.count)
+        let allKeys: Set<String> = old.isEmpty ? Set(fields.keys) : Set(fields.keys).union(old.keys)
+        for key in allKeys where !excluding.contains(key) {
+            let rawNew = fields[key]
+            let rawOld = old[key]
+            if let rawNew, let rawOld, isIdenticalJSONScalar(rawNew, rawOld) {
+                continue
+            }
+            let newValue = try JSONSerialization.data(withJSONObject: rawNew ?? NSNull(), options: jsonOptions)
+            let oldValue = try rawOld.map { try JSONSerialization.data(withJSONObject: $0, options: jsonOptions) }
             if newValue != oldValue { changes[key] = newValue }
         }
         return changes
@@ -164,20 +186,31 @@ nonisolated func tagMap(_ tags: [String]) -> [String: String] {
     return result
 }
 
+private nonisolated struct LocalAssetApplyOverrides: Sendable {
+    let isLocalOriginalCached: Bool
+    let linkedOriginalPath: String?
+    let driveFileID: String?
+}
+
 extension LibraryDatabase {
     func deviceID() throws -> String {
-        if let id: String = try state("deviceID") { return id }
-        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        try setState("deviceID", id)
-        return id
+        try cachedDeviceIdentifier()
     }
 
     func record(_ change: SyncOperation.Change, projectLocation: Bool = true) throws {
+        try record(change, projectLocation: projectLocation, localAssetOverrides: nil)
+    }
+
+    private func record(
+        _ change: SyncOperation.Change,
+        projectLocation: Bool,
+        localAssetOverrides: LocalAssetApplyOverrides?
+    ) throws {
         let previous: Int64 = try state("hlc") ?? 0
         let now = Int64(Date().timeIntervalSince1970 * 1_000) * 1_024
         let stamp = SyncStamp(time: max(now, previous + 1), device: try deviceID())
         let op = SyncOperation(stamp: stamp, change: change, projectLocation: projectLocation ? nil : false)
-        try apply(op)
+        try apply(op, localAssetOverrides: localAssetOverrides)
         try appendOp(op)
     }
 
@@ -195,7 +228,14 @@ extension LibraryDatabase {
             if asset.driveFileID?.hasPrefix("mounted-") == true { asset.driveFileID = nil }
         }
         let delta = try AssetChanges(asset, diff: prior)
-        if !delta.isEmpty { try record(.asset(delta), projectLocation: projectLocation) }
+        let overrides = LocalAssetApplyOverrides(
+            isLocalOriginalCached: value.isLocalOriginalCached,
+            linkedOriginalPath: value.linkedOriginalPath,
+            driveFileID: value.driveFileID
+        )
+        if !delta.isEmpty {
+            try record(.asset(delta), projectLocation: projectLocation, localAssetOverrides: overrides)
+        }
         var saved = try self.asset(id: value.id) ?? value
         let needsLocalMetadataWrite = (delta.isEmpty && existing == nil)
             || saved.isLocalOriginalCached != value.isLocalOriginalCached
@@ -288,6 +328,10 @@ extension LibraryDatabase {
     }
 
     func apply(_ op: SyncOperation) throws {
+        try apply(op, localAssetOverrides: nil)
+    }
+
+    private func apply(_ op: SyncOperation, localAssetOverrides: LocalAssetApplyOverrides?) throws {
         let stamp = op.stamp
         guard stamp.time > 0, stamp.time < Int64.max - 1 else {
             throw DriveTransportError.invalidResponse("Invalid sync clock.")
@@ -369,6 +413,13 @@ extension LibraryDatabase {
                     try remapDiscoveredAsset(duplicate, to: delta.id)
                 } else {
                     merged.driveFileID = current.driveFileID
+                }
+            }
+            if let localAssetOverrides {
+                merged.isLocalOriginalCached = localAssetOverrides.isLocalOriginalCached
+                merged.linkedOriginalPath = localAssetOverrides.linkedOriginalPath
+                if localAssetOverrides.driveFileID?.hasPrefix("mounted-") == true {
+                    merged.driveFileID = localAssetOverrides.driveFileID
                 }
             }
             try put(merged)
@@ -549,12 +600,17 @@ extension LibraryDatabase {
 
     private func migrateProjection(_ name: String) throws -> String {
         let key = "projection." + name
-        guard let legacy: [String: String] = try state(key) else { return key }
+        if isProjectionMigrated(name) { return key }
+        guard let legacy: [String: String] = try state(key) else {
+            markProjectionMigrated(name)
+            return key
+        }
         for (id, version) in legacy {
             let entry = key + "." + id
             if try state(entry, as: String.self) == nil { try setState(entry, version) }
         }
         try setState(key, Optional<[String: String]>.none)
+        markProjectionMigrated(name)
         return key
     }
 

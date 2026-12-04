@@ -59,7 +59,16 @@ public struct GalleryFilmstripView: View {
     public let onUnstackVersion: ((UUID) -> Void)?
     public let onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
 
+    private struct AssetsIndexKey: Equatable {
+        let count: Int
+        let firstID: UUID?
+        let lastID: UUID?
+        let bufferAddress: UInt
+    }
+
     @State private var focusedAssetID: UUID?
+    @State private var cachedIndexKey: AssetsIndexKey?
+    @State private var cachedAssetIndexByID: [UUID: Int] = [:]
     @State private var previewImage: NSImage?
     @State private var previewImageAssetID: UUID?
     @State private var activeOriginalURL: URL?
@@ -166,11 +175,38 @@ public struct GalleryFilmstripView: View {
         self.onReorderAssets = onReorderAssets
     }
 
+    private var currentAssetsIndexKey: AssetsIndexKey {
+        let addr: UInt = assets.withUnsafeBufferPointer { buf in
+            buf.baseAddress.map { UInt(bitPattern: $0) } ?? 0
+        }
+        return AssetsIndexKey(
+            count: assets.count,
+            firstID: assets.first?.id,
+            lastID: assets.last?.id,
+            bufferAddress: addr
+        )
+    }
+
+    private func buildAssetIndexByID() -> [UUID: Int] {
+        var map: [UUID: Int] = Dictionary(minimumCapacity: assets.count)
+        for (idx, asset) in assets.enumerated() {
+            map[asset.id] = idx
+        }
+        return map
+    }
+
+    private func indexOfAsset(id: UUID) -> Int? {
+        if let idx = cachedAssetIndexByID[id], idx < assets.count, assets[idx].id == id {
+            return idx
+        }
+        return assets.firstIndex(where: { $0.id == id })
+    }
+
     private func resolveActiveSelection() -> (asset: AssetRecord, index: Int)? {
-        if let id = focusedAssetID, let idx = assets.firstIndex(where: { $0.id == id }) {
+        if let id = focusedAssetID, let idx = indexOfAsset(id: id) {
             return (assets[idx], idx)
         }
-        if let firstSelected = selectedAssetIDs.first, let idx = assets.firstIndex(where: { $0.id == firstSelected }) {
+        if let firstSelected = selectedAssetIDs.first, let idx = indexOfAsset(id: firstSelected) {
             return (assets[idx], idx)
         }
         guard let first = assets.first else { return nil }
@@ -332,6 +368,7 @@ public struct GalleryFilmstripView: View {
             // Bottom Horizontal Filmstrip Scrubber (isolated from zoom/pan/rotation stage state)
             FilmstripScrubberBar(
                 assets: assets,
+                assetIndexByID: cachedAssetIndexByID,
                 activeAssetID: currentAssetID,
                 selectedAssetIDs: selectedAssetIDs,
                 loader: loader,
@@ -373,7 +410,16 @@ public struct GalleryFilmstripView: View {
                     activeOriginalURL = nil
                 }
             }
+            .onChange(of: currentAssetsIndexKey) { _, newKey in
+                cachedIndexKey = newKey
+                cachedAssetIndexByID = buildAssetIndexByID()
+            }
             .onAppear {
+                let key = currentAssetsIndexKey
+                if cachedIndexKey != key {
+                    cachedIndexKey = key
+                    cachedAssetIndexByID = buildAssetIndexByID()
+                }
                 if let first = currentAsset {
                     focusedAssetID = first.id
                     onFocusedAssetChanged?(first.id)
@@ -1338,7 +1384,7 @@ public struct GalleryFilmstripView: View {
             } else {
                 selectedAssetIDs.insert(item.id)
             }
-        } else if mods.contains(.shift), let anchor = previousAnchor, let target = assets.firstIndex(where: { $0.id == item.id }) {
+        } else if mods.contains(.shift), let anchor = previousAnchor, let target = indexOfAsset(id: item.id) {
             let lo = min(anchor, target)
             let hi = max(anchor, target)
             for idx in lo...hi {
@@ -1379,7 +1425,7 @@ public struct GalleryFilmstripView: View {
             previewImageAssetID = nil
             previewImage = nil
         }
-        let targetIdx = assets.firstIndex(where: { $0.id == id })
+        let targetIdx = indexOfAsset(id: id)
         let targetAsset = targetIdx.map { assets[$0] }
         if let center = targetIdx {
             let lo = max(0, center - 6)
@@ -1437,6 +1483,7 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let assets: [AssetRecord]
+    let assetIndexByID: [UUID: Int]
     let activeAssetID: UUID?
     let selectedAssetIDs: Set<UUID>
     let loader: ThumbnailImageLoader
@@ -1458,7 +1505,13 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: 8) {
-                    ForEach(Array(assets.enumerated()), id: \.element.id) { idx, item in
+                    ForEach(assets) { item in
+                        let idx: Int = {
+                            if let cached = assetIndexByID[item.id], cached < assets.count, assets[cached].id == item.id {
+                                return cached
+                            }
+                            return assets.firstIndex(where: { $0.id == item.id }) ?? 0
+                        }()
                         cell(for: item, index: idx)
                     }
                 }
@@ -1563,6 +1616,7 @@ private struct FilmstripScrubberBar<ContextMenuContent: View>: View {
                 targetIndex: index,
                 cardWidth: thumbW,
                 assets: assets,
+                assetIndexByID: assetIndexByID,
                 activeDragSession: $activeDragSession,
                 dropIndicator: $dropIndicator,
                 onReorderAssets: onReorderAssets
@@ -1629,6 +1683,7 @@ private struct FilmstripCardDropDelegate: DropDelegate {
     let targetIndex: Int
     let cardWidth: CGFloat
     let assets: [AssetRecord]
+    let assetIndexByID: [UUID: Int]
     @Binding var activeDragSession: FilmstripDragSession?
     @Binding var dropIndicator: (targetID: UUID, zone: AssetReorderZone)?
     let onReorderAssets: (([UUID], UUID, AssetReorderZone) -> Void)?
@@ -1649,8 +1704,11 @@ private struct FilmstripCardDropDelegate: DropDelegate {
     }
 
     private func resolvedZone(for location: CGPoint, draggedIDs: [UUID]) -> AssetReorderZone {
-        let sourceIndices = draggedIDs.compactMap { id in
-            assets.firstIndex(where: { $0.id == id })
+        let sourceIndices = draggedIDs.compactMap { id -> Int? in
+            if let cached = assetIndexByID[id], cached < assets.count, assets[cached].id == id {
+                return cached
+            }
+            return assets.firstIndex(where: { $0.id == id })
         }
         let sourceIdx = sourceIndices.min() ?? -1
         return CustomAssetOrderEngine.resolveReorderZone(

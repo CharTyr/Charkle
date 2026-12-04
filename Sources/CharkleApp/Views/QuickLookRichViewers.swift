@@ -1490,6 +1490,8 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
         var loadedAutoPlay: Bool = false
         var wasSuspended: Bool = false
         weak var captureBridge: StreamingFrameCaptureBridge?
+        weak var registeredBridge: StreamingFrameCaptureBridge?
+        weak var registeredWebView: WKWebView?
     }
 
     func makeCoordinator() -> Coordinator {
@@ -1506,7 +1508,7 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
         webView.customUserAgent = embed.userAgent
         context.coordinator.captureBridge = captureBridge
         context.coordinator.wasSuspended = isPlaybackSuspended
-        registerSnapshotBridge(for: webView, ownerID: context.coordinator.bridgeOwnerID)
+        registerSnapshotBridgeIfNeeded(for: webView, coordinator: context.coordinator)
         // Defer loading embeds while suspended behind modal overlays to prevent phantom audio.
         if !isPlaybackSuspended {
             loadEmbed(embed, into: webView, coordinator: context.coordinator)
@@ -1516,7 +1518,7 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
 
     func updateNSView(_ nsView: WKWebView, context: Context) {
         context.coordinator.captureBridge = captureBridge
-        registerSnapshotBridge(for: nsView, ownerID: context.coordinator.bridgeOwnerID)
+        registerSnapshotBridgeIfNeeded(for: nsView, coordinator: context.coordinator)
         if context.coordinator.loadedEmbed != embed || context.coordinator.loadedAutoPlay != autoPlay {
             nsView.customUserAgent = embed.userAgent
             if !isPlaybackSuspended {
@@ -1540,6 +1542,8 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) {
         coordinator.captureBridge?.unregister(ownerID: coordinator.bridgeOwnerID)
+        coordinator.registeredBridge = nil
+        coordinator.registeredWebView = nil
         nsView.pauseAllMediaPlayback(completionHandler: nil)
         nsView.closeAllMediaPresentations(completionHandler: nil)
         nsView.stopLoading()
@@ -1547,7 +1551,14 @@ private struct EmbedStreamWebPlayerViewMac: NSViewRepresentable {
         coordinator.loadedEmbed = nil
     }
 
-    private func registerSnapshotBridge(for webView: WKWebView, ownerID: UUID) {
+    private func registerSnapshotBridgeIfNeeded(for webView: WKWebView, coordinator: Coordinator) {
+        if coordinator.registeredBridge === captureBridge && coordinator.registeredWebView === webView {
+            return
+        }
+        coordinator.registeredBridge?.unregister(ownerID: coordinator.bridgeOwnerID)
+        coordinator.registeredBridge = captureBridge
+        coordinator.registeredWebView = webView
+        let ownerID = coordinator.bridgeOwnerID
         captureBridge.register(ownerID: ownerID) { [weak webView] in
             guard let webView else { return nil }
             let config = WKSnapshotConfiguration()

@@ -38,6 +38,7 @@ public final class LibraryStore {
     public private(set) var cachedRecentActivityAssets: [AssetRecord] = []
     public private(set) var activeAssetCount: Int = 0
     public private(set) var untaggedAssetCount: Int = 0
+    public private(set) var trashedAssetCount: Int = 0
 
     /// Total number of assets stored across the entire library (including trashed items),
     /// unaffected by current destination or search/visual filters.
@@ -161,6 +162,10 @@ public final class LibraryStore {
     @ObservationIgnored private var isUpdatingAssetsInPlace: Bool = false
     @ObservationIgnored private var suppressAssetsRevisionIncrement: Bool = false
     @ObservationIgnored private var suppressDerivedAssetRebuild: Bool = false
+    @ObservationIgnored private var hasBuiltFolderDerivedCaches: Bool = false
+    @ObservationIgnored private var assetDerivedCachesDirty: Bool = true
+    @ObservationIgnored private var recentActivityCacheDirty: Bool = true
+    @ObservationIgnored private var sidebarTagCachesDirty: Bool = true
     @ObservationIgnored private var savedSortByBeforeRecent: CharkleCore.SortOrder? = nil
     private static let recentTagsDefaultsKey = "com.charkle.recentlyTouchedTags"
     private static let tagUsageFreqDefaultsKey = "com.charkle.tagUsageFrequency"
@@ -396,6 +401,9 @@ public final class LibraryStore {
     public func exitMinimalCaptureMode() {
         isMinimalCaptureMode = false
         minimalRefreshGeneration &+= 1
+        assetDerivedCachesDirty = true
+        recentActivityCacheDirty = true
+        sidebarTagCachesDirty = true
         thumbnailLoader.setLowResourceMode(false)
         if hasBootstrapped { startOriginalsWatcherIfNeeded() }
     }
@@ -626,20 +634,43 @@ public final class LibraryStore {
                         }
                     }
 
-                    self.isBatchUpdating = true
-                    if self.smartFolders != smartList { self.smartFolders = smartList }
-                    if self.allAssetsByID != nextAllByID { self.allAssetsByID = nextAllByID }
-                    if self.folders != folderList { self.folders = folderList }
+                    let smartFoldersChanged = self.smartFolders != smartList
+                    let allAssetsChanged = self.allAssetsByID != nextAllByID
+                    let foldersChanged = self.folders != folderList
                     let sortedTags = self.sortTagCounts(tags)
-                    if self.tagCounts != sortedTags { self.tagCounts = sortedTags }
+                    let tagsChanged = self.tagCounts != sortedTags
+
+                    self.isBatchUpdating = true
+                    if smartFoldersChanged { self.smartFolders = smartList }
+                    if allAssetsChanged { self.allAssetsByID = nextAllByID }
+                    if foldersChanged { self.folders = folderList }
+                    if tagsChanged { self.tagCounts = sortedTags }
                     if self.inboxCount != inbox { self.inboxCount = inbox }
                     self.isBatchUpdating = false
 
-                    self.rebuildFolderDerivedCaches()
-                    self.rebuildAssetDerivedCaches()
-                    self.rebuildSidebarTagCaches()
-                    self.rebuildRecentActivityCache()
-                    self.invalidateInspectorContext()
+                    let hadDirtyAssets = allAssetsChanged || self.assetDerivedCachesDirty
+                    if foldersChanged || !self.hasBuiltFolderDerivedCaches {
+                        self.rebuildFolderDerivedCaches()
+                    }
+                    if hadDirtyAssets {
+                        self.rebuildAssetDerivedCaches()
+                    } else {
+                        if foldersChanged {
+                            self.rebuildFolderAssetRollupCaches()
+                        }
+                        if smartFoldersChanged {
+                            self.rebuildSmartFolderCountCaches()
+                        }
+                    }
+                    if tagsChanged || self.sidebarTagCachesDirty {
+                        self.rebuildSidebarTagCaches()
+                    }
+                    if allAssetsChanged || self.recentActivityCacheDirty {
+                        self.rebuildRecentActivityCache()
+                    }
+                    if hadDirtyAssets {
+                        self.invalidateInspectorContext()
+                    }
                 }
                 if assetsGen == self.assetsRequestGeneration,
                    self.filter == requestedFilter,
@@ -909,6 +940,86 @@ public final class LibraryStore {
         cachedRecentFrequentSidebarTags
     }
 
+    @inline(__always)
+    private static func compareUUIDLessThan(_ lhs: UUID, _ rhs: UUID) -> Bool {
+        let a = lhs.uuid
+        let b = rhs.uuid
+        if a.0 != b.0 { return a.0 < b.0 }
+        if a.1 != b.1 { return a.1 < b.1 }
+        if a.2 != b.2 { return a.2 < b.2 }
+        if a.3 != b.3 { return a.3 < b.3 }
+        if a.4 != b.4 { return a.4 < b.4 }
+        if a.5 != b.5 { return a.5 < b.5 }
+        if a.6 != b.6 { return a.6 < b.6 }
+        if a.7 != b.7 { return a.7 < b.7 }
+        if a.8 != b.8 { return a.8 < b.8 }
+        if a.9 != b.9 { return a.9 < b.9 }
+        if a.10 != b.10 { return a.10 < b.10 }
+        if a.11 != b.11 { return a.11 < b.11 }
+        if a.12 != b.12 { return a.12 < b.12 }
+        if a.13 != b.13 { return a.13 < b.13 }
+        if a.14 != b.14 { return a.14 < b.14 }
+        return a.15 < b.15
+    }
+
+    /// O(1) index lookup into the currently displayed `assets` slice.
+    public func visibleAssetIndex(for id: UUID) -> Int? {
+        if let idx = visibleAssetIndexByID[id], idx < assets.count, assets[idx].id == id {
+            return idx
+        }
+        return nil
+    }
+
+    private func stageAllAssetsForUpcomingRefresh(_ mutate: () -> Void) {
+        suppressDerivedAssetRebuild = true
+        mutate()
+        suppressDerivedAssetRebuild = false
+        assetDerivedCachesDirty = true
+        recentActivityCacheDirty = true
+    }
+
+    private func canSkipDerivedRebuildForInPlaceUpdate(_ updated: AssetRecord, previous: AssetRecord?) -> Bool {
+        smartFolders.isEmpty
+            && previous?.folderID == updated.folderID
+            && previous?.isTrashed == updated.isTrashed
+            && previous?.tags == updated.tags
+            && previous?.pinnedOffline == updated.pinnedOffline
+            && previous?.richMetadata?.versionStack == updated.richMetadata?.versionStack
+    }
+
+    private func syncVisibleAndRecentInPlace(_ updated: AssetRecord, previous: AssetRecord?) {
+        if let idx = visibleAssetIndexByID[updated.id], idx < assets.count, assets[idx].id == updated.id {
+            isUpdatingAssetsInPlace = true
+            assets[idx] = updated
+            isUpdatingAssetsInPlace = false
+        }
+        if !cachedRecentActivityAssets.isEmpty,
+           previous?.isTrashed == updated.isTrashed,
+           previous?.recentActivityDate == updated.recentActivityDate,
+           previous?.richMetadata?.versionStack == updated.richMetadata?.versionStack {
+            if let recentIdx = cachedRecentActivityAssets.firstIndex(where: { $0.id == updated.id }) {
+                var nextRecent = cachedRecentActivityAssets
+                nextRecent[recentIdx] = updated
+                cachedRecentActivityAssets = nextRecent
+            }
+        } else {
+            rebuildRecentActivityCache()
+        }
+    }
+
+    private func replaceSingleAssetInPlace(
+        _ updated: AssetRecord,
+        preserveDerivedCachesIfUnchanged: Bool
+    ) {
+        let previous = allAssetsByID[updated.id]
+        let canSkipDerived = preserveDerivedCachesIfUnchanged
+            && canSkipDerivedRebuildForInPlaceUpdate(updated, previous: previous)
+        if canSkipDerived { suppressDerivedAssetRebuild = true }
+        allAssetsByID[updated.id] = updated
+        if canSkipDerived { suppressDerivedAssetRebuild = false }
+        syncVisibleAndRecentInPlace(updated, previous: previous)
+    }
+
     /// Rebuilds the cached recent-activity list (called on data mutations, never inside SwiftUI view body).
     private func rebuildRecentActivityCache() {
         let sortedActive = allAssetsByID.values
@@ -917,9 +1028,10 @@ public final class LibraryStore {
                 let ld = lhs.recentActivityDate
                 let rd = rhs.recentActivityDate
                 if ld != rd { return ld > rd }
-                return lhs.id.uuidString < rhs.id.uuidString
+                return Self.compareUUIDLessThan(lhs.id, rhs.id)
             }
         cachedRecentActivityAssets = foldVersionStacks(sortedActive, onlyTrashed: false)
+        recentActivityCacheDirty = false
     }
 
     /// Recent assets ranked by most recent save or open activity (for the Notch Shelf filmstrip & waterfall),
@@ -931,7 +1043,7 @@ public final class LibraryStore {
                     let ld = $0.recentActivityDate
                     let rd = $1.recentActivityDate
                     if ld != rd { return ld > rd }
-                    return $0.id.uuidString < $1.id.uuidString
+                    return Self.compareUUIDLessThan($0.id, $1.id)
                 },
                 onlyTrashed: false
             )
@@ -989,13 +1101,7 @@ public final class LibraryStore {
 
     private func publishUpdatedAssetThumbnail(_ updated: AssetRecord) {
         thumbnailLoader.invalidate(assetID: updated.id)
-        allAssetsByID[updated.id] = updated
-        if let idx = visibleAssetIndexByID[updated.id], idx < assets.count, assets[idx].id == updated.id {
-            isUpdatingAssetsInPlace = true
-            assets[idx] = updated
-            isUpdatingAssetsInPlace = false
-        }
-        rebuildRecentActivityCache()
+        replaceSingleAssetInPlace(updated, preserveDerivedCachesIfUnchanged: true)
     }
 
     @discardableResult
@@ -1005,13 +1111,12 @@ public final class LibraryStore {
             // Invalidate targeted thumbnail caches BEFORE publishing the updated AssetRecord so Masonry,
             // Filmstrip, Ring, Inspector, and Quick Look never decode or retain stale cover images.
             thumbnailLoader.invalidate(assetID: updated.id)
+            let previous = allAssetsByID[updated.id]
+            let canSkipDerived = canSkipDerivedRebuildForInPlaceUpdate(updated, previous: previous)
+            if canSkipDerived { suppressDerivedAssetRebuild = true }
             allAssetsByID[updated.id] = updated
-            if let idx = visibleAssetIndexByID[updated.id], idx < assets.count, assets[idx].id == updated.id {
-                isUpdatingAssetsInPlace = true
-                assets[idx] = updated
-                isUpdatingAssetsInPlace = false
-            }
-            rebuildRecentActivityCache()
+            if canSkipDerived { suppressDerivedAssetRebuild = false }
+            syncVisibleAndRecentInPlace(updated, previous: previous)
             return updated
         } catch {
             lastError = error.localizedDescription
@@ -1337,16 +1442,25 @@ public final class LibraryStore {
             async let fetchedInbox = engine.inboxCount()
             let (folderList, smartList, tags, inbox) = try await (fetchedFolders, fetchedSmartFolders, fetchedTags, fetchedInbox)
             let sortedTags = sortTagCounts(tags)
+            let foldersChanged = folders != folderList
+            let smartFoldersChanged = smartFolders != smartList
+            let tagsChanged = tagCounts != sortedTags
             isBatchUpdating = true
-            if folders != folderList { folders = folderList }
-            if smartFolders != smartList { smartFolders = smartList }
-            if tagCounts != sortedTags { tagCounts = sortedTags }
+            if foldersChanged { folders = folderList }
+            if smartFoldersChanged { smartFolders = smartList }
+            if tagsChanged { tagCounts = sortedTags }
             if inboxCount != inbox { inboxCount = inbox }
             isBatchUpdating = false
-            rebuildFolderDerivedCaches()
-            rebuildFolderAssetRollupCaches()
-            rebuildSmartFolderCountCaches()
-            rebuildSidebarTagCaches()
+            if foldersChanged || !hasBuiltFolderDerivedCaches {
+                rebuildFolderDerivedCaches()
+                rebuildFolderAssetRollupCaches()
+            }
+            if smartFoldersChanged {
+                rebuildSmartFolderCountCaches()
+            }
+            if tagsChanged || sidebarTagCachesDirty {
+                rebuildSidebarTagCaches()
+            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -2026,6 +2140,7 @@ public final class LibraryStore {
         if cachedFlattenedFolderHierarchy != flattened { cachedFlattenedFolderHierarchy = flattened }
         if cachedFolderBreadcrumbs != breadcrumbs { cachedFolderBreadcrumbs = breadcrumbs }
         if cachedFolderDisplayPaths != displayPaths { cachedFolderDisplayPaths = displayPaths }
+        hasBuiltFolderDerivedCaches = true
     }
 
     private func rebuildAssetDerivedCaches() {
@@ -2049,6 +2164,7 @@ public final class LibraryStore {
 
         var nextActive = 0
         var nextUntagged = 0
+        var nextTrashed = 0
         var directActive: [UUID: Int] = [:]
         var directUnpinned: [UUID: Int] = [:]
         let currentSmartFolders = smartFolders
@@ -2078,6 +2194,8 @@ public final class LibraryStore {
                         directUnpinned[fid, default: 0] += 1
                     }
                 }
+            } else {
+                nextTrashed += 1
             }
             if !currentSmartFolders.isEmpty {
                 for sf in currentSmartFolders where sf.rule.matches(asset) {
@@ -2092,7 +2210,9 @@ public final class LibraryStore {
 
         if activeAssetCount != nextActive { activeAssetCount = nextActive }
         if untaggedAssetCount != nextUntagged { untaggedAssetCount = nextUntagged }
+        if trashedAssetCount != nextTrashed { trashedAssetCount = nextTrashed }
         if cachedSmartFolderCounts != smartCounts { cachedSmartFolderCounts = smartCounts }
+        assetDerivedCachesDirty = false
         rebuildFolderAssetRollupCaches()
     }
 
@@ -2249,6 +2369,7 @@ public final class LibraryStore {
 
         if cachedTopTenSidebarTags != nextTopTen { cachedTopTenSidebarTags = nextTopTen }
         if cachedRecentFrequentSidebarTags != nextRecentFrequent { cachedRecentFrequentSidebarTags = nextRecentFrequent }
+        sidebarTagCachesDirty = false
     }
 
     // MARK: - Ingestion (Single Source of Truth)
@@ -2317,11 +2438,11 @@ public final class LibraryStore {
                 inboxCount = (try? await engine.inboxCount()) ?? inboxCount
                 return created
             }
-            suppressDerivedAssetRebuild = true
-            for item in created {
-                allAssetsByID[item.id] = item
+            stageAllAssetsForUpcomingRefresh {
+                for item in created {
+                    allAssetsByID[item.id] = item
+                }
             }
-            suppressDerivedAssetRebuild = false
             await refreshAll()
             return created
         } catch {
@@ -2353,11 +2474,11 @@ public final class LibraryStore {
                 results.append(result)
                 anyImported = anyImported || !result.importedAssets.isEmpty || result.createdFolderCount > 0
                 if !isMinimalCaptureMode {
-                    suppressDerivedAssetRebuild = true
-                    for item in result.importedAssets {
-                        allAssetsByID[item.id] = item
+                    stageAllAssetsForUpcomingRefresh {
+                        for item in result.importedAssets {
+                            allAssetsByID[item.id] = item
+                        }
                     }
-                    suppressDerivedAssetRebuild = false
                 }
             } catch {
                 lastError = error.localizedDescription
@@ -2399,11 +2520,11 @@ public final class LibraryStore {
                 results.append(result)
                 anyImported = anyImported || !result.importedAssets.isEmpty || result.createdBoardID != nil
                 if !isMinimalCaptureMode {
-                    suppressDerivedAssetRebuild = true
-                    for item in result.importedAssets {
-                        allAssetsByID[item.id] = item
+                    stageAllAssetsForUpcomingRefresh {
+                        for item in result.importedAssets {
+                            allAssetsByID[item.id] = item
+                        }
                     }
-                    suppressDerivedAssetRebuild = false
                 }
             } catch {
                 lastError = error.localizedDescription
@@ -2588,9 +2709,9 @@ public final class LibraryStore {
             for item in updated {
                 nextAll[item.id] = item
             }
-            suppressDerivedAssetRebuild = true
-            allAssetsByID = nextAll
-            suppressDerivedAssetRebuild = false
+            stageAllAssetsForUpcomingRefresh {
+                allAssetsByID = nextAll
+            }
             await refreshAll()
             return true
         } catch {
@@ -2639,10 +2760,7 @@ public final class LibraryStore {
                 input: input,
                 thumbnailData: thumbnailData
             )
-            allAssetsByID[updated.id] = updated
-            if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
-                assets[idx] = updated
-            }
+            replaceSingleAssetInPlace(updated, preserveDerivedCachesIfUnchanged: true)
             return updated
         } catch {
             lastError = error.localizedDescription
@@ -2654,10 +2772,7 @@ public final class LibraryStore {
     public func deleteVideoClipAnnotation(assetID: UUID, clipID: UUID) async -> AssetRecord? {
         do {
             let updated = try await engine.deleteVideoClipAnnotation(assetID: assetID, clipID: clipID)
-            allAssetsByID[updated.id] = updated
-            if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
-                assets[idx] = updated
-            }
+            replaceSingleAssetInPlace(updated, preserveDerivedCachesIfUnchanged: true)
             return updated
         } catch {
             lastError = error.localizedDescription
@@ -2681,10 +2796,7 @@ public final class LibraryStore {
                 fileURL: fileURL,
                 storagePolicy: storagePolicy
             )
-            allAssetsByID[updated.id] = updated
-            if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
-                assets[idx] = updated
-            }
+            replaceSingleAssetInPlace(updated, preserveDerivedCachesIfUnchanged: true)
             thumbnailLoader.invalidate(assetIDs: [assetID])
             return updated
         } catch {
@@ -2706,10 +2818,7 @@ public final class LibraryStore {
             let report = try await engine.releaseBookmarkLocalVideos(assetIDs: assetIDs, forcePinned: forcePinned)
             for id in report.releasedAssetIDs {
                 if let fresh = try? await engine.fetchAsset(id: id) {
-                    allAssetsByID[id] = fresh
-                    if let idx = assets.firstIndex(where: { $0.id == id }) {
-                        assets[idx] = fresh
-                    }
+                    replaceSingleAssetInPlace(fresh, preserveDerivedCachesIfUnchanged: true)
                 }
             }
             return report
@@ -2725,10 +2834,7 @@ public final class LibraryStore {
             let report = try await engine.releaseAllDownloadedVideoCache(includePinned: includePinned)
             for id in report.releasedAssetIDs {
                 if let fresh = try? await engine.fetchAsset(id: id) {
-                    allAssetsByID[id] = fresh
-                    if let idx = assets.firstIndex(where: { $0.id == id }) {
-                        assets[idx] = fresh
-                    }
+                    replaceSingleAssetInPlace(fresh, preserveDerivedCachesIfUnchanged: true)
                 }
             }
             return report
@@ -2753,10 +2859,7 @@ public final class LibraryStore {
             option: option,
             storagePolicy: storagePolicy
         )
-        allAssetsByID[updated.id] = updated
-        if let idx = assets.firstIndex(where: { $0.id == updated.id }) {
-            assets[idx] = updated
-        }
+        replaceSingleAssetInPlace(updated, preserveDerivedCachesIfUnchanged: true)
         thumbnailLoader.invalidate(assetIDs: [assetID])
         return updated
     }
@@ -2835,11 +2938,25 @@ public final class LibraryStore {
 
     private func expandedStackAndTargetIDs(for ids: [UUID]) -> Set<UUID> {
         var expanded = Set(ids)
-        let groupIDs = Set(ids.compactMap { allAssetsByID[$0]?.richMetadata?.versionStack?.groupID })
+        var groupIDs = Set<UUID>()
+        for id in ids {
+            if let gid = allAssetsByID[id]?.richMetadata?.versionStack?.groupID {
+                groupIDs.insert(gid)
+            }
+        }
         guard !groupIDs.isEmpty else { return expanded }
-        for asset in allAssetsByID.values {
-            if let gid = asset.richMetadata?.versionStack?.groupID, groupIDs.contains(gid) {
-                expanded.insert(asset.id)
+        for gid in groupIDs {
+            if let siblings = cachedStackSiblingsByGroupID[gid] {
+                for sibling in siblings {
+                    expanded.insert(sibling.id)
+                }
+            }
+        }
+        if trashedAssetCount > 0 || assetDerivedCachesDirty {
+            for asset in allAssetsByID.values {
+                if let gid = asset.richMetadata?.versionStack?.groupID, groupIDs.contains(gid) {
+                    expanded.insert(asset.id)
+                }
             }
         }
         return expanded
@@ -2870,11 +2987,11 @@ public final class LibraryStore {
             let result = try await engine.permanentlyDeleteTrashedAssets(ids: ids)
             let deletedSet = Set(result.deletedIDs)
             if !deletedSet.isEmpty {
-                suppressDerivedAssetRebuild = true
-                for id in deletedSet {
-                    allAssetsByID.removeValue(forKey: id)
+                stageAllAssetsForUpcomingRefresh {
+                    for id in deletedSet {
+                        allAssetsByID.removeValue(forKey: id)
+                    }
                 }
-                suppressDerivedAssetRebuild = false
                 thumbnailLoader.invalidate(assetIDs: Array(deletedSet))
                 selectedAssetIDs.subtract(deletedSet)
                 cutAssetIDs.subtract(deletedSet)
@@ -2922,6 +3039,9 @@ public final class LibraryStore {
                 }
             }
             do {
+                // Coalesce rapid arrow-key / click scrubbing so we don't fire curator full-library scans per tap.
+                try await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, self.inspectorContextAssetID == assetID else { return }
                 async let sim = self.engine.similarAssets(to: assetID, limit: 8)
                 async let suggestion = self.engine.suggestFolder(for: assetID)
                 let (simRes, folderRes) = try await (sim, suggestion)
@@ -3042,9 +3162,9 @@ public final class LibraryStore {
         guard !ids.isEmpty else { return }
         do {
             let updated = try await engine.analyzeAssetsLocally(ids: ids)
-            suppressDerivedAssetRebuild = true
-            for item in updated { allAssetsByID[item.id] = item }
-            suppressDerivedAssetRebuild = false
+            stageAllAssetsForUpcomingRefresh {
+                for item in updated { allAssetsByID[item.id] = item }
+            }
             await refreshAll()
         } catch {
             lastError = error.localizedDescription
@@ -3157,9 +3277,9 @@ public final class LibraryStore {
                                     isUpdatingAssetsInPlace = false
                                 }
                             }
-                            suppressDerivedAssetRebuild = true
-                            allAssetsByID = nextAll
-                            suppressDerivedAssetRebuild = false
+                            stageAllAssetsForUpcomingRefresh {
+                                allAssetsByID = nextAll
+                            }
                         } else {
                             failed += 1
                         }
@@ -3604,11 +3724,11 @@ public final class LibraryStore {
         do {
             let updated = try await engine.manageVersionStack(mutation)
             if !updated.isEmpty {
-                suppressDerivedAssetRebuild = true
-                for item in updated {
-                    allAssetsByID[item.id] = item
+                stageAllAssetsForUpcomingRefresh {
+                    for item in updated {
+                        allAssetsByID[item.id] = item
+                    }
                 }
-                suppressDerivedAssetRebuild = false
             }
             await refreshAll()
             return updated

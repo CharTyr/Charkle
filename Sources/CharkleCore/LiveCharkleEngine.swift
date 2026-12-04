@@ -2716,7 +2716,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
 
         if shouldPropagateStack && !affectedGroupIDs.isEmpty {
             for gid in affectedGroupIDs {
-                let candidates = try store.assetsWithPayloadContaining(gid.uuidString, includeTrashed: true)
+                let candidates = try store.assetsInVersionGroup(gid, includeTrashed: true)
                 let siblings = AssetVersionStackMetadata.sortedVersions(
                     candidates.filter { $0.versionGroupID == gid && !seen.contains($0.id) }
                 )
@@ -3825,20 +3825,21 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         }
     }
 
-    private func evict(keeping: Set<UUID>) async throws -> CacheStats {
+    private func evict(keeping: Set<UUID>, computeStats: Bool = true) async throws -> CacheStats {
         let allowed = await canEvictCloudOriginals()
         return try await media.cache(
             in: database,
             evict: true,
             keeping: keeping.union(playbackLeases.assetIDs),
             canEvictCloudOriginals: allowed,
-            playbackLeases: playbackLeases
+            playbackLeases: playbackLeases,
+            computeStats: computeStats
         )
     }
 
     private func evictBestEffort(keeping: Set<UUID>, context: String) async {
         do {
-            _ = try await evict(keeping: keeping)
+            _ = try await evict(keeping: keeping, computeStats: false)
         } catch {
             engineLogger.warning("Post-\(context, privacy: .public) cache eviction failed after commit: \(error.localizedDescription, privacy: .public)")
         }
@@ -5444,10 +5445,12 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
             }
         }
 
-        // Offline heuristic fallback when TypeSafe is disabled
+        // Offline heuristic fallback when TypeSafe is disabled (single batched curator call)
+        let suggestionsByID = (try? await curator.suggestFolders(for: targets.map(\.id))) ?? [:]
         var offlineRecs: [InboxTriageRecommendation] = []
+        offlineRecs.reserveCapacity(targets.count)
         for asset in targets {
-            if let suggestion = try await curator.suggestFolder(for: asset.id) {
+            if let suggestion = suggestionsByID[asset.id] {
                 offlineRecs.append(InboxTriageRecommendation(
                     assetID: asset.id,
                     assetTitle: asset.title,
@@ -5475,20 +5478,9 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
     }
 
     private func buildFolderOptions(folders: [FolderRecord]) async throws -> [FolderOptionInput] {
-        let allAssets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: false))
-        var tagsByFolder: [UUID: [String: Int]] = [:]
-        for asset in allAssets {
-            guard let fid = asset.folderID else { continue }
-            for tag in asset.tags {
-                tagsByFolder[fid, default: [:]][tag, default: 0] += 1
-            }
-        }
+        let topTagsByFolder = try await database.folderTopTags(limitPerFolder: 6)
         return folders.map { folder in
-            let topTags = (tagsByFolder[folder.id] ?? [:])
-                .sorted { $0.value > $1.value }
-                .prefix(6)
-                .map(\.key)
-            return FolderOptionInput(id: folder.id, name: folder.name, sampleTags: topTags)
+            FolderOptionInput(id: folder.id, name: folder.name, sampleTags: topTagsByFolder[folder.id] ?? [])
         }
     }
 

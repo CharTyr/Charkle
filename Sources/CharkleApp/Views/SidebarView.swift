@@ -362,7 +362,7 @@ public struct SidebarView: View {
                         .contextMenu {
                             let hasTrashItems = coordinator.selectedDestination == .trash
                                 ? !library.assets.isEmpty
-                                : library.allAssetsByID.values.contains(where: \.isTrashed)
+                                : library.trashedAssetCount > 0
                             if let onRequestEmptyTrash {
                                 Button(role: .destructive) {
                                     onRequestEmptyTrash()
@@ -967,7 +967,7 @@ public struct SidebarView: View {
                 .contextMenu {
                     let hasTrashItems = coordinator.selectedDestination == .trash
                         ? !library.assets.isEmpty
-                        : library.allAssetsByID.values.contains(where: \.isTrashed)
+                        : library.trashedAssetCount > 0
                     if let onRequestEmptyTrash {
                         Button(role: .destructive) {
                             onRequestEmptyTrash()

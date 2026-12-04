@@ -763,6 +763,7 @@ public struct QuickLookOverlayView: View {
                 moodboards: moodboards,
                 pinnedAsset: asset,
                 isQuickLookHosted: true,
+                isActive: showsInspectorPane,
                 panelWidth: effectiveInspectorWidth,
                 onCopyHex: onCopyHex,
                 onFilterByColor: { hex in

@@ -1,4 +1,22 @@
+import Accelerate
 import Foundation
+import Vision
+
+nonisolated struct UncheckedFeaturePrintBox: @unchecked Sendable {
+    let observation: VNFeaturePrintObservation
+}
+
+nonisolated struct PreparedUnitEmbedding: Sendable {
+    let model: String?
+    let unit: [Float]
+}
+
+nonisolated struct PreparedVectorSnapshot: Sendable {
+    let revision: UInt64
+    let vectors: [UUID: AssetVector]
+    let unitEmbeddings: [UUID: PreparedUnitEmbedding]
+    let featurePrints: [UUID: UncheckedFeaturePrintBox]
+}
 
 public final actor LibraryDatabase {
     private final class CachedAssetBox: NSObject {
@@ -13,6 +31,14 @@ public final actor LibraryDatabase {
     private let assetCache: NSCache<NSString, CachedAssetBox>
     private var hasWarmAssetCache = false
     private var cachedFolderChildren: [UUID: [UUID]]?
+    private var cachedTagCounts: [TagCount]?
+    private var cachedInboxCount: Int?
+    private var cachedDeviceID: String?
+    private var migratedProjections: Set<String> = []
+    private var knownAssetRowCount: Int?
+    private var assetCacheRevision: UInt64 = 0
+    private var vectorCacheRevision: UInt64 = 0
+    private var cachedVectorSnapshot: PreparedVectorSnapshot?
     private var lastDataVersion: Int64 = 0
     private var transactionDepth = 0
 
@@ -25,7 +51,7 @@ public final actor LibraryDatabase {
             if journalMode != "wal" {
                 try connection.script("PRAGMA journal_mode = WAL;")
             }
-            try? connection.script("PRAGMA mmap_size = 33554432; PRAGMA cache_size = -2000;")
+            try? connection.script("PRAGMA mmap_size = 134217728; PRAGMA cache_size = -32000;")
         }
         let initialVersion = try connection.query("PRAGMA user_version") { $0.integer(0) }.first ?? 0
         guard initialVersion <= Self.schemaVersion else {
@@ -69,6 +95,46 @@ public final actor LibraryDatabase {
                         PRAGMA user_version = 4;
                         """)
                 }
+                if version < 5 {
+                    try connection.script("""
+                        ALTER TABLE assets ADD COLUMN version_group_id TEXT;
+                        ALTER TABLE assets ADD COLUMN version_pinned INTEGER NOT NULL DEFAULT 0;
+                        ALTER TABLE assets ADD COLUMN version_number INTEGER NOT NULL DEFAULT 1;
+                        ALTER TABLE assets ADD COLUMN last_opened REAL;
+                        ALTER TABLE assets ADD COLUMN activity_time REAL NOT NULL DEFAULT 0;
+                        ALTER TABLE assets ADD COLUMN is_video_bookmark INTEGER NOT NULL DEFAULT 0;
+                        ALTER TABLE assets ADD COLUMN is_linked_original INTEGER NOT NULL DEFAULT 0;
+                        UPDATE assets SET
+                            version_group_id = json_extract(CAST(payload AS TEXT), '$.richMetadata.versionStack.groupID'),
+                            version_pinned = COALESCE(json_extract(CAST(payload AS TEXT), '$.richMetadata.versionStack.isPinnedPrimary'), 0),
+                            version_number = COALESCE(json_extract(CAST(payload AS TEXT), '$.richMetadata.versionStack.versionNumber'), 1),
+                            last_opened = json_extract(CAST(payload AS TEXT), '$.lastOpenedAt'),
+                            activity_time = MAX(created - 978307200.0, COALESCE(json_extract(CAST(payload AS TEXT), '$.lastOpenedAt'), created - 978307200.0)),
+                            is_video_bookmark = CASE
+                                WHEN kind = 'webBookmark' AND (
+                                    json_extract(CAST(payload AS TEXT), '$.richMetadata.socialPost.hasVideo') = 1
+                                    OR lower(coalesce(json_extract(CAST(payload AS TEXT), '$.richMetadata.socialPost.platform'), '')) IN ('youtube', 'bilibili')
+                                    OR json_extract(CAST(payload AS TEXT), '$.richMetadata.webPage.hasVideo') = 1
+                                ) THEN 1 ELSE 0 END,
+                            is_linked_original = CASE
+                                WHEN COALESCE(json_extract(CAST(payload AS TEXT), '$.linkedOriginalPath'), '') <> '' THEN 1 ELSE 0 END;
+                        CREATE INDEX IF NOT EXISTS assets_version_group ON assets(version_group_id, trashed) WHERE version_group_id IS NOT NULL;
+                        CREATE INDEX IF NOT EXISTS assets_activity_active ON assets(activity_time DESC, id) WHERE trashed = 0;
+                        CREATE INDEX IF NOT EXISTS assets_inbox_group ON assets(version_group_id, id) WHERE folder_id IS NULL AND trashed = 0;
+                        CREATE INDEX IF NOT EXISTS assets_video_bookmark ON assets(created DESC, id) WHERE is_video_bookmark = 1 AND trashed = 0;
+                        CREATE INDEX IF NOT EXISTS assets_linked_active ON assets(id) WHERE is_linked_original = 1 AND trashed = 0;
+                        CREATE INDEX IF NOT EXISTS asset_vectors_model ON asset_vectors(embedding_model, asset_id) WHERE embedding IS NOT NULL;
+                        ALTER TABLE sync_ops ADD COLUMN asset_id TEXT;
+                        ALTER TABLE sync_ops ADD COLUMN touches_content INTEGER NOT NULL DEFAULT 0;
+                        ALTER TABLE sync_ops ADD COLUMN project_location INTEGER NOT NULL DEFAULT 1;
+                        UPDATE sync_ops SET
+                            asset_id = json_extract(CAST(payload AS TEXT), '$.change.asset._0.id'),
+                            touches_content = CASE WHEN json_type(CAST(payload AS TEXT), '$.change.asset._0.fields.contentHash') IS NOT NULL THEN 1 ELSE 0 END,
+                            project_location = CASE WHEN COALESCE(json_extract(CAST(payload AS TEXT), '$.projectLocation'), 1) != 0 THEN 1 ELSE 0 END;
+                        CREATE INDEX IF NOT EXISTS sync_ops_pending_content ON sync_ops(asset_id, seq) WHERE touches_content = 1 AND project_location != 0;
+                        PRAGMA user_version = 5;
+                        """)
+                }
                 try connection.script("COMMIT")
             } catch {
                 try? connection.script("ROLLBACK")
@@ -77,8 +143,8 @@ public final actor LibraryDatabase {
             connection.clearStatementCache()
         }
         let cache = NSCache<NSString, CachedAssetBox>()
-        cache.countLimit = 4_000
-        cache.totalCostLimit = 8 * 1024 * 1024
+        cache.countLimit = 16_000
+        cache.totalCostLimit = 32 * 1024 * 1024
         self.assetCache = cache
         self.isMemoryDatabase = isMemory
         self.connection = connection
@@ -89,7 +155,7 @@ public final actor LibraryDatabase {
 
     public init(url: URL) throws { try self.init(path: url.path) }
 
-    private static let schemaVersion = 4
+    private static let schemaVersion = 5
 
     private static let initialSchema = """
         CREATE TABLE assets (
@@ -147,6 +213,41 @@ public final actor LibraryDatabase {
         assetCache.removeAllObjects()
         hasWarmAssetCache = false
         cachedFolderChildren = nil
+        cachedTagCounts = nil
+        cachedInboxCount = nil
+        cachedDeviceID = nil
+        migratedProjections.removeAll(keepingCapacity: true)
+        knownAssetRowCount = nil
+        cachedVectorSnapshot = nil
+        assetCacheRevision &+= 1
+        vectorCacheRevision &+= 1
+    }
+
+    func currentCacheRevisions() -> (assets: UInt64, vectors: UInt64) {
+        syncExternalDataVersionIfNeeded()
+        return (assetCacheRevision, vectorCacheRevision)
+    }
+
+    func cachedDeviceIdentifier() throws -> String {
+        syncExternalDataVersionIfNeeded()
+        if let cachedDeviceID { return cachedDeviceID }
+        if let id: String = try state("deviceID") {
+            cachedDeviceID = id
+            return id
+        }
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        try setState("deviceID", id)
+        cachedDeviceID = id
+        return id
+    }
+
+    func isProjectionMigrated(_ name: String) -> Bool {
+        syncExternalDataVersionIfNeeded()
+        return migratedProjections.contains(name)
+    }
+
+    func markProjectionMigrated(_ name: String) {
+        migratedProjections.insert(name)
     }
 
     private func syncExternalDataVersionIfNeeded() {
@@ -186,17 +287,34 @@ public final actor LibraryDatabase {
         let id = asset.id.uuidString
         let old = try self.asset(id: asset.id)
         let encodedPayload: Data = try autoreleasepool { try encoder.encode(asset) }
+        let versionStack = asset.richMetadata?.versionStack
+        let createdRef = asset.createdAt.timeIntervalSinceReferenceDate
+        let lastOpenedRef = asset.lastOpenedAt?.timeIntervalSinceReferenceDate
+        let activityRef = max(createdRef, lastOpenedRef ?? createdRef)
         try connection.execute("""
-            INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO assets (
+                id, drive_id, content_hash, folder_id, kind, shape, title, rating, size,
+                created, pinned, trashed, payload,
+                version_group_id, version_pinned, version_number, last_opened, activity_time,
+                is_video_bookmark, is_linked_original
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET drive_id=excluded.drive_id, content_hash=excluded.content_hash,
                 folder_id=excluded.folder_id, kind=excluded.kind, shape=excluded.shape, title=excluded.title,
                 rating=excluded.rating, size=excluded.size, created=excluded.created, pinned=excluded.pinned,
-                trashed=excluded.trashed, payload=excluded.payload
+                trashed=excluded.trashed, payload=excluded.payload,
+                version_group_id=excluded.version_group_id, version_pinned=excluded.version_pinned,
+                version_number=excluded.version_number, last_opened=excluded.last_opened,
+                activity_time=excluded.activity_time, is_video_bookmark=excluded.is_video_bookmark,
+                is_linked_original=excluded.is_linked_original
             """, [.text(id), SQLValue(asset.driveFileID), .text(asset.contentHash),
                   SQLValue(asset.folderID?.uuidString), .text(asset.mediaKind.rawValue), .text(asset.aspectShape.rawValue),
                   .text(asset.title), .integer(Int64(asset.rating)), .integer(asset.fileSizeBytes),
                   .real(asset.createdAt.timeIntervalSince1970), .integer(asset.pinnedOffline ? 1 : 0),
-                  .integer(asset.isTrashed ? 1 : 0), .blob(encodedPayload)])
+                  .integer(asset.isTrashed ? 1 : 0), .blob(encodedPayload),
+                  SQLValue(versionStack?.groupID.uuidString), .integer(versionStack?.isPinnedPrimary == true ? 1 : 0),
+                  .integer(Int64(versionStack?.versionNumber ?? 1)),
+                  lastOpenedRef.map(SQLValue.real) ?? .null, .real(activityRef),
+                  .integer(asset.isVideoBookmark ? 1 : 0), .integer(asset.isLinkedOriginal ? 1 : 0)])
 
         if old?.tags != asset.tags {
             try connection.execute("DELETE FROM asset_tags WHERE asset_id=?", [.text(id)])
@@ -216,6 +334,19 @@ public final actor LibraryDatabase {
         if oldFields != fields {
             try rebuildFTSRow(forAssetID: id, fields: fields, hadExistingRow: old != nil)
         }
+        if old == nil {
+            if let count = knownAssetRowCount { knownAssetRowCount = count + 1 }
+            cachedTagCounts = nil
+            cachedInboxCount = nil
+        } else {
+            if old?.tags != asset.tags || old?.isTrashed != asset.isTrashed {
+                cachedTagCounts = nil
+            }
+            if old?.folderID != asset.folderID || old?.isTrashed != asset.isTrashed || old?.versionGroupID != asset.versionGroupID {
+                cachedInboxCount = nil
+            }
+        }
+        assetCacheRevision &+= 1
         assetCache.setObject(CachedAssetBox(asset), forKey: id as NSString, cost: max(256, encodedPayload.count))
         hasWarmAssetCache = true
     }
@@ -414,8 +545,27 @@ public final actor LibraryDatabase {
         syncExternalDataVersionIfNeeded()
         let ids = try connection.query("""
             SELECT id FROM assets
-            WHERE json_extract(CAST(payload AS TEXT), '$.richMetadata.versionStack.groupID') IS NOT NULL
+            WHERE version_group_id IS NOT NULL
             """) { $0.text(0) }
+        return try hydrateAssets(forOrderedIDs: ids)
+    }
+
+    /// Indexed lookup returning all assets in a specific version stack group without full-table JSON scans.
+    func assetsInVersionGroup(_ groupID: UUID, includeTrashed: Bool = true) throws -> [AssetRecord] {
+        syncExternalDataVersionIfNeeded()
+        let sql = includeTrashed
+            ? "SELECT id FROM assets WHERE version_group_id=?"
+            : "SELECT id FROM assets WHERE version_group_id=? AND trashed=0"
+        let ids = try connection.query(sql, [.text(groupID.uuidString)]) { $0.text(0) }
+        return try hydrateAssets(forOrderedIDs: ids)
+    }
+
+    /// Indexed lookup returning active assets backed by external linked originals.
+    func linkedActiveAssets() throws -> [AssetRecord] {
+        syncExternalDataVersionIfNeeded()
+        let ids = try connection.query(
+            "SELECT id FROM assets WHERE is_linked_original = 1 AND trashed = 0"
+        ) { $0.text(0) }
         return try hydrateAssets(forOrderedIDs: ids)
     }
 
@@ -478,21 +628,57 @@ public final actor LibraryDatabase {
         try connection.execute("DELETE FROM assets_fts WHERE rowid IN (SELECT rowid FROM assets WHERE id=?)", parameters)
         try connection.execute("DELETE FROM assets WHERE id=?", parameters)
         assetCache.removeObject(forKey: key as NSString)
+        cachedTagCounts = nil
+        cachedInboxCount = nil
+        knownAssetRowCount = nil
+        cachedVectorSnapshot = nil
+        assetCacheRevision &+= 1
+        vectorCacheRevision &+= 1
     }
 
     public func fetchAssets(matching criteria: FilterCriteria, limit: Int? = nil) throws -> [AssetRecord] {
         syncExternalDataVersionIfNeeded()
-        if hasWarmAssetCache {
+        let isUnboundedFullScan = limit == nil
+            && criteria.folderID == nil
+            && criteria.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && criteria.selectedColorHex == nil
+            && !criteria.onlyInbox
+            && !criteria.onlyTrashed
+            && !criteria.onlyPinnedOffline
+            && !criteria.onlyUntagged
+            && criteria.onlyRecentDays == nil
+            && criteria.kinds.isEmpty
+            && criteria.tags.isEmpty
+            && criteria.shape == nil
+            && criteria.minRating <= 0
+        let exceedsCacheCapacity = (knownAssetRowCount ?? 0) > assetCache.countLimit
+
+        if hasWarmAssetCache && !(isUnboundedFullScan && exceedsCacheCapacity) {
             let ids = try assetQuery(criteria, limit: limit, projection: "a.id") { $0.text(0) }
-            return try hydrateAssets(forOrderedIDs: ids)
+            if isUnboundedFullScan && criteria.includeTrashed {
+                knownAssetRowCount = ids.count
+            }
+            if ids.count <= assetCache.countLimit || !isUnboundedFullScan {
+                return try hydrateAssets(forOrderedIDs: ids)
+            }
         }
+
+        let populateCache = !(isUnboundedFullScan && exceedsCacheCapacity)
         let decoded = try assetQuery(criteria, limit: limit, projection: "a.id, a.payload") { row -> AssetRecord in
             let id = row.text(0)
+            if let hit = assetCache.object(forKey: id as NSString) {
+                return hit.record
+            }
             let (record, size) = try decodeWithSize(AssetRecord.self, row, column: 1)
-            assetCache.setObject(CachedAssetBox(record), forKey: id as NSString, cost: max(256, size))
+            if populateCache {
+                assetCache.setObject(CachedAssetBox(record), forKey: id as NSString, cost: max(256, size))
+            }
             return record
         }
-        if !decoded.isEmpty {
+        if isUnboundedFullScan && criteria.includeTrashed {
+            knownAssetRowCount = decoded.count
+        }
+        if !decoded.isEmpty && populateCache {
             hasWarmAssetCache = true
         }
         return decoded
@@ -501,24 +687,71 @@ public final actor LibraryDatabase {
     public func fetchRecentAssets(limit: Int) throws -> [AssetRecord] {
         guard limit > 0 else { return [] }
         syncExternalDataVersionIfNeeded()
-        let epoch = Date(timeIntervalSinceReferenceDate: 0).timeIntervalSince1970
-        let ids = try connection.query("""
-            WITH active AS (
-                SELECT id, created - ?1 AS createdAt, CAST(payload AS TEXT) AS json
-                FROM assets WHERE trashed = 0
-            ), ranked AS (
-                SELECT id, MAX(createdAt, COALESCE(json_extract(json, '$.lastOpenedAt'), createdAt)) AS activity,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY COALESCE('stack:' || json_extract(json, '$.richMetadata.versionStack.groupID'), id)
-                           ORDER BY COALESCE(json_extract(json, '$.richMetadata.versionStack.isPinnedPrimary'), 0) DESC,
-                                    COALESCE(json_extract(json, '$.richMetadata.versionStack.versionNumber'), 1) DESC,
-                                    createdAt DESC, id DESC
-                       ) AS versionRank
-                FROM active
-            )
-            SELECT id FROM ranked WHERE versionRank = 1 ORDER BY activity DESC, id LIMIT ?2
-            """, [.real(epoch), .integer(Int64(limit))]) { $0.text(0) }
-        return try hydrateAssets(forOrderedIDs: ids)
+        var pickedIDs: [String] = []
+        pickedIDs.reserveCapacity(limit)
+        var primaryByGroup: [String: String] = [:]
+        var cursor: (activity: Double, id: String)?
+        var batchSize = min(max(limit * 2, 32), 256)
+
+        while pickedIDs.count < limit {
+            let rows: [(id: String, activity: Double, groupID: String)]
+            if let cursor {
+                rows = try connection.query("""
+                    SELECT id, activity_time, version_group_id
+                    FROM assets
+                    WHERE trashed = 0
+                      AND (activity_time < ?1 OR (activity_time = ?1 AND id > ?2))
+                    ORDER BY activity_time DESC, id ASC
+                    LIMIT ?3
+                    """, [.real(cursor.activity), .text(cursor.id), .integer(Int64(batchSize))]) { row in
+                    (row.text(0), row.real(1), row.text(2))
+                }
+            } else {
+                rows = try connection.query("""
+                    SELECT id, activity_time, version_group_id
+                    FROM assets
+                    WHERE trashed = 0
+                    ORDER BY activity_time DESC, id ASC
+                    LIMIT ?1
+                    """, [.integer(Int64(batchSize))]) { row in
+                    (row.text(0), row.real(1), row.text(2))
+                }
+            }
+            if rows.isEmpty { break }
+
+            for (id, _, groupID) in rows {
+                if groupID.isEmpty {
+                    pickedIDs.append(id)
+                } else {
+                    let primaryID: String
+                    if let cached = primaryByGroup[groupID] {
+                        primaryID = cached
+                    } else {
+                        let resolved = try connection.query("""
+                            SELECT id FROM assets
+                            WHERE version_group_id = ?1 AND trashed = 0
+                            ORDER BY version_pinned DESC, version_number DESC, created DESC, id DESC
+                            LIMIT 1
+                            """, [.text(groupID)]) { $0.text(0) }.first ?? id
+                        primaryByGroup[groupID] = resolved
+                        primaryID = resolved
+                    }
+                    if id == primaryID {
+                        pickedIDs.append(id)
+                    }
+                }
+                if pickedIDs.count == limit { break }
+            }
+
+            if pickedIDs.count == limit || rows.count < batchSize {
+                break
+            }
+            if let last = rows.last {
+                cursor = (last.activity, last.id)
+            }
+            batchSize = min(batchSize * 2, 1_024)
+        }
+        return try hydrateAssets(forOrderedIDs: pickedIDs)
     }
 
     private func hydrateAssets(forOrderedIDs ids: [String]) throws -> [AssetRecord] {
@@ -655,12 +888,7 @@ public final actor LibraryDatabase {
                 if kinds.count > 4 { hasDynamicList = true }
                 let matchKind = "a.kind IN (\(Self.placeholders(kinds.count)))"
                 if includesVideo {
-                    clauses.append("""
-                        (\(matchKind) OR (a.kind='webBookmark' AND (
-                            json_extract(CAST(a.payload AS TEXT), '$.richMetadata.socialPost.hasVideo') = 1
-                            OR lower(coalesce(json_extract(CAST(a.payload AS TEXT), '$.richMetadata.socialPost.platform'), '')) IN ('youtube', 'bilibili')
-                            OR json_extract(CAST(a.payload AS TEXT), '$.richMetadata.webPage.hasVideo') = 1)))
-                        """)
+                    clauses.append("(\(matchKind) OR a.is_video_bookmark = 1)")
                 } else {
                     clauses.append(matchKind)
                 }
@@ -785,6 +1013,10 @@ public final actor LibraryDatabase {
     }
 
     public func fetchTagCounts() throws -> [TagCount] {
+        syncExternalDataVersionIfNeeded()
+        if let cachedTagCounts {
+            return cachedTagCounts
+        }
         let rows = try connection.query("""
             SELECT tag, COUNT(*) n FROM asset_tags t JOIN assets a ON t.asset_id=a.id
             WHERE a.trashed=0 GROUP BY tag ORDER BY n DESC, tag
@@ -807,20 +1039,52 @@ public final actor LibraryDatabase {
                 keyOrder.append(key)
             }
         }
-        return keyOrder.compactMap { merged[$0] }
+        let result = keyOrder.compactMap { merged[$0] }
             .map { TagCount(name: $0.name, count: $0.total) }
             .sorted { lhs, rhs in
                 if lhs.count != rhs.count { return lhs.count > rhs.count }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
+        cachedTagCounts = result
+        return result
     }
 
     public func inboxCount() throws -> Int {
-        Int(try connection.query(
-            "SELECT COUNT(DISTINCT COALESCE(json_extract(CAST(payload AS TEXT), '$.richMetadata.versionStack.groupID'), id)) FROM assets WHERE folder_id IS NULL AND trashed=0"
+        syncExternalDataVersionIfNeeded()
+        if let cachedInboxCount {
+            return cachedInboxCount
+        }
+        let count = Int(try connection.query(
+            "SELECT COUNT(DISTINCT COALESCE(version_group_id, id)) FROM assets WHERE folder_id IS NULL AND trashed=0"
         ) {
             $0.integer(0)
         }.first ?? 0)
+        cachedInboxCount = count
+        return count
+    }
+
+    /// Lightweight SQL aggregation returning the top tags per folder without decoding `AssetRecord` JSON payloads.
+    func folderTopTags(limitPerFolder: Int = 6) throws -> [UUID: [String]] {
+        syncExternalDataVersionIfNeeded()
+        guard limitPerFolder > 0 else { return [:] }
+        let rows = try connection.query("""
+            SELECT a.folder_id, t.tag, COUNT(*) AS n
+            FROM assets a
+            JOIN asset_tags t ON t.asset_id = a.id
+            WHERE a.trashed = 0 AND a.folder_id IS NOT NULL
+            GROUP BY a.folder_id, t.tag
+            ORDER BY a.folder_id, n DESC, t.tag
+            """) { (UUID(uuidString: $0.text(0)), $0.text(1)) }
+        var out: [UUID: [String]] = [:]
+        for (folderID, tag) in rows {
+            guard let folderID else { continue }
+            var tags = out[folderID] ?? []
+            if tags.count < limitPerFolder {
+                tags.append(tag)
+                out[folderID] = tags
+            }
+        }
+        return out
     }
 
     func isEmpty() throws -> Bool {
@@ -975,6 +1239,12 @@ public final actor LibraryDatabase {
     }
 
     func setState<T: Encodable>(_ key: String, _ value: T?) throws {
+        if key == "deviceID" {
+            cachedDeviceID = nil
+        } else if key.hasPrefix("projection."), !key.dropFirst("projection.".count).contains(".") {
+            let name = String(key.dropFirst("projection.".count))
+            migratedProjections.remove(name)
+        }
         if let value {
             try connection.execute("INSERT OR REPLACE INTO sync_state VALUES (?,?)", [.text(key), .blob(try encoder.encode(value))])
         } else {
@@ -983,7 +1253,25 @@ public final actor LibraryDatabase {
     }
 
     func appendOp<T: Encodable>(_ value: T) throws {
-        try connection.execute("INSERT INTO sync_ops(payload) VALUES (?)", [.blob(try encoder.encode(value))])
+        let encoded = try encoder.encode(value)
+        if let syncOp = value as? SyncOperation {
+            let assetID: String?
+            let touchesContent: Int64
+            if case .asset(let changes) = syncOp.change {
+                assetID = changes.id.uuidString
+                touchesContent = changes.touchesContent ? 1 : 0
+            } else {
+                assetID = nil
+                touchesContent = 0
+            }
+            let projectLocation: Int64 = (syncOp.projectLocation ?? true) ? 1 : 0
+            try connection.execute(
+                "INSERT INTO sync_ops(payload, asset_id, touches_content, project_location) VALUES (?, ?, ?, ?)",
+                [.blob(encoded), SQLValue(assetID), .integer(touchesContent), .integer(projectLocation)]
+            )
+        } else {
+            try connection.execute("INSERT INTO sync_ops(payload) VALUES (?)", [.blob(encoded)])
+        }
     }
 
     func pendingOps<T: Decodable>(as type: T.Type, limit: Int) throws -> [(Int64, T)] {
@@ -1003,12 +1291,13 @@ public final actor LibraryDatabase {
 
     func pendingContentAssetIDs(afterSeq: Int64 = 0, matching assetID: UUID? = nil) throws -> Set<UUID> {
         let rows = try connection.query("""
-            SELECT DISTINCT json_extract(CAST(payload AS TEXT), '$.change.asset._0.id')
+            SELECT DISTINCT asset_id
             FROM sync_ops
-            WHERE seq > ?1
-              AND (?2 IS NULL OR json_extract(CAST(payload AS TEXT), '$.change.asset._0.id') = ?2)
-              AND COALESCE(json_extract(CAST(payload AS TEXT), '$.projectLocation'), 1) != 0
-              AND json_type(CAST(payload AS TEXT), '$.change.asset._0.fields.contentHash') IS NOT NULL
+            WHERE touches_content = 1
+              AND project_location != 0
+              AND seq > ?1
+              AND (?2 IS NULL OR asset_id = ?2)
+              AND asset_id IS NOT NULL
             """, [.integer(afterSeq), assetID.map { .text($0.uuidString) } ?? .null]) { $0.text(0) }
         return Set(rows.compactMap(UUID.init(uuidString:)))
     }
@@ -1030,6 +1319,7 @@ public final actor LibraryDatabase {
     }
 
     func clearMigrationSyncState() throws {
+        migratedProjections.removeAll(keepingCapacity: true)
         try connection.execute("DELETE FROM sync_ops")
         try connection.execute("""
             DELETE FROM sync_state
@@ -1077,6 +1367,85 @@ public final actor LibraryDatabase {
             [.text(id.uuidString), SQLValue(feature), SQLValue(embedding.map { precision.encode($0) }),
              .integer(Int64(precision.rawValue)), SQLValue(model)]
         )
+        cachedVectorSnapshot = nil
+        vectorCacheRevision &+= 1
+    }
+
+    /// Returns a revision-validated in-memory snapshot of asset vectors with pre-L2-normalized
+    /// Float32 embeddings (for hardware `vDSP_dotpr` cosine) and bounded pre-unarchived
+    /// `VNFeaturePrintObservation` instances, invalidated automatically on vector writes,
+    /// transaction rollbacks, and external SQLite `PRAGMA data_version` changes.
+    func preparedVectorSnapshot() throws -> PreparedVectorSnapshot {
+        syncExternalDataVersionIfNeeded()
+        if let cachedVectorSnapshot, cachedVectorSnapshot.revision == vectorCacheRevision {
+            return cachedVectorSnapshot
+        }
+        let allVectors = try vectors()
+        let maxUnitCache = 32_000
+        let maxFeaturePrintCache = 16_000
+        var unitEmbeddings: [UUID: PreparedUnitEmbedding] = [:]
+        unitEmbeddings.reserveCapacity(min(allVectors.count, maxUnitCache))
+        var featurePrints: [UUID: UncheckedFeaturePrintBox] = [:]
+        featurePrints.reserveCapacity(min(allVectors.count, maxFeaturePrintCache))
+
+        for (id, vec) in allVectors {
+            if unitEmbeddings.count < maxUnitCache, let emb = vec.embedding, !emb.isEmpty {
+                var sumSq: Float = 0
+                vDSP_svesq(emb, 1, &sumSq, vDSP_Length(emb.count))
+                if sumSq > 0, sumSq.isFinite {
+                    var norm = sqrtf(sumSq)
+                    var unit = [Float](repeating: 0, count: emb.count)
+                    vDSP_vsdiv(emb, 1, &norm, &unit, 1, vDSP_Length(emb.count))
+                    unitEmbeddings[id] = PreparedUnitEmbedding(model: vec.embeddingModel, unit: unit)
+                }
+            }
+            if featurePrints.count < maxFeaturePrintCache, let fpData = vec.featurePrint, !fpData.isEmpty {
+                let obs: VNFeaturePrintObservation? = autoreleasepool {
+                    VisionAnalyzer.unarchiveFeaturePrint(fpData)
+                }
+                if let obs {
+                    featurePrints[id] = UncheckedFeaturePrintBox(observation: obs)
+                }
+            }
+        }
+        let snapshot = PreparedVectorSnapshot(
+            revision: vectorCacheRevision,
+            vectors: allVectors,
+            unitEmbeddings: unitEmbeddings,
+            featurePrints: featurePrints
+        )
+        cachedVectorSnapshot = snapshot
+        return snapshot
+    }
+
+    struct RawVectorRow: Sendable {
+        let id: UUID
+        let featurePrint: Data?
+        let embeddingBlob: Data?
+        let precision: EmbeddingPrecision
+        let embeddingModel: String?
+    }
+
+    /// Reads raw binary vector blobs for a 2-hex UUID shard prefix without decoding or re-encoding Float16 arrays.
+    func rawVectors(forHexPrefix prefix: String) throws -> [RawVectorRow] {
+        syncExternalDataVersionIfNeeded()
+        let upper = prefix.uppercased()
+        guard !upper.isEmpty, let upperBound = Self.binaryPrefixUpperBound(upper) else { return [] }
+        return try connection.query(
+            "SELECT asset_id, feature_print, embedding, precision, embedding_model FROM asset_vectors WHERE asset_id >= ? AND asset_id < ?",
+            [.text(upper), .text(upperBound)]
+        ) { row -> RawVectorRow? in
+            guard let id = UUID(uuidString: row.text(0)) else { return nil }
+            let precision = EmbeddingPrecision(rawValue: Int(row.integer(3))) ?? .float16
+            let model = row.text(4)
+            return RawVectorRow(
+                id: id,
+                featurePrint: row.blob(1),
+                embeddingBlob: row.blob(2),
+                precision: precision,
+                embeddingModel: model.isEmpty ? nil : model
+            )
+        }.compactMap { $0 }
     }
 
     public func vector(for id: UUID) throws -> AssetVector? {

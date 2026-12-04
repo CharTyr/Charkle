@@ -47,23 +47,63 @@ public struct CompactIndexGalleryView: View {
     }
 
     private enum DisplayRow: Identifiable {
-        case single(asset: AssetRecord, index: Int)
-        case pair(left: AssetRecord, leftIndex: Int, right: AssetRecord?, rightIndex: Int?)
+        case single(id: UUID, assetIndex: Int, scopedIndex: Int)
+        case pair(
+            leftID: UUID,
+            leftAssetIndex: Int,
+            leftScopedIndex: Int,
+            rightID: UUID?,
+            rightAssetIndex: Int?,
+            rightScopedIndex: Int?
+        )
 
         var id: String {
             switch self {
-            case .single(let asset, _):
-                return "single-\(asset.id.uuidString)"
-            case .pair(let left, _, let right, _):
-                if let right {
-                    return "pair-\(left.id.uuidString)-\(right.id.uuidString)"
+            case .single(let id, _, _):
+                return "single-\(id.uuidString)"
+            case .pair(let leftID, _, _, let rightID, _, _):
+                if let rightID {
+                    return "pair-\(leftID.uuidString)-\(rightID.uuidString)"
                 }
-                return "half-\(left.id.uuidString)"
+                return "half-\(leftID.uuidString)"
             }
         }
     }
 
+    private struct FilteredAssetRef: Identifiable {
+        let id: UUID
+        let assetIndex: Int
+        let scopedIndex: Int
+    }
+
+    private struct CompactPartitionKey: Equatable {
+        let revision: Int
+        let count: Int
+        let firstID: UUID?
+        let lastID: UUID?
+        let scope: QuickMediaScope
+        let columns: Int
+    }
+
+    private struct CompactPartitionSnapshot {
+        let key: CompactPartitionKey
+        let docAndStackCount: Int
+        let visualMediaCount: Int
+        let filteredRefs: [FilteredAssetRef]
+        let scopedIndexByID: [UUID: Int]
+        let displayRows: [DisplayRow]
+
+        var isEmpty: Bool {
+            key.scope == .all ? key.count == 0 : filteredRefs.isEmpty
+        }
+
+        var scopedCount: Int {
+            key.scope == .all ? key.count : filteredRefs.count
+        }
+    }
+
     @State private var quickScope: QuickMediaScope = .all
+    @State private var cachedPartition: CompactPartitionSnapshot? = nil
     @State private var activePopoverGroupID: UUID? = nil
     @State private var hoveredAssetID: UUID? = nil
     @State private var lastClickedAssetID: UUID? = nil
@@ -142,55 +182,146 @@ public struct CompactIndexGalleryView: View {
         )
     }
 
-    private var docAndStackCount: Int {
-        assets.reduce(into: 0) { acc, item in
-            if isDocOrStack(item) { acc += 1 }
-        }
-    }
-
-    private var visualMediaCount: Int {
-        assets.reduce(into: 0) { acc, item in
-            if !isDocOrStack(item) { acc += 1 }
-        }
-    }
-
     private func isDocOrStack(_ asset: AssetRecord) -> Bool {
         if asset.mediaKind == .document { return true }
         return library.versionStackSiblings(for: asset.id).count > 1
+    }
+
+    private var currentPartitionKey: CompactPartitionKey {
+        CompactPartitionKey(
+            revision: library.assetsRevision,
+            count: assets.count,
+            firstID: assets.first?.id,
+            lastID: assets.last?.id,
+            scope: quickScope,
+            columns: effectiveColumns
+        )
+    }
+
+    private func buildPartition(for key: CompactPartitionKey) -> CompactPartitionSnapshot {
+        var docCount = 0
+        var filteredRefs: [FilteredAssetRef] = []
+        var indexByID: [UUID: Int] = [:]
+        indexByID.reserveCapacity(assets.count)
+
+        if key.scope == .all {
+            for (idx, item) in assets.enumerated() {
+                if isDocOrStack(item) { docCount += 1 }
+                indexByID[item.id] = idx
+            }
+        } else {
+            filteredRefs.reserveCapacity(assets.count / 2)
+            for (idx, item) in assets.enumerated() {
+                let isDoc = isDocOrStack(item)
+                if isDoc { docCount += 1 }
+                let include = (key.scope == .docAndStacks) ? isDoc : !isDoc
+                if include {
+                    let scopedIdx = filteredRefs.count
+                    filteredRefs.append(FilteredAssetRef(id: item.id, assetIndex: idx, scopedIndex: scopedIdx))
+                    indexByID[item.id] = scopedIdx
+                }
+            }
+        }
+
+        let visualCount = assets.count - docCount
+        var rows: [DisplayRow] = []
+        if key.columns == 2 {
+            if key.scope == .all {
+                rows.reserveCapacity((assets.count + 1) / 2)
+                for leftIdx in stride(from: 0, to: assets.count, by: 2) {
+                    let rightIdx = leftIdx + 1
+                    if rightIdx < assets.count {
+                        rows.append(.pair(
+                            leftID: assets[leftIdx].id,
+                            leftAssetIndex: leftIdx,
+                            leftScopedIndex: leftIdx,
+                            rightID: assets[rightIdx].id,
+                            rightAssetIndex: rightIdx,
+                            rightScopedIndex: rightIdx
+                        ))
+                    } else {
+                        rows.append(.pair(
+                            leftID: assets[leftIdx].id,
+                            leftAssetIndex: leftIdx,
+                            leftScopedIndex: leftIdx,
+                            rightID: nil,
+                            rightAssetIndex: nil,
+                            rightScopedIndex: nil
+                        ))
+                    }
+                }
+            } else {
+                rows.reserveCapacity((filteredRefs.count + 1) / 2)
+                for leftIdx in stride(from: 0, to: filteredRefs.count, by: 2) {
+                    let left = filteredRefs[leftIdx]
+                    let rightIdx = leftIdx + 1
+                    if rightIdx < filteredRefs.count {
+                        let right = filteredRefs[rightIdx]
+                        rows.append(.pair(
+                            leftID: left.id,
+                            leftAssetIndex: left.assetIndex,
+                            leftScopedIndex: left.scopedIndex,
+                            rightID: right.id,
+                            rightAssetIndex: right.assetIndex,
+                            rightScopedIndex: right.scopedIndex
+                        ))
+                    } else {
+                        rows.append(.pair(
+                            leftID: left.id,
+                            leftAssetIndex: left.assetIndex,
+                            leftScopedIndex: left.scopedIndex,
+                            rightID: nil,
+                            rightAssetIndex: nil,
+                            rightScopedIndex: nil
+                        ))
+                    }
+                }
+            }
+        }
+
+        return CompactPartitionSnapshot(
+            key: key,
+            docAndStackCount: docCount,
+            visualMediaCount: visualCount,
+            filteredRefs: filteredRefs,
+            scopedIndexByID: indexByID,
+            displayRows: rows
+        )
+    }
+
+    private func resolvedPartition() -> CompactPartitionSnapshot {
+        let key = currentPartitionKey
+        if let cached = cachedPartition, cached.key == key {
+            return cached
+        }
+        return buildPartition(for: key)
     }
 
     private var scopedAssets: [AssetRecord] {
         switch quickScope {
         case .all:
             return assets
-        case .docAndStacks:
-            return assets.filter { isDocOrStack($0) }
-        case .visualAndMedia:
-            return assets.filter { !isDocOrStack($0) }
+        case .docAndStacks, .visualAndMedia:
+            let partition = resolvedPartition()
+            return partition.filteredRefs.compactMap { ref in
+                ref.assetIndex < assets.count ? assets[ref.assetIndex] : nil
+            }
         }
     }
 
-    /// Pairs items strictly 2-by-2 (`0,1`, `2,3`, ...) in 2-column mode and NEVER splits pairs into single rows.
-    private var displayRows: [DisplayRow] {
-        let items = scopedAssets
-        guard effectiveColumns == 2 else {
-            return items.enumerated().map { DisplayRow.single(asset: $0.element, index: $0.offset) }
+    private func pruneGeometryCaches(validIndexByID: [UUID: Int]) {
+        docCardRects = docCardRects.filter { validIndexByID[$0.key] != nil }
+        docDragHandleRects = docDragHandleRects.filter { validIndexByID[$0.key] != nil }
+        docTrailingRects = docTrailingRects.filter { validIndexByID[$0.key] != nil }
+        if let hoveredAssetID, validIndexByID[hoveredAssetID] == nil {
+            self.hoveredAssetID = nil
         }
-        var rows: [DisplayRow] = []
-        rows.reserveCapacity((items.count + 1) / 2)
-        for leftIndex in stride(from: 0, to: items.count, by: 2) {
-            let left = items[leftIndex]
-            let rightIndex = leftIndex + 1
-            if rightIndex < items.count {
-                rows.append(.pair(left: left, leftIndex: leftIndex, right: items[rightIndex], rightIndex: rightIndex))
-            } else {
-                rows.append(.pair(left: left, leftIndex: leftIndex, right: nil, rightIndex: nil))
-            }
-        }
-        return rows
     }
 
     public var body: some View {
+        let partitionKey = currentPartitionKey
+        let partition = (cachedPartition?.key == partitionKey) ? cachedPartition! : buildPartition(for: partitionKey)
+
         ZStack(alignment: .top) {
             CharkleTheme.galleryGround(for: colorScheme)
                 .ignoresSafeArea()
@@ -198,14 +329,14 @@ public struct CompactIndexGalleryView: View {
             ScrollViewReader { scrollProxy in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 8) {
-                        compactStudioHeaderBar
+                        compactStudioHeaderBar(partition: partition)
 
-                        if scopedAssets.isEmpty {
+                        if partition.isEmpty {
                             emptyFilteredScopePlaceholder
                         } else if effectiveColumns == 1 {
-                            unifiedSingleColumnTable(scrollProxy: scrollProxy)
+                            unifiedSingleColumnTable(partition: partition, scrollProxy: scrollProxy)
                         } else {
-                            twoColumnBentoGrid(scrollProxy: scrollProxy)
+                            twoColumnBentoGrid(partition: partition, scrollProxy: scrollProxy)
                         }
                     }
                     .padding(.horizontal, viewportWidth < 560 ? 12 : 20)
@@ -266,14 +397,10 @@ public struct CompactIndexGalleryView: View {
                         scrollProxy.scrollTo(targetID, anchor: .center)
                     }
                 }
-                .onChange(of: scopedAssets.map(\.id)) { _, validIDs in
-                    let validSet = Set(validIDs)
-                    docCardRects = docCardRects.filter { validSet.contains($0.key) }
-                    docDragHandleRects = docDragHandleRects.filter { validSet.contains($0.key) }
-                    docTrailingRects = docTrailingRects.filter { validSet.contains($0.key) }
-                    if let hoveredAssetID, !validSet.contains(hoveredAssetID) {
-                        self.hoveredAssetID = nil
-                    }
+                .onChange(of: partitionKey) { _, newKey in
+                    let next = buildPartition(for: newKey)
+                    cachedPartition = next
+                    pruneGeometryCaches(validIndexByID: next.scopedIndexByID)
                 }
             }
 
@@ -298,6 +425,9 @@ public struct CompactIndexGalleryView: View {
             handleStageBackgroundDrop(providers: providers)
         }
         .onAppear {
+            if cachedPartition?.key != currentPartitionKey {
+                cachedPartition = buildPartition(for: currentPartitionKey)
+            }
             MasonryCardGeometryRegistry.shared.externalCardRectProvider = { [visibleCardRects] id in
                 let primaryID = library.primaryVersionAssetID(for: id)
                 return visibleCardRects[id] ?? visibleCardRects[primaryID]
@@ -319,8 +449,10 @@ public struct CompactIndexGalleryView: View {
 
     // MARK: - 1. Minimal Sub-Toolbar (`CharkleSegmentedControl`)
 
-    private var compactStudioHeaderBar: some View {
-        let showScopeFilter = (docAndStackCount > 0 && visualMediaCount > 0) || quickScope != .all
+    private func compactStudioHeaderBar(partition: CompactPartitionSnapshot) -> some View {
+        let docCount = partition.docAndStackCount
+        let mediaCount = partition.visualMediaCount
+        let showScopeFilter = (docCount > 0 && mediaCount > 0) || quickScope != .all
 
         return HStack(spacing: 8) {
             if showScopeFilter {
@@ -328,8 +460,8 @@ public struct CompactIndexGalleryView: View {
                     selection: $quickScope,
                     items: [
                         .init(.all, title: "全部", badge: "\(assets.count)"),
-                        .init(.docAndStacks, title: "文档", badge: "\(docAndStackCount)"),
-                        .init(.visualAndMedia, title: "媒体", badge: "\(visualMediaCount)")
+                        .init(.docAndStacks, title: "文档", badge: "\(docCount)"),
+                        .init(.visualAndMedia, title: "媒体", badge: "\(mediaCount)")
                     ],
                     size: .compact,
                     fullWidth: false,
@@ -404,23 +536,48 @@ public struct CompactIndexGalleryView: View {
         library.selectedAssetIDs.contains(id) || hoveredAssetID == id || dropTargetedCardID == id
     }
 
-    private func unifiedSingleColumnTable(scrollProxy: ScrollViewProxy) -> some View {
-        let items = scopedAssets
+    private func unifiedSingleColumnTable(
+        partition: CompactPartitionSnapshot,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
         let tableShape = RoundedRectangle(cornerRadius: CharkleTheme.Radius.cardOuter, style: .continuous)
 
         return LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(items.enumerated()), id: \.element.id) { index, asset in
-                let suppressDivider = (index >= items.count - 1)
-                    || isRowVisuallyHighlighted(asset.id)
-                    || isRowVisuallyHighlighted(items[index + 1].id)
+            if partition.key.scope == .all {
+                ForEach(assets) { asset in
+                    let index = partition.scopedIndexByID[asset.id] ?? 0
+                    let suppressDivider = (index >= assets.count - 1)
+                        || isRowVisuallyHighlighted(asset.id)
+                        || isRowVisuallyHighlighted(assets[index + 1].id)
 
-                compactItemCell(
-                    asset: asset,
-                    index: index,
-                    isTwoColumnGrid: false,
-                    showsBottomHairline: !suppressDivider
-                )
-                .id(asset.id)
+                    compactItemCell(
+                        asset: asset,
+                        index: index,
+                        isTwoColumnGrid: false,
+                        showsBottomHairline: !suppressDivider
+                    )
+                    .id(asset.id)
+                }
+            } else {
+                ForEach(partition.filteredRefs) { ref in
+                    if ref.assetIndex < assets.count {
+                        let asset = assets[ref.assetIndex]
+                        let nextID: UUID? = (ref.scopedIndex + 1 < partition.filteredRefs.count)
+                            ? partition.filteredRefs[ref.scopedIndex + 1].id
+                            : nil
+                        let suppressDivider = nextID == nil
+                            || isRowVisuallyHighlighted(asset.id)
+                            || (nextID.map { isRowVisuallyHighlighted($0) } ?? false)
+
+                        compactItemCell(
+                            asset: asset,
+                            index: ref.scopedIndex,
+                            isTwoColumnGrid: false,
+                            showsBottomHairline: !suppressDivider
+                        )
+                        .id(asset.id)
+                    }
+                }
             }
         }
         .padding(.vertical, 4)
@@ -434,42 +591,52 @@ public struct CompactIndexGalleryView: View {
         )
     }
 
-    private func twoColumnBentoGrid(scrollProxy: ScrollViewProxy) -> some View {
+    private func twoColumnBentoGrid(
+        partition: CompactPartitionSnapshot,
+        scrollProxy: ScrollViewProxy
+    ) -> some View {
         LazyVStack(alignment: .leading, spacing: 8) {
-            ForEach(displayRows) { row in
+            ForEach(partition.displayRows) { row in
                 switch row {
-                case .single(let asset, let idx):
-                    compactItemCell(
-                        asset: asset,
-                        index: idx,
-                        isTwoColumnGrid: true,
-                        showsBottomHairline: false
-                    )
-                    .id(asset.id)
-                case .pair(let left, let leftIdx, let right, let rightIdx):
-                    HStack(alignment: .center, spacing: 8) {
+                case .single(_, let assetIdx, let scopedIdx):
+                    if assetIdx < assets.count {
+                        let asset = assets[assetIdx]
                         compactItemCell(
-                            asset: left,
-                            index: leftIdx,
+                            asset: asset,
+                            index: scopedIdx,
                             isTwoColumnGrid: true,
                             showsBottomHairline: false
                         )
-                        .id(left.id)
-                        .frame(maxWidth: .infinity)
-
-                        if let right, let rightIdx {
+                        .id(asset.id)
+                    }
+                case .pair(_, let leftAssetIdx, let leftScopedIdx, _, let rightAssetIdx, let rightScopedIdx):
+                    if leftAssetIdx < assets.count {
+                        let left = assets[leftAssetIdx]
+                        HStack(alignment: .center, spacing: 8) {
                             compactItemCell(
-                                asset: right,
-                                index: rightIdx,
+                                asset: left,
+                                index: leftScopedIdx,
                                 isTwoColumnGrid: true,
                                 showsBottomHairline: false
                             )
-                            .id(right.id)
+                            .id(left.id)
                             .frame(maxWidth: .infinity)
-                        } else {
-                            Color.clear
-                                .frame(maxWidth: .infinity, minHeight: 58)
-                                .allowsHitTesting(false)
+
+                            if let rightAssetIdx, let rightScopedIdx, rightAssetIdx < assets.count {
+                                let right = assets[rightAssetIdx]
+                                compactItemCell(
+                                    asset: right,
+                                    index: rightScopedIdx,
+                                    isTwoColumnGrid: true,
+                                    showsBottomHairline: false
+                                )
+                                .id(right.id)
+                                .frame(maxWidth: .infinity)
+                            } else {
+                                Color.clear
+                                    .frame(maxWidth: .infinity, minHeight: 58)
+                                    .allowsHitTesting(false)
+                            }
                         }
                     }
                 }
@@ -639,7 +806,7 @@ public struct CompactIndexGalleryView: View {
             }
         } else if flags.contains(.shift),
                   let anchorID = lastClickedAssetID,
-                  let anchorIdx = items.firstIndex(where: { $0.id == anchorID }) {
+                  let anchorIdx = resolvedPartition().scopedIndexByID[anchorID] {
             let lo = min(anchorIdx, index)
             let hi = max(anchorIdx, index)
             var next = library.selectedAssetIDs
@@ -1206,13 +1373,17 @@ public struct CompactIndexGalleryView: View {
             default: nil
             }
             if let delta = stepDelta {
+                let indexByID = resolvedPartition().scopedIndexByID
                 let currentIndex: Int = {
                     if let anchor = lastClickedAssetID,
                        library.selectedAssetIDs.contains(anchor),
-                       let idx = items.firstIndex(where: { $0.id == anchor }) {
+                       let idx = indexByID[anchor],
+                       idx < items.count,
+                       items[idx].id == anchor {
                         return idx
                     }
-                    if let firstSel = items.firstIndex(where: { library.selectedAssetIDs.contains($0.id) }) {
+                    if let firstSel = library.selectedAssetIDs.compactMap({ indexByID[$0] }).min(),
+                       firstSel < items.count {
                         return firstSel
                     }
                     return delta > 0 ? -delta : 0

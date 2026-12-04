@@ -93,9 +93,26 @@ extension MediaPipeline {
         evict: Bool,
         keeping: Set<UUID>,
         canEvictCloudOriginals: Bool = true,
-        playbackLeases: PlaybackLeases = PlaybackLeases()
+        playbackLeases: PlaybackLeases = PlaybackLeases(),
+        computeStats: Bool = true
     ) async throws -> CacheStats {
         try await database.removeDeletedMedia(using: self)
+
+        if evict && !computeStats {
+            let needsScan = try await database.transaction { store -> Bool in
+                let syncCfg: DriveSyncConfig? = try store.state("driveConfig")
+                let hasCloudBackend = syncCfg.map { !$0.enabledCloudBackends.isEmpty } ?? false
+                if canEvictCloudOriginals && hasCloudBackend {
+                    return true
+                }
+                let bookmarks = try store.fetchAssets(matching: FilterCriteria(kinds: [.webBookmark]))
+                return bookmarks.contains(where: \.hasAttachedVideoFile)
+            }
+            if !needsScan {
+                return CacheStats()
+            }
+        }
+
         // Enumerate Originals/ outside SQLite write lock so filesystem I/O never holds BEGIN IMMEDIATE.
         let files = try await originalEntries(in: database)
         let totalSize = files.reduce(Int64(0)) { $0 + $1.bytes }
@@ -194,6 +211,10 @@ extension MediaPipeline {
                 return reverted
             }
             remainingBookmarkVideoIDs.subtract(revertedBookmarks)
+        }
+
+        guard computeStats else {
+            return CacheStats(budgetBytes: plan.budget)
         }
 
         let liveFiles = plan.candidatesToRemove.isEmpty ? files : try await originalEntries(in: database)

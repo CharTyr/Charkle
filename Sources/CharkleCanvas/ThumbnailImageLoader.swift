@@ -248,6 +248,11 @@ public final class ThumbnailImageLoader {
         let assetIDs: Set<UUID>?
     }
 
+    @Observable
+    fileprivate final class AssetRevisionToken {
+        var version: Int = 0
+    }
+
     @ObservationIgnored private let engine: any CharkleEngineProtocol
     @ObservationIgnored private let cache = NSCache<ThumbnailCacheKey, CachedImageBox>()
     @ObservationIgnored private let originalCache = NSCache<NSUUID, CachedImageBox>()
@@ -258,11 +263,50 @@ public final class ThumbnailImageLoader {
     @ObservationIgnored private var memoryPressureSource: (any DispatchSourceMemoryPressure)?
     @ObservationIgnored private var invalidationHistory: [InvalidationEvent] = []
     @ObservationIgnored private var assetInvalidationVersions: [UUID: Int] = [:]
+    @ObservationIgnored private var assetRevisionTokens: [UUID: AssetRevisionToken] = [:]
+    @ObservationIgnored private var activeAlphaUpgradeIDs: Set<UUID> = []
 
     /// Increments ONLY on explicit invalidation / memory cache clear — never during normal image loads,
     /// so scrolling through thousands of cards triggers zero `@Observable` cascade invalidations.
     public private(set) var invalidationVersion: Int = 0
+    /// Increments ONLY on full cache clears (or overflow rollover), allowing per-asset SwiftUI surfaces
+    /// to ignore unrelated single-asset invalidations.
+    public private(set) var fullClearGeneration: Int = 0
     public private(set) var isLowResourceMode: Bool = false
+
+    /// Returns a composite revision combining global clears with per-asset targeted invalidation,
+    /// subscribing the calling SwiftUI view ONLY to `fullClearGeneration` and this asset's token.
+    internal func observableRevision(for assetID: UUID) -> Int {
+        if let existing = assetRevisionTokens[assetID] {
+            return (fullClearGeneration &* 1_000_003) &+ existing.version
+        }
+        guard assetRevisionTokens.count < 4_096 else {
+            return (fullClearGeneration &* 1_000_003) &+ invalidationVersion
+        }
+        let created = AssetRevisionToken()
+        created.version = assetInvalidationVersions[assetID] ?? 0
+        assetRevisionTokens[assetID] = created
+        return (fullClearGeneration &* 1_000_003) &+ created.version
+    }
+
+    private func scheduleBackgroundAlphaUpgradeIfNeeded(assetID: UUID, tier: ThumbnailTier) {
+        guard !isLowResourceMode, !activeAlphaUpgradeIDs.contains(assetID) else { return }
+        activeAlphaUpgradeIDs.insert(assetID)
+        let engine = self.engine
+        Task.detached(priority: .utility) { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.activeAlphaUpgradeIDs.remove(assetID)
+                }
+            }
+            guard engine.needsLazyAlphaThumbnailUpgrade(for: assetID) else { return }
+            let resolved = await engine.thumbnailURL(for: assetID, tier: tier)
+            guard let resolved, resolved.pathExtension.lowercased() == "png" else { return }
+            await MainActor.run { [weak self] in
+                self?.invalidate(assetID: assetID)
+            }
+        }
+    }
 
     /// Returns the exact set of asset IDs invalidated strictly after `previousVersion`,
     /// an empty set if nothing changed, or `nil` if a full cache clear occurred (or history rolled over).
@@ -360,7 +404,8 @@ public final class ThumbnailImageLoader {
         }
         guard !Task.isCancelled else { return nil }
 
-        let generation = invalidationVersion
+        let startFullClear = fullClearGeneration
+        let startAssetVer = assetInvalidationVersion(for: assetID)
         let entry: InFlightOriginalEntry
         if let existing = originalInFlight[assetID] {
             entry = existing
@@ -395,7 +440,10 @@ public final class ThumbnailImageLoader {
         }
         releaseOriginalWaiter(token: waiterToken, entry: entry, for: assetID)
 
-        guard !Task.isCancelled, invalidationVersion == generation, let box else { return nil }
+        guard !Task.isCancelled,
+              fullClearGeneration == startFullClear,
+              assetInvalidationVersion(for: assetID) == startAssetVer,
+              let box else { return nil }
         if let cg = box.cgImage {
             let cachedBox = CachedImageBox(cgImage: cg)
             if !isLowResourceMode {
@@ -514,7 +562,8 @@ public final class ThumbnailImageLoader {
         guard !Task.isCancelled else { return nil }
 
         let key = ThumbnailKeyValue(assetID: assetID, tier: tier)
-        let generation = invalidationVersion
+        let startFullClear = fullClearGeneration
+        let startAssetVer = assetInvalidationVersion(for: assetID)
         let entry: InFlightEntry
         if let existing = inFlight[key] {
             entry = existing
@@ -559,10 +608,16 @@ public final class ThumbnailImageLoader {
         }
         releaseWaiter(token: waiterToken, entry: entry, forKey: key)
 
-        guard !Task.isCancelled, invalidationVersion == generation else { return nil }
+        guard !Task.isCancelled,
+              fullClearGeneration == startFullClear,
+              assetInvalidationVersion(for: assetID) == startAssetVer else { return nil }
         if let box {
             let cost = Self.estimatedByteCost(for: box.cgImage)
             cache.setObject(box, forKey: objKey, cost: cost)
+            if !isPrefetch,
+               engine.cachedThumbnailURL(for: assetID, tier: tier)?.pathExtension.lowercased() != "png" {
+                scheduleBackgroundAlphaUpgradeIfNeeded(assetID: assetID, tier: tier)
+            }
         }
         return box
     }
@@ -604,9 +659,12 @@ public final class ThumbnailImageLoader {
         let nextVer = invalidationVersion
         for assetID in idSet {
             assetInvalidationVersions[assetID] = nextVer
+            assetRevisionTokens[assetID]?.version = nextVer
         }
         if assetInvalidationVersions.count > 2_048 {
             assetInvalidationVersions.removeAll(keepingCapacity: true)
+            assetRevisionTokens.removeAll(keepingCapacity: true)
+            fullClearGeneration &+= 1
         }
         recordInvalidationEvent(version: nextVer, assetIDs: idSet)
     }
@@ -622,6 +680,8 @@ public final class ThumbnailImageLoader {
         for entry in prefetchTasks.values { entry.task.cancel() }
         prefetchTasks.removeAll()
         assetInvalidationVersions.removeAll(keepingCapacity: true)
+        assetRevisionTokens.removeAll(keepingCapacity: true)
+        fullClearGeneration &+= 1
         invalidationVersion &+= 1
         recordInvalidationEvent(version: invalidationVersion, assetIDs: nil)
     }
@@ -666,8 +726,9 @@ public final class ThumbnailImageLoader {
         let decoded: CGImage?
         if !Task.isCancelled {
             let url: URL?
-            if !engine.needsLazyAlphaThumbnailUpgrade(for: key.assetID),
-               let direct = engine.cachedThumbnailURL(for: key.assetID, tier: key.tier) {
+            // Return an existing on-disk thumbnail immediately without blocking the 6-slot decode gate
+            // on Originals/ inspection or full-res alpha probing; lazy alpha upgrades run off-gate.
+            if let direct = engine.cachedThumbnailURL(for: key.assetID, tier: key.tier) {
                 url = direct
             } else {
                 url = await engine.thumbnailURL(for: key.assetID, tier: key.tier)
@@ -685,59 +746,63 @@ public final class ThumbnailImageLoader {
     }
 
     private nonisolated static func decodeCGImageSync(from url: URL, maxPixelSize: Int) -> CGImage? {
-        guard !Task.isCancelled else { return nil }
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
-            return nil
+        autoreleasepool {
+            guard !Task.isCancelled else { return nil }
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+                return nil
+            }
+            guard !Task.isCancelled else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         }
-        guard !Task.isCancelled else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     @concurrent
     private static func decodeOriginalCGImage(from url: URL) async -> CGImage? {
-        guard !Task.isCancelled else { return nil }
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
-            return nil
-        }
-        guard !Task.isCancelled else { return nil }
-
-        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let pixelW = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
-        let pixelH = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
-
-        // Apple Silicon Metal max single texture edge is 16,384px; cap total decoded area at ~64MP (~256MB RGBA)
-        // so normal high-res art and long vertical strips decode at true 100% original resolution without GPU drops.
-        let maxTextureSide = 16_000
-        let maxPixelArea: Double = 64_000_000.0
-
-        var targetMaxSide = max(pixelW, pixelH)
-        if targetMaxSide <= 0 {
-            targetMaxSide = 4_096
-        }
-        if pixelW > 0 && pixelH > 0 {
-            let area = Double(pixelW) * Double(pixelH)
-            if area > maxPixelArea {
-                let scale = sqrt(maxPixelArea / area)
-                targetMaxSide = max(1_400, Int((Double(max(pixelW, pixelH)) * scale).rounded(.down)))
+        autoreleasepool {
+            guard !Task.isCancelled else { return nil }
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+                return nil
             }
-        }
-        targetMaxSide = min(targetMaxSide, maxTextureSide)
+            guard !Task.isCancelled else { return nil }
 
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: targetMaxSide,
-            kCGImageSourceShouldCacheImmediately: true
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let pixelW = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+            let pixelH = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+
+            // Apple Silicon Metal max single texture edge is 16,384px; cap total decoded area at ~64MP (~256MB RGBA)
+            // so normal high-res art and long vertical strips decode at true 100% original resolution without GPU drops.
+            let maxTextureSide = 16_000
+            let maxPixelArea: Double = 64_000_000.0
+
+            var targetMaxSide = max(pixelW, pixelH)
+            if targetMaxSide <= 0 {
+                targetMaxSide = 4_096
+            }
+            if pixelW > 0 && pixelH > 0 {
+                let area = Double(pixelW) * Double(pixelH)
+                if area > maxPixelArea {
+                    let scale = sqrt(maxPixelArea / area)
+                    targetMaxSide = max(1_400, Int((Double(max(pixelW, pixelH)) * scale).rounded(.down)))
+                }
+            }
+            targetMaxSide = min(targetMaxSide, maxTextureSide)
+
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: targetMaxSide,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
     }
 }
 
@@ -870,7 +935,7 @@ public struct AssetThumbnailSurface: View {
                     loadedAssetID = nil
                 }
             }
-            .task(id: ThumbnailTaskID(assetID: asset.id, tier: tier, invalidationVersion: loader.invalidationVersion)) {
+            .task(id: ThumbnailTaskID(assetID: asset.id, tier: tier, invalidationVersion: loader.observableRevision(for: asset.id))) {
                 let targetID = asset.id
                 if let cached = loader.cachedImage(for: targetID, tier: tier) {
                     if loadedAssetID != targetID || loadedImage !== cached {
@@ -895,7 +960,7 @@ public struct AssetThumbnailSurface: View {
                image,
                assetID: asset.id,
                tier: tier,
-               invalidationVersion: loader.invalidationVersion,
+               invalidationVersion: loader.observableRevision(for: asset.id),
                normalized: crop
            ) {
             Image(nsImage: croppedNS)

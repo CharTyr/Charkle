@@ -1,0 +1,7 @@
+{"file": ".trellis/tasks/12-04-macos-performance-acceleration/prd.md", "reason": "macOS 性能优化目标、范围边界与验收标准"}
+{"file": ".trellis/tasks/12-04-macos-performance-acceleration/design.md", "reason": "Core/Canvas/App 三层无损优化架构与改动边界"}
+{"file": ".trellis/tasks/12-04-macos-performance-acceleration/implement.md", "reason": "分阶段实施顺序与前后基准验证计划"}
+{"file": ".trellis/spec/backend/database-guidelines.md", "reason": "SQLite WAL/FTS5、Schema 迁移与向后兼容 Codable 规范"}
+{"file": ".trellis/spec/backend/index.md", "reason": "CharkleCore 原文件/缓存淘汰保护、R4 守卫与 Swift 6.2 规范"}
+{"file": ".trellis/spec/frontend/state-management.md", "reason": "CharkleApp @Observable Store 边界、派生缓存与 R1/R2 守卫"}
+{"file": ".trellis/spec/cross-platform/index.md", "reason": "/.charkle/ 同步线协议、版本栈与仓库纯净度契约"}

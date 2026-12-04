@@ -133,7 +133,7 @@ private nonisolated final class CheckedOpaqueAlphaCache: @unchecked Sendable {
     func insert(_ id: UUID) {
         lock.lock()
         defer { lock.unlock() }
-        if ids.count >= 4_096 {
+        if ids.count >= 32_768 {
             ids.removeAll(keepingCapacity: true)
         }
         ids.insert(id)
@@ -204,6 +204,88 @@ private nonisolated final class LinkedOriginalResolutionCache: Sendable {
     }
 }
 
+private nonisolated final class DirectoryBytesCache: Sendable {
+    private struct Stamp: Equatable {
+        let modSec: Int
+        let modNsec: Int
+        let ctimeSec: Int
+        let ctimeNsec: Int
+        let size: Int64
+    }
+
+    private struct State {
+        var thumbsStamp: Stamp?
+        var previewsStamp: Stamp?
+        var totalBytes: Int64 = 0
+        var valid: Bool = false
+    }
+
+    private let state = Mutex(State())
+
+    func invalidate() {
+        state.withLock { $0.valid = false }
+    }
+
+    func totalBytes(thumbnails: URL, previews: URL) -> Int64 {
+        let tStamp = Self.directoryStamp(thumbnails)
+        let pStamp = Self.directoryStamp(previews)
+        if let cached = state.withLock({ st -> Int64? in
+            guard st.valid, st.thumbsStamp == tStamp, st.previewsStamp == pStamp else { return nil }
+            return st.totalBytes
+        }) {
+            return cached
+        }
+        let total = Self.sumRegularFileBytes(in: thumbnails) + Self.sumRegularFileBytes(in: previews)
+        state.withLock { st in
+            st.thumbsStamp = tStamp
+            st.previewsStamp = pStamp
+            st.totalBytes = total
+            st.valid = true
+        }
+        return total
+    }
+
+    private static func directoryStamp(_ url: URL) -> Stamp? {
+        var st = stat()
+        let ok = url.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return stat(path, &st) == 0
+        }
+        guard ok else { return nil }
+        return Stamp(
+            modSec: st.st_mtimespec.tv_sec,
+            modNsec: st.st_mtimespec.tv_nsec,
+            ctimeSec: st.st_ctimespec.tv_sec,
+            ctimeNsec: st.st_ctimespec.tv_nsec,
+            size: st.st_size
+        )
+    }
+
+    private static func sumRegularFileBytes(in directory: URL) -> Int64 {
+        var total: Int64 = 0
+        directory.withUnsafeFileSystemRepresentation { dirPath in
+            guard let dirPath, let dir = opendir(dirPath) else { return }
+            defer { closedir(dir) }
+            let dirFD = dirfd(dir)
+            while let entryPtr = readdir(dir) {
+                let dType = Int32(entryPtr.pointee.d_type)
+                if dType == DT_DIR { continue }
+                var st = stat()
+                let statOK = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr -> Bool in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { cStr in
+                        if cStr[0] == 46 { return false } // skip '.' prefixed entries
+                        return fstatat(dirFD, cStr, &st, AT_SYMLINK_NOFOLLOW) == 0
+                    }
+                }
+                if statOK, (st.st_mode & S_IFMT) == S_IFREG {
+                    total += st.st_size
+                }
+            }
+        }
+        return total
+    }
+}
+
 public nonisolated struct MediaPipeline: Sendable {
     public let directory: URL
     let originals: URL
@@ -215,6 +297,7 @@ public nonisolated struct MediaPipeline: Sendable {
     private let originalIndex = OriginalDirectoryIndex()
     private let linkedResolutionCache = LinkedOriginalResolutionCache()
     private let checkedOpaqueAlpha = CheckedOpaqueAlphaCache()
+    private let thumbnailBytesCache = DirectoryBytesCache()
     private let originalMutations = NSLock()
     let recentInternalWrites = RecentInternalWrites()
 
@@ -253,6 +336,7 @@ public nonisolated struct MediaPipeline: Sendable {
 
     func invalidateOriginalIndex() {
         originalIndex.invalidate()
+        thumbnailBytesCache.invalidate()
     }
 
     public static func mayHaveAlphaExtension(fileName: String) -> Bool {
@@ -341,6 +425,7 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     private func writeAlphaSidecars(for image: CGImage, assetID: UUID) throws {
+        defer { thumbnailBytesCache.invalidate() }
         checkedOpaqueAlpha.remove(assetID)
         try autoreleasepool {
             if let alphaGrid = MediaArtwork.resize(image, maxSide: 520, preserveAlpha: true),
@@ -370,6 +455,7 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     private func removeAlphaSidecars(for assetID: UUID) throws {
+        defer { thumbnailBytesCache.invalidate() }
         try removeIfPresent(alphaThumbnailPath(assetID, tier: .grid520))
         try removeIfPresent(alphaThumbnailPath(assetID, tier: .preview1400))
     }
@@ -988,6 +1074,7 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     func publishRefreshedThumbnails(for id: UUID, staged: MediaPipeline) throws {
+        defer { thumbnailBytesCache.invalidate() }
         let fm = FileManager.default
         let backup = staged.directory.appending(path: "PreviousThumbnails", directoryHint: .isDirectory)
         let pending = staged.directory.appending(path: "PreparingBackup", directoryHint: .isDirectory)
@@ -1006,6 +1093,7 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     func restoreThumbnailsAfterFailedRefresh(for id: UUID, staged: MediaPipeline) {
+        defer { thumbnailBytesCache.invalidate() }
         let backup = staged.directory.appending(path: "PreviousThumbnails", directoryHint: .isDirectory)
         guard Self.isDirectory(backup) else { return }
         for (index, destination) in derivedThumbnailPaths(id).enumerated() {
@@ -1023,6 +1111,7 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     private func removeDerivedFiles(for id: UUID) throws {
+        defer { thumbnailBytesCache.invalidate() }
         for tier in [ThumbnailTier.grid520, .preview1400] {
             try removeIfPresent(thumbnailPath(id, tier: tier))
             try removeIfPresent(alphaThumbnailPath(id, tier: tier))
@@ -1205,7 +1294,7 @@ public nonisolated struct MediaPipeline: Sendable {
             sourceDomain: source?.host(), notes: notes, isLocalOriginalCached: true
         )
         let parsedDoc = try await render(file, for: &asset, preferredTitle: title)
-        return Import(asset: asset, original: try installOriginal(file, for: asset), parsedDocument: parsedDoc)
+        return Import(asset: asset, original: try installOriginal(file, for: asset, moveSource: true), parsedDocument: parsedDoc)
     }
 
     /// Creates a `.webloc` web bookmark asset from an already-resolved `WebBookmark` in a single pass
@@ -1248,7 +1337,7 @@ public nonisolated struct MediaPipeline: Sendable {
             isLocalOriginalCached: true
         )
         try writeCustomPoster(poster, for: &asset)
-        return Import(asset: asset, original: try installOriginal(file, for: asset))
+        return Import(asset: asset, original: try installOriginal(file, for: asset, moveSource: true))
     }
 
     @concurrent
@@ -1451,6 +1540,7 @@ public nonisolated struct MediaPipeline: Sendable {
                 }
             }
             try jpeg.write(to: thumbnailPath(asset.id), options: .atomic)
+            thumbnailBytesCache.invalidate()
             let previewPath = thumbnailPath(asset.id, tier: .preview1400)
             if max(image.width, image.height) > 520 {
                 let previewImage: CGImage? = if max(image.width, image.height) <= 1_400 && MediaArtwork.isOpaque(image) {
@@ -1719,6 +1809,7 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     func writeCustomPoster(_ image: CGImage, for asset: inout AssetRecord) throws {
+        defer { thumbnailBytesCache.invalidate() }
         try autoreleasepool {
             guard let grid = MediaArtwork.resize(image, maxSide: 720),
                   let jpeg = MediaArtwork.encode(grid, type: .jpeg) else {
@@ -1727,6 +1818,7 @@ public nonisolated struct MediaPipeline: Sendable {
             asset.pixelWidth = image.width
             asset.pixelHeight = image.height
             try jpeg.write(to: thumbnailPath(asset.id), options: .atomic)
+            thumbnailBytesCache.invalidate()
             let previewPath = thumbnailPath(asset.id, tier: .preview1400)
             if max(image.width, image.height) > 720 {
                 let previewImage: CGImage? = if max(image.width, image.height) <= 1_400 && MediaArtwork.isOpaque(image) {
@@ -1872,9 +1964,7 @@ public nonisolated struct MediaPipeline: Sendable {
     }
 
     func thumbnailBytes() -> Int64 {
-        [thumbnails, previews].flatMap {
-            (try? FileManager.default.contentsOfDirectory(at: $0, includingPropertiesForKeys: [.fileSizeKey])) ?? []
-        }.reduce(0) { $0 + Self.bytes($1) }
+        thumbnailBytesCache.totalBytes(thumbnails: thumbnails, previews: previews)
     }
 
     private func storedOriginalLocations() throws -> [(id: UUID, url: URL, isDirectory: Bool)] {
@@ -1897,16 +1987,82 @@ public nonisolated struct MediaPipeline: Sendable {
     private func scanOriginalEntries() -> (resolved: [OriginalEntry], needsName: [(id: UUID, files: [URL])]) {
         var resolved: [OriginalEntry] = []
         var needsName: [(id: UUID, files: [URL])] = []
-        for entry in (try? storedOriginalLocations()) ?? [] {
-            if !entry.isDirectory {
-                resolved.append((entry.id, entry.url, Self.bytes(entry.url)))
-                continue
-            }
-            let files = Self.originalFiles(in: entry.url)
-            if files.count == 1, let file = files.first, Self.isOriginalCandidate(name: file.lastPathComponent) {
-                resolved.append((entry.id, file, Self.bytes(file)))
-            } else if !files.isEmpty {
-                needsName.append((entry.id, files))
+        originals.withUnsafeFileSystemRepresentation { rootPath in
+            guard let rootPath, let rootDir = opendir(rootPath) else { return }
+            defer { closedir(rootDir) }
+            let rootFD = dirfd(rootDir)
+            while let entryPtr = readdir(rootDir) {
+                let name = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { String(cString: $0) }
+                }
+                if name == "." || name == ".." || name.hasPrefix(".") { continue }
+                let dType = Int32(entryPtr.pointee.d_type)
+                var isDir = (dType == DT_DIR)
+                var isReg = (dType == DT_REG)
+                var entryStat = stat()
+                var hasStat = false
+                if !isDir && !isReg {
+                    if fstatat(rootFD, name, &entryStat, 0) == 0 {
+                        hasStat = true
+                        let mode = entryStat.st_mode & S_IFMT
+                        isDir = (mode == S_IFDIR)
+                        isReg = (mode == S_IFREG)
+                    }
+                }
+                if isDir {
+                    guard let id = UUID(uuidString: name) else { continue }
+                    let childFD = openat(rootFD, name, O_RDONLY | O_DIRECTORY)
+                    guard childFD >= 0 else { continue }
+                    guard let childDir = fdopendir(childFD) else {
+                        close(childFD)
+                        continue
+                    }
+                    defer { closedir(childDir) }
+                    var hasPreservedMarker = false
+                    var regularNames: [String] = []
+                    while let childPtr = readdir(childDir) {
+                        let childName = withUnsafePointer(to: &childPtr.pointee.d_name) { ptr in
+                            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN)) { String(cString: $0) }
+                        }
+                        if childName == "." || childName == ".." { continue }
+                        if childName == ".charkle-preserved-siblings" {
+                            hasPreservedMarker = true
+                            break
+                        }
+                        let cType = Int32(childPtr.pointee.d_type)
+                        var childIsReg = (cType == DT_REG)
+                        if cType == DT_UNKNOWN {
+                            var cStat = stat()
+                            if fstatat(childFD, childName, &cStat, 0) == 0 {
+                                childIsReg = ((cStat.st_mode & S_IFMT) == S_IFREG)
+                            }
+                        }
+                        if childIsReg {
+                            regularNames.append(childName)
+                        }
+                    }
+                    let childDirURL = originals.appending(path: name, directoryHint: .isDirectory)
+                    if !hasPreservedMarker, regularNames.count == 1, let singleName = regularNames.first,
+                       Self.isOriginalCandidate(name: singleName) {
+                        var fileStat = stat()
+                        let size: Int64 = fstatat(childFD, singleName, &fileStat, 0) == 0 ? fileStat.st_size : 0
+                        resolved.append((id, childDirURL.appending(path: singleName), size))
+                    } else if hasPreservedMarker || !regularNames.isEmpty {
+                        let files = Self.originalFiles(in: childDirURL)
+                        if files.count == 1, let file = files.first, Self.isOriginalCandidate(name: file.lastPathComponent) {
+                            resolved.append((id, file, Self.bytes(file)))
+                        } else if !files.isEmpty {
+                            needsName.append((id, files))
+                        }
+                    }
+                } else if isReg {
+                    let stem = name.lastIndex(of: ".").map { String(name[..<$0]) } ?? name
+                    guard let id = UUID(uuidString: stem) else { continue }
+                    if !hasStat {
+                        _ = fstatat(rootFD, name, &entryStat, 0)
+                    }
+                    resolved.append((id, originals.appending(path: name), entryStat.st_size))
+                }
             }
         }
         return (resolved, needsName)

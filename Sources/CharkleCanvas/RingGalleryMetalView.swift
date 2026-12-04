@@ -134,7 +134,9 @@ fragment float4 ring_card_fragment(
     float r = min(u.geom1.y, min(halfCard.x, halfCard.y));
     float2 d = abs(in.localPos) - halfCard + r;
     float2 m = max(d, float2(0.0));
-    float distLocal = pow(pow(m.x, 4.0) + pow(m.y, 4.0), 0.25) + min(max(d.x, d.y), 0.0) - r;
+    float2 m2 = m * m;
+    float2 m4 = m2 * m2;
+    float distLocal = sqrt(sqrt(m4.x + m4.y)) + min(max(d.x, d.y), 0.0) - r;
 
     float gradPerPoint = max(1e-4, length(float2(dfdx(distLocal), dfdy(distLocal))) * u.screen1.w);
     float distScreenPt = distLocal / gradPerPoint;
@@ -725,6 +727,8 @@ public struct RingGalleryInteractionCallbacks {
 }
 
 public final class RingGalleryMTKView: MTKView, MTKViewDelegate {
+    private static var cachedPipelineStatesByDeviceID: [UInt64: MTLRenderPipelineState] = [:]
+
     private weak var loader: ThumbnailImageLoader?
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
@@ -734,6 +738,7 @@ public final class RingGalleryMTKView: MTKView, MTKViewDelegate {
 
     private var assets: [AssetRecord] = []
     private var assetIndexByID: [UUID: Int] = [:]
+    private var lastPrefetchedCenterVirtual: Int?
     private var params: RingGalleryParameters = .default
     private var isDarkMode: Bool = false
     private var reduceMotion: Bool = false
@@ -906,6 +911,7 @@ public final class RingGalleryMTKView: MTKView, MTKViewDelegate {
                 keyMonitor = nil
             }
             // Immediately release shared GPU mipmapped textures when leaving Ring view
+            lastPrefetchedCenterVirtual = nil
             texturePool?.purgeAll()
         }
     }
@@ -991,25 +997,31 @@ public final class RingGalleryMTKView: MTKView, MTKViewDelegate {
     }
 
     private func setupPipeline(device: MTLDevice) {
-        do {
-            let library = try device.makeLibrary(source: ringGalleryMSLSource, options: nil)
-            guard let vfn = library.makeFunction(name: "ring_card_vertex"),
-                  let ffn = library.makeFunction(name: "ring_card_fragment") else { return }
+        if let cached = Self.cachedPipelineStatesByDeviceID[device.registryID] {
+            self.pipelineState = cached
+        } else {
+            do {
+                let library = try device.makeLibrary(source: ringGalleryMSLSource, options: nil)
+                guard let vfn = library.makeFunction(name: "ring_card_vertex"),
+                      let ffn = library.makeFunction(name: "ring_card_fragment") else { return }
 
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vfn
-            desc.fragmentFunction = ffn
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            desc.colorAttachments[0].isBlendingEnabled = true
-            desc.colorAttachments[0].rgbBlendOperation = .add
-            desc.colorAttachments[0].alphaBlendOperation = .add
-            desc.colorAttachments[0].sourceRGBBlendFactor = .one
-            desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-            desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-            desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-            self.pipelineState = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            // Non-fatal fallback; MTKView simply stays clear ground
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vfn
+                desc.fragmentFunction = ffn
+                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+                desc.colorAttachments[0].isBlendingEnabled = true
+                desc.colorAttachments[0].rgbBlendOperation = .add
+                desc.colorAttachments[0].alphaBlendOperation = .add
+                desc.colorAttachments[0].sourceRGBBlendFactor = .one
+                desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+                desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+                desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+                let created = try device.makeRenderPipelineState(descriptor: desc)
+                Self.cachedPipelineStatesByDeviceID[device.registryID] = created
+                self.pipelineState = created
+            } catch {
+                // Non-fatal fallback; MTKView simply stays clear ground
+            }
         }
 
         let sDesc = MTLSamplerDescriptor()
@@ -1107,6 +1119,7 @@ public final class RingGalleryMTKView: MTKView, MTKViewDelegate {
 
         self.assets = assets
         if listChanged || self.assetIndexByID.count != assets.count {
+            self.lastPrefetchedCenterVirtual = nil
             var indexMap: [UUID: Int] = [:]
             indexMap.reserveCapacity(assets.count)
             for (idx, asset) in assets.enumerated() {
@@ -1127,6 +1140,7 @@ public final class RingGalleryMTKView: MTKView, MTKViewDelegate {
 
         var invalidatedAffectsRing = false
         if darkModeChanged {
+            lastPrefetchedCenterVirtual = nil
             texturePool?.purgeAll()
             invalidatedAffectsRing = true
         } else if invalidationChanged {
@@ -1136,6 +1150,7 @@ public final class RingGalleryMTKView: MTKView, MTKViewDelegate {
                     invalidatedAffectsRing = targeted.contains { assetIndexByID[$0] != nil }
                 }
             } else {
+                lastPrefetchedCenterVirtual = nil
                 texturePool?.purgeAll()
                 invalidatedAffectsRing = true
             }
@@ -1525,6 +1540,8 @@ public final class RingGalleryMTKView: MTKView, MTKViewDelegate {
     private func prefetchAroundCurrentOffset() {
         guard !assets.isEmpty, !cardTrack.isEmpty, let pool = texturePool else { return }
         let centerVirtual = cardTrack.nearestVirtualIndex(to: offset)
+        if lastPrefetchedCenterVirtual == centerVirtual { return }
+        lastPrefetchedCenterVirtual = centerVirtual
         let radiusSlots = min(assets.count, params.slotCount / 2 + 3)
         var batch: [AssetRecord] = []
         batch.reserveCapacity(min(assets.count, radiusSlots * 2 + 1))

@@ -801,6 +801,7 @@ public final actor DriveSyncEngine {
                 if !unmappedCached.isEmpty {
                     let total = unmappedCached.count
                     var uploadsSinceCheckpoint = 0
+                    var takenNamesByParent: [String: Set<String>] = [:]
                     for (index, asset) in unmappedCached.enumerated() {
                         guard let localURL = media.cachedOriginal(for: asset) else { continue }
                         let targetParentID = asset.folderID.flatMap { remoteFolders[$0.uuidString] } ?? layout.inbox
@@ -810,6 +811,7 @@ public final actor DriveSyncEngine {
                         } else {
                             let listed = try await transport.listFiles(inFolderID: targetParentID)
                             parentListingCache[targetParentID] = listed
+                            takenNamesByParent[targetParentID] = Set(listed.map { $0.name.lowercased() })
                             existingFiles = listed
                         }
 
@@ -833,6 +835,7 @@ public final actor DriveSyncEngine {
                                     let uploaded = try await replaceOriginal(asset, at: localURL, replacing: remote, parent: targetParentID, transport: transport)
                                     remoteAssets[assetKey] = SecondaryAssetBinding(id: uploaded.id, contentHash: hash.sha256)
                                     parentListingCache[targetParentID] = nil
+                                    takenNamesByParent[targetParentID] = nil
                                     continue
                                 }
                             }
@@ -858,7 +861,14 @@ public final actor DriveSyncEngine {
                             break
                         }
 
-                        let takenNames = Set(existingFiles.map { $0.name.lowercased() })
+                        let takenNames: Set<String>
+                        if let cachedTaken = takenNamesByParent[targetParentID] {
+                            takenNames = cachedTaken
+                        } else {
+                            let computed = Set(existingFiles.map { $0.name.lowercased() })
+                            takenNamesByParent[targetParentID] = computed
+                            takenNames = computed
+                        }
                         let uploadedName = Self.nextAvailableFileName(
                             preferred: safeName,
                             shortID: shortID,
@@ -877,7 +887,10 @@ public final actor DriveSyncEngine {
                         }
                         remoteAssets[assetKey] = SecondaryAssetBinding(id: uploaded.id, contentHash: hash.sha256)
                         boundRemoteIDs.insert(uploaded.id)
-                        if match == nil { parentListingCache[targetParentID, default: []].append(uploaded) }
+                        if match == nil {
+                            parentListingCache[targetParentID, default: []].append(uploaded)
+                            takenNamesByParent[targetParentID, default: []].insert(uploaded.name.lowercased())
+                        }
                         uploadsSinceCheckpoint += 1
                         if uploadsSinceCheckpoint >= 20 {
                             uploadsSinceCheckpoint = 0
@@ -1884,9 +1897,7 @@ public final actor DriveSyncEngine {
         guard !dirty.isEmpty else { return }
         revealProgressIfSilent()
         let files = keyedByName(try await transport.listFiles(inFolderID: layout.embeddings))
-        let vectors = try await database.vectors()
         let grouped = Dictionary(grouping: dirty.keys) { String($0.lowercased().prefix(2)) }
-        let shards = Dictionary(grouping: vectors.keys) { String($0.uuidString.lowercased().prefix(2)) }
         let concurrency = Self.concurrencyLimit(for: transport, directDefault: 6)
 
         struct ShardJob: Sendable {
@@ -1901,18 +1912,21 @@ public final actor DriveSyncEngine {
         jobs.reserveCapacity(grouped.count)
         for (prefix, touchedKeys) in grouped.sorted(by: { $0.key < $1.key }) {
             let name = "shard-\(prefix).bin"
+            let shardRows = try await database.rawVectors(forHexPrefix: prefix)
             var entries: [String: EmbeddingBlob] = [:]
-            for id in shards[prefix, default: []] {
-                if let vector = vectors[id] {
-                    entries[id.uuidString] = EmbeddingBlob(
-                        feature: vector.featurePrint,
-                        semantic: vector.embedding.map { vector.precision.encode($0) },
-                        precision: vector.precision,
-                        model: vector.embeddingModel
-                    )
-                }
+            entries.reserveCapacity(shardRows.count)
+            var presentIDs = Set<UUID>()
+            presentIDs.reserveCapacity(shardRows.count)
+            for row in shardRows {
+                presentIDs.insert(row.id)
+                entries[row.id.uuidString] = EmbeddingBlob(
+                    feature: row.featurePrint,
+                    semantic: row.embeddingBlob,
+                    precision: row.precision,
+                    model: row.embeddingModel
+                )
             }
-            let removed = touchedKeys.filter { UUID(uuidString: $0).map { vectors[$0] == nil } == true }
+            let removed = touchedKeys.filter { UUID(uuidString: $0).map { !presentIDs.contains($0) } == true }
             let touchedPairs = touchedKeys.compactMap { id -> (String, String)? in
                 dirty[id].map { (id, $0) }
             }
@@ -3014,10 +3028,11 @@ extension DriveSyncEngine {
             return media.thumbnailURL(for: id, tier: .grid520) == nil
         }.sorted { $0.id < $1.id }
 
-        let allLocalAssets = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: true))
+        let linkedVisibleIDs = Array(Set(visible.compactMap { linked[$0.id] }))
+        let fetchedLocalAssets = linkedVisibleIDs.isEmpty ? [] : try await database.assets(ids: linkedVisibleIDs)
         var assetsByID: [UUID: AssetRecord] = [:]
-        assetsByID.reserveCapacity(allLocalAssets.count)
-        for asset in allLocalAssets { assetsByID[asset.id] = asset }
+        assetsByID.reserveCapacity(fetchedLocalAssets.count)
+        for asset in fetchedLocalAssets { assetsByID[asset.id] = asset }
 
         let deletedDriveEntries: [(String, Bool)] = (try? await database.states(withPrefix: "deleted.drive.", as: Bool.self)) ?? []
         var deletedDriveIDs = Set<String>()
@@ -3672,9 +3687,9 @@ extension DriveSyncEngine {
     }
 
     private func unboundCloudLinkedAssetIDs(for transport: any DriveTransport) async throws -> Set<UUID> {
-        let active = try await database.fetchAssets(matching: FilterCriteria(includeTrashed: false))
+        let linkedActive = try await database.linkedActiveAssets()
         var result = Set<UUID>()
-        for asset in active where asset.isLinkedOriginal {
+        for asset in linkedActive where asset.isLinkedOriginal {
             let needsUpload = asset.driveFileID == nil
                 || !Self.isRemoteIDCompatible(asset.driveFileID!, with: transport)
             if needsUpload, media.cachedOriginal(for: asset) != nil {

@@ -248,44 +248,64 @@ public nonisolated enum ColorExtractor: Sendable {
 public extension LabColor {
     /// CIEDE2000 with the standard unit weighting for lightness, chroma, and hue.
     nonisolated func deltaE2000(to other: LabColor) -> Double {
-        func radians(_ degrees: Double) -> Double { degrees * .pi / 180 }
-        func degrees(_ radians: Double) -> Double { radians * 180 / .pi }
+        let degToRad = Double.pi / 180.0
+        let radToDeg = 180.0 / Double.pi
+        let pow25To7 = 6_103_515_625.0 // 25^7
+
+        @inline(__always)
         func hue(_ a: Double, _ b: Double) -> Double {
             if a == 0, b == 0 { return 0 }
-            let angle = degrees(atan2(b, a))
-            return angle < 0 ? angle + 360 : angle
+            let angle = atan2(b, a) * radToDeg
+            return angle < 0 ? angle + 360.0 : angle
         }
 
-        let meanChroma = (hypot(a, b) + hypot(other.a, other.b)) * 0.5
-        let chromaPower = pow(meanChroma, 7)
-        let g = 0.5 * (1 - sqrt(chromaPower / (chromaPower + pow(25, 7))))
-        let a1 = (1 + g) * a
-        let a2 = (1 + g) * other.a
-        let c1 = hypot(a1, b)
-        let c2 = hypot(a2, other.b)
+        let c1Raw = (a * a + b * b).squareRoot()
+        let c2Raw = (other.a * other.a + other.b * other.b).squareRoot()
+        let meanChroma = (c1Raw + c2Raw) * 0.5
+        let mc2 = meanChroma * meanChroma
+        let chromaPower = mc2 * mc2 * mc2 * meanChroma
+        let g = 0.5 * (1.0 - (chromaPower / (chromaPower + pow25To7)).squareRoot())
+        let a1 = (1.0 + g) * a
+        let a2 = (1.0 + g) * other.a
+        let c1 = (a1 * a1 + b * b).squareRoot()
+        let c2 = (a2 * a2 + other.b * other.b).squareRoot()
         let h1 = hue(a1, b)
         let h2 = hue(a2, other.b)
+        let cProd = c1 * c2
         let difference = h2 - h1
-        let deltaHue: Double = if c1 * c2 == 0 { 0 }
-            else if abs(difference) <= 180 { difference }
-            else { difference > 180 ? difference - 360 : difference + 360 }
-        let meanHue: Double = if c1 * c2 == 0 { h1 + h2 }
-            else if abs(difference) <= 180 { (h1 + h2) / 2 }
-            else { (h1 + h2 + (h1 + h2 < 360 ? 360 : -360)) / 2 }
-        let meanLightness = (l + other.l) / 2
-        let meanAdjustedChroma = (c1 + c2) / 2
-        let t = 1 - 0.17 * cos(radians(meanHue - 30)) + 0.24 * cos(radians(2 * meanHue))
-            + 0.32 * cos(radians(3 * meanHue + 6)) - 0.20 * cos(radians(4 * meanHue - 63))
-        let lightnessOffset = pow(meanLightness - 50, 2)
-        let lightnessScale = 1 + 0.015 * lightnessOffset / sqrt(20 + lightnessOffset)
-        let chromaScale = 1 + 0.045 * meanAdjustedChroma
-        let hueScale = 1 + 0.015 * meanAdjustedChroma * t
-        let adjustedPower = pow(meanAdjustedChroma, 7)
-        let rotation = -2 * sqrt(adjustedPower / (adjustedPower + pow(25, 7)))
-            * sin(radians(60 * exp(-pow((meanHue - 275) / 25, 2))))
+        let deltaHue: Double
+        let meanHue: Double
+        if cProd == 0 {
+            deltaHue = 0
+            meanHue = h1 + h2
+        } else if abs(difference) <= 180.0 {
+            deltaHue = difference
+            meanHue = (h1 + h2) * 0.5
+        } else {
+            deltaHue = difference > 180.0 ? difference - 360.0 : difference + 360.0
+            let sumH = h1 + h2
+            meanHue = (sumH + (sumH < 360.0 ? 360.0 : -360.0)) * 0.5
+        }
+        let meanLightness = (l + other.l) * 0.5
+        let meanAdjustedChroma = (c1 + c2) * 0.5
+        let t = 1.0
+            - 0.17 * cos((meanHue - 30.0) * degToRad)
+            + 0.24 * cos((2.0 * meanHue) * degToRad)
+            + 0.32 * cos((3.0 * meanHue + 6.0) * degToRad)
+            - 0.20 * cos((4.0 * meanHue - 63.0) * degToRad)
+        let ml50 = meanLightness - 50.0
+        let lightnessOffset = ml50 * ml50
+        let lightnessScale = 1.0 + 0.015 * lightnessOffset / (20.0 + lightnessOffset).squareRoot()
+        let chromaScale = 1.0 + 0.045 * meanAdjustedChroma
+        let hueScale = 1.0 + 0.015 * meanAdjustedChroma * t
+        let mac2 = meanAdjustedChroma * meanAdjustedChroma
+        let adjustedPower = mac2 * mac2 * mac2 * meanAdjustedChroma
+        let hueDelta275 = (meanHue - 275.0) * 0.04
+        let rotation = -2.0 * (adjustedPower / (adjustedPower + pow25To7)).squareRoot()
+            * sin((60.0 * exp(-(hueDelta275 * hueDelta275))) * degToRad)
         let dl = (other.l - l) / lightnessScale
         let dc = (c2 - c1) / chromaScale
-        let dh = 2 * sqrt(c1 * c2) * sin(radians(deltaHue / 2)) / hueScale
-        return sqrt(max(0, dl * dl + dc * dc + dh * dh + rotation * dc * dh))
+        let dh = 2.0 * cProd.squareRoot() * sin((deltaHue * 0.5) * degToRad) / hueScale
+        return max(0.0, dl * dl + dc * dc + dh * dh + rotation * dc * dh).squareRoot()
     }
 }

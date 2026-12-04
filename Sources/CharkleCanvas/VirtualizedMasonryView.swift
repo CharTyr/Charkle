@@ -3469,13 +3469,19 @@ internal final class MasonryDocumentView: NSView, NSDraggingSource {
         // 3. Fallback priority: visible selected asset > card nearest cursor > card nearest viewport center
         let vis = visibleRect
         if !selectedAssetIDs.isEmpty {
-            let visibleSelected = selectedAssetIDs.compactMap { id -> MasonryItemFrame? in
-                guard let item = layoutItem(for: id), item.rect.intersects(vis) else { return nil }
-                return item
+            var bestSel: MasonryItemFrame?
+            var bestDistSq = CGFloat.greatestFiniteMagnitude
+            layout.forEachVisibleItem(minY: vis.minY, maxY: vis.maxY) { item in
+                guard selectedAssetIDs.contains(item.id), item.rect.intersects(vis) else { return }
+                let dx = item.rect.midX - vis.midX
+                let dy = item.rect.midY - vis.midY
+                let distSq = dx * dx + dy * dy
+                if distSq < bestDistSq {
+                    bestDistSq = distSq
+                    bestSel = item
+                }
             }
-            if let bestSel = visibleSelected.min(by: {
-                hypot($0.rect.midX - vis.midX, $0.rect.midY - vis.midY) < hypot($1.rect.midX - vis.midX, $1.rect.midY - vis.midY)
-            }) {
+            if let bestSel {
                 let anchor = makeAnchor(for: bestSel, docHitPoint: nil)
                 sessionZoomAnchor = anchor
                 return (anchor, bestSel)

@@ -177,7 +177,7 @@ public struct SettingsContentShell: View {
                 try? await Task.sleep(for: .milliseconds(260))
                 guard !Task.isCancelled else { return }
             }
-            await syncAndAI.loadAll()
+            await syncAndAI.loadAll(includeSlowDiagnostics: true)
         }
         .onChange(of: syncAndAI.lastFeedbackEvent) { _, event in
             guard let event else { return }

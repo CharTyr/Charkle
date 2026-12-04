@@ -228,20 +228,28 @@ public enum CharkleDragPasteboardResolver {
     }
 
     public static func isInternalDrag(pasteboard: NSPasteboard) -> Bool {
-        if let raw = pasteboard.string(forType: CharkleDragIdentifiers.internalPasteboardType),
+        let types = pasteboard.types ?? []
+        let hasInternalType = types.contains(CharkleDragIdentifiers.internalPasteboardType)
+        let hasStringType = types.contains(.string)
+        guard hasInternalType || hasStringType else { return false }
+        if hasInternalType,
+           let raw = pasteboard.string(forType: CharkleDragIdentifiers.internalPasteboardType),
            CharkleDragIdentifiers.isInternalDrag(raw) {
             return true
         }
-        if let raw = pasteboard.string(forType: .string),
+        if hasStringType,
+           let raw = pasteboard.string(forType: .string),
            CharkleDragIdentifiers.isInternalDrag(raw) {
             return true
         }
         for item in pasteboard.pasteboardItems ?? [] {
-            if let raw = item.string(forType: CharkleDragIdentifiers.internalPasteboardType),
+            if hasInternalType,
+               let raw = item.string(forType: CharkleDragIdentifiers.internalPasteboardType),
                CharkleDragIdentifiers.isInternalDrag(raw) {
                 return true
             }
-            if let raw = item.string(forType: .string),
+            if hasStringType,
+               let raw = item.string(forType: .string),
                CharkleDragIdentifiers.isInternalDrag(raw) {
                 return true
             }

@@ -145,9 +145,9 @@ public struct InspectorView: View {
             CharkleTheme.inspectorBackground(for: colorScheme)
                 .ignoresSafeArea()
 
-            // When Quick Look is presenting its own hosted Inspector full-bleed above the window,
-            // pause the underlying main-window Inspector body to avoid duplicate invalidation storms.
-            if !isQuickLookHosted && coordinator.quickLookAssetID != nil {
+            // When collapsed (`!isActive`) or while Quick Look is presenting its own hosted Inspector
+            // full-bleed above the window, pause the inactive Inspector body to avoid duplicate invalidation storms.
+            if !isActive || (!isQuickLookHosted && coordinator.quickLookAssetID != nil) {
                 Color.clear
             } else {
                 if let pinnedAsset {

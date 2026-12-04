@@ -183,14 +183,13 @@ public final class SyncAndAIStore {
     }
 
     public private(set) var hasLoadedInitialState: Bool = false
+    @ObservationIgnored private var deferredDiagnosticsTask: Task<Void, Never>?
 
-    public func loadAll() async {
+    public func loadAll(includeSlowDiagnostics: Bool = false) async {
         async let cfg = engine.syncConfig()
         async let status = engine.syncStatus()
         async let icloud = engine.probeICloudDriveAvailability()
-        async let gd = engine.probeGDirectEnvironment()
         async let ai = engine.aiConfig()
-        async let stats = engine.cacheStats()
         async let oauthConfigured = engine.hasGoogleOAuthClientConfig()
         async let webdavPwd = engine.hasWebDAVPassword()
         async let gptSession = engine.chatGPTSession()
@@ -198,8 +197,8 @@ public final class SyncAndAIStore {
         async let tsHasKey = engine.hasStoredTypeSafeKey()
         async let videoAuth = engine.videoAuthStatuses()
 
-        let (sCfg, sStatus, icloudAvail, gdSnap, aiCfg, cStats, hasOAuth, hasWebDAV, chatGPT, loadedTS, loadedTSKey, loadedVideoAuth) = await (
-            cfg, status, icloud, gd, ai, stats, oauthConfigured, webdavPwd, gptSession, tsCfg, tsHasKey, videoAuth
+        let (sCfg, sStatus, icloudAvail, aiCfg, hasOAuth, hasWebDAV, chatGPT, loadedTS, loadedTSKey, loadedVideoAuth) = await (
+            cfg, status, icloud, ai, oauthConfigured, webdavPwd, gptSession, tsCfg, tsHasKey, videoAuth
         )
         let loadedAgentCfg = ExternalAgentConfigStore.load()
         let loadedUsage = CloudAIUsageStore.shared.snapshot()
@@ -208,11 +207,9 @@ public final class SyncAndAIStore {
         if syncConfig != sCfg { syncConfig = sCfg }
         if syncStatus != sStatus { syncStatus = sStatus }
         if iCloudAvailability != icloudAvail { iCloudAvailability = icloudAvail }
-        if gdirectSnapshot != gdSnap { gdirectSnapshot = gdSnap }
         if aiConfig != aiCfg { aiConfig = aiCfg }
         if typeSafeConfig != loadedTS { typeSafeConfig = loadedTS }
         if hasStoredTypeSafeKey != loadedTSKey { hasStoredTypeSafeKey = loadedTSKey }
-        if cacheStats != cStats { cacheStats = cStats }
         if hasGoogleOAuthClient != hasOAuth { hasGoogleOAuthClient = hasOAuth }
         if hasWebDAVPassword != hasWebDAV { hasWebDAVPassword = hasWebDAV }
         if chatGPTSession != chatGPT { chatGPTSession = chatGPT }
@@ -221,6 +218,25 @@ public final class SyncAndAIStore {
         if hasStoredAIKey != loadedAIKey { hasStoredAIKey = loadedAIKey }
         if videoAuthStatuses != loadedVideoAuth { videoAuthStatuses = loadedVideoAuth }
         if !hasLoadedInitialState { hasLoadedInitialState = true }
+
+        if includeSlowDiagnostics {
+            async let gd = engine.probeGDirectEnvironment()
+            async let stats = engine.cacheStats()
+            let (gdSnap, cStats) = await (gd, stats)
+            if gdirectSnapshot != gdSnap { gdirectSnapshot = gdSnap }
+            if cacheStats != cStats { cacheStats = cStats }
+        } else {
+            deferredDiagnosticsTask?.cancel()
+            deferredDiagnosticsTask = Task(priority: .utility) { [weak self] in
+                guard let self else { return }
+                async let gd = self.engine.probeGDirectEnvironment()
+                async let stats = self.engine.cacheStats()
+                let (gdSnap, cStats) = await (gd, stats)
+                guard !Task.isCancelled else { return }
+                if self.gdirectSnapshot != gdSnap { self.gdirectSnapshot = gdSnap }
+                if self.cacheStats != cStats { self.cacheStats = cStats }
+            }
+        }
 
         if chatGPT.status == .connected && chatGPT.sharingEnabled && chatGPTModels.isEmpty {
             await refreshChatGPTModels(quiet: true)

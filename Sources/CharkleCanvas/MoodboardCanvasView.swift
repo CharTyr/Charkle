@@ -1254,12 +1254,19 @@ public struct MoodboardCanvasView: View {
         guard threshold > 0, !otherRects.isEmpty else {
             return (rawDX, rawDY, [], [])
         }
-        let candMinX = movingRect.minX + rawDX
-        let candMidX = movingRect.midX + rawDX
-        let candMaxX = movingRect.maxX + rawDX
-        let candMinY = movingRect.minY + rawDY
-        let candMidY = movingRect.midY + rawDY
-        let candMaxY = movingRect.maxY + rawDY
+        let mMinX = movingRect.minX
+        let mMidX = movingRect.midX
+        let mMaxX = movingRect.maxX
+        let mMinY = movingRect.minY
+        let mMidY = movingRect.midY
+        let mMaxY = movingRect.maxY
+
+        let candMinX = mMinX + rawDX
+        let candMidX = mMidX + rawDX
+        let candMaxX = mMaxX + rawDX
+        let candMinY = mMinY + rawDY
+        let candMidY = mMidY + rawDY
+        let candMaxY = mMaxY + rawDY
 
         var bestDX = rawDX
         var bestXDist = threshold
@@ -1269,38 +1276,38 @@ public struct MoodboardCanvasView: View {
         var bestYDist = threshold
         var bestGuideY: CGFloat?
 
-        for other in otherRects {
-            let xPairs: [(cand: Double, target: Double, origin: Double)] = [
-                (candMinX, other.minX, movingRect.minX),
-                (candMidX, other.midX, movingRect.midX),
-                (candMaxX, other.maxX, movingRect.maxX),
-                (candMinX, other.maxX, movingRect.minX),
-                (candMaxX, other.minX, movingRect.maxX)
-            ]
-            for pair in xPairs {
-                let d = abs(pair.cand - pair.target)
-                if d < bestXDist {
-                    bestXDist = d
-                    bestDX = pair.target - pair.origin
-                    bestGuideX = CGFloat(pair.target)
-                }
+        @inline(__always)
+        func testX(_ cand: Double, _ target: Double, _ origin: Double) {
+            let d = abs(cand - target)
+            if d < bestXDist {
+                bestXDist = d
+                bestDX = target - origin
+                bestGuideX = CGFloat(target)
             }
+        }
 
-            let yPairs: [(cand: Double, target: Double, origin: Double)] = [
-                (candMinY, other.minY, movingRect.minY),
-                (candMidY, other.midY, movingRect.midY),
-                (candMaxY, other.maxY, movingRect.maxY),
-                (candMinY, other.maxY, movingRect.minY),
-                (candMaxY, other.minY, movingRect.maxY)
-            ]
-            for pair in yPairs {
-                let d = abs(pair.cand - pair.target)
-                if d < bestYDist {
-                    bestYDist = d
-                    bestDY = pair.target - pair.origin
-                    bestGuideY = CGFloat(pair.target)
-                }
+        @inline(__always)
+        func testY(_ cand: Double, _ target: Double, _ origin: Double) {
+            let d = abs(cand - target)
+            if d < bestYDist {
+                bestYDist = d
+                bestDY = target - origin
+                bestGuideY = CGFloat(target)
             }
+        }
+
+        for other in otherRects {
+            testX(candMinX, other.minX, mMinX)
+            testX(candMidX, other.midX, mMidX)
+            testX(candMaxX, other.maxX, mMaxX)
+            testX(candMinX, other.maxX, mMinX)
+            testX(candMaxX, other.minX, mMaxX)
+
+            testY(candMinY, other.minY, mMinY)
+            testY(candMidY, other.midY, mMidY)
+            testY(candMaxY, other.maxY, mMaxY)
+            testY(candMinY, other.maxY, mMinY)
+            testY(candMaxY, other.minY, mMaxY)
         }
 
         return (
@@ -1343,6 +1350,19 @@ public struct MoodboardCanvasView: View {
                     } else {
                         interaction.activeGroupChildIDs = []
                     }
+                    // Pre-build snap target rects ONCE per drag gesture instead of on every 120Hz tick.
+                    let activeChildIDs = interaction.activeGroupChildIDs
+                    var snapTargets: [BoardRect] = []
+                    snapTargets.reserveCapacity(document.nodes.count)
+                    for other in document.nodes {
+                        if other.id == node.id
+                            || selectedNodeIDs.contains(other.id)
+                            || activeChildIDs.contains(other.id) {
+                            continue
+                        }
+                        snapTargets.append(other.frame)
+                    }
+                    interaction.cachedDragSnapOtherRects = snapTargets
                 }
                 var dx = value.translation.width / camera.zoom
                 var dy = value.translation.height / camera.zoom
@@ -1350,19 +1370,11 @@ public struct MoodboardCanvasView: View {
                 // Smart alignment snap guides (6pt screen threshold, nearest-match across min/mid/max edges; hold ⌘ to bypass)
                 if !NSEvent.modifierFlags.contains(.command) {
                     let snapThreshold = 6.0 / Double(camera.zoom)
-                    let otherRects = document.nodes.compactMap { other -> BoardRect? in
-                        if other.id == node.id
-                            || selectedNodeIDs.contains(other.id)
-                            || interaction.activeGroupChildIDs.contains(other.id) {
-                            return nil
-                        }
-                        return other.frame
-                    }
                     let snapped = Self.resolveBestSnapDelta(
                         movingRect: node.frame,
                         rawDX: Double(dx),
                         rawDY: Double(dy),
-                        otherRects: otherRects,
+                        otherRects: interaction.cachedDragSnapOtherRects,
                         threshold: snapThreshold
                     )
                     dx = CGFloat(snapped.dx)
@@ -1386,6 +1398,7 @@ public struct MoodboardCanvasView: View {
                     interaction.activeNodeDragID = nil
                     interaction.activeNodeDragDelta = .zero
                     interaction.activeGroupChildIDs = []
+                    interaction.cachedDragSnapOtherRects = []
                     interaction.snapGuidesX = []
                     interaction.snapGuidesY = []
                 }
@@ -1442,6 +1455,7 @@ public struct MoodboardCanvasView: View {
                                     interaction.resizingNodeID = node.id
                                     interaction.resizingSideEdge = side
                                     interaction.resizeStartFrame = node.frame
+                                    interaction.cachedGroupReflowChildren = []
                                     interaction.liveGroupReflowChildIDs = Set(enclosedChildIDs(in: node))
                                 }
                                 guard let start = interaction.resizeStartFrame else { return }
@@ -1514,6 +1528,7 @@ public struct MoodboardCanvasView: View {
                                 interaction.resizingSideEdge = 0
                                 interaction.resizingCorner = corner
                                 interaction.resizeStartFrame = node.frame
+                                interaction.cachedGroupReflowChildren = []
                                 if case .groupFrame = node.kind {
                                     interaction.liveGroupReflowChildIDs = Set(enclosedChildIDs(in: node))
                                 } else {
@@ -1780,10 +1795,29 @@ public struct MoodboardCanvasView: View {
     }
 
     private func computeGroupChildCounts(nodes: [BoardNode]) -> [UUID: Int] {
-        var groups: [BoardNode] = []
+        struct GroupBounds {
+            let id: UUID
+            let rect: CGRect
+            let rotation: Double
+            let aabb: CGRect
+        }
+        var groups: [GroupBounds] = []
         for node in nodes {
             if case .groupFrame = node.kind {
-                groups.append(node)
+                let rect = node.frame.cgRect
+                let rot = node.rotationDegrees
+                let aabb: CGRect
+                if abs(rot.truncatingRemainder(dividingBy: 360.0)) < 0.01 {
+                    aabb = rect
+                } else {
+                    let rad = rot * .pi / 180.0
+                    let c = abs(cos(rad))
+                    let s = abs(sin(rad))
+                    let halfW = (rect.width * c + rect.height * s) * 0.5
+                    let halfH = (rect.width * s + rect.height * c) * 0.5
+                    aabb = CGRect(x: rect.midX - halfW, y: rect.midY - halfH, width: halfW * 2, height: halfH * 2)
+                }
+                groups.append(GroupBounds(id: node.id, rect: rect, rotation: rot, aabb: aabb))
             }
         }
         guard !groups.isEmpty else { return [:] }
@@ -1792,8 +1826,12 @@ public struct MoodboardCanvasView: View {
         for other in nodes where !other.isLocked {
             if case .groupFrame = other.kind { continue }
             let center = CGPoint(x: other.frame.midX, y: other.frame.midY)
-            for group in groups where ConnectorGeometry.containsPoint(center, in: group.frame.cgRect, rotationDegrees: group.rotationDegrees) {
-                counts[group.id, default: 0] += 1
+            for group in groups {
+                guard group.aabb.contains(center) else { continue }
+                if abs(group.rotation.truncatingRemainder(dividingBy: 360.0)) < 0.01
+                    || ConnectorGeometry.containsPoint(center, in: group.rect, rotationDegrees: group.rotation) {
+                    counts[group.id, default: 0] += 1
+                }
             }
         }
         return counts
@@ -2334,8 +2372,14 @@ public struct MoodboardCanvasView: View {
             interaction.liveGroupReflowFrames = [:]
             return
         }
-        let idSet = interaction.liveGroupReflowChildIDs
-        let children = document.nodes.filter { idSet.contains($0.id) }
+        let children: [BoardNode]
+        if !interaction.cachedGroupReflowChildren.isEmpty {
+            children = interaction.cachedGroupReflowChildren
+        } else {
+            let idSet = interaction.liveGroupReflowChildIDs
+            children = document.nodes.filter { idSet.contains($0.id) }
+            interaction.cachedGroupReflowChildren = children
+        }
         interaction.liveGroupReflowFrames = EditorialLayoutSolver.reflowNodesInsideGroupFrame(
             groupRect: groupRect,
             childNodes: children,
@@ -2352,18 +2396,27 @@ public struct MoodboardCanvasView: View {
         interaction.resizeStartFrame = nil
         interaction.liveResizeFrame = nil
         interaction.liveGroupReflowChildIDs = []
+        interaction.cachedGroupReflowChildren = []
         interaction.liveGroupReflowFrames = [:]
 
         guard let finalRect else { return }
         var nextDoc = document
-        if let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) {
-            nextDoc.nodes[idx].frame = finalRect
-            nextDoc.nodes[idx].updatedAt = Date()
-        }
-        for (childID, childRect) in finalChildren {
-            if let cIdx = nextDoc.nodes.firstIndex(where: { $0.id == childID }) {
-                nextDoc.nodes[cIdx].frame = childRect
-                nextDoc.nodes[cIdx].updatedAt = Date()
+        let now = Date()
+        if finalChildren.isEmpty {
+            if let idx = nextDoc.nodes.firstIndex(where: { $0.id == nodeID }) {
+                nextDoc.nodes[idx].frame = finalRect
+                nextDoc.nodes[idx].updatedAt = now
+            }
+        } else {
+            for idx in nextDoc.nodes.indices {
+                let id = nextDoc.nodes[idx].id
+                if id == nodeID {
+                    nextDoc.nodes[idx].frame = finalRect
+                    nextDoc.nodes[idx].updatedAt = now
+                } else if let childRect = finalChildren[id] {
+                    nextDoc.nodes[idx].frame = childRect
+                    nextDoc.nodes[idx].updatedAt = now
+                }
             }
         }
         callbacks.onCommitDocument(nextDoc)
@@ -3369,6 +3422,7 @@ internal final class FreeformInteractionState {
     var activeNodeDragID: UUID?
     var activeNodeDragDelta: CGSize = .zero
     var activeGroupChildIDs: Set<UUID> = []
+    @ObservationIgnored var cachedDragSnapOtherRects: [BoardRect] = []
     var snapGuidesX: [CGFloat] = []
     var snapGuidesY: [CGFloat] = []
 
@@ -3377,6 +3431,7 @@ internal final class FreeformInteractionState {
     var resizeStartFrame: BoardRect?
     var liveResizeFrame: BoardRect?
     var liveGroupReflowChildIDs: Set<UUID> = []
+    @ObservationIgnored var cachedGroupReflowChildren: [BoardNode] = []
     var liveGroupReflowFrames: [UUID: BoardRect] = [:]
     var resizingSideEdge: Int = 0 // -1 leading, +1 trailing, 0 corner
 
@@ -3434,6 +3489,7 @@ internal final class FreeformInteractionState {
         activeNodeDragID = nil
         activeNodeDragDelta = .zero
         activeGroupChildIDs = []
+        cachedDragSnapOtherRects = []
         snapGuidesX = []
         snapGuidesY = []
         resizingNodeID = nil
@@ -3441,6 +3497,7 @@ internal final class FreeformInteractionState {
         resizeStartFrame = nil
         liveResizeFrame = nil
         liveGroupReflowChildIDs = []
+        cachedGroupReflowChildren = []
         liveGroupReflowFrames = [:]
         resizingSideEdge = 0
         rotatingNodeID = nil
@@ -3831,7 +3888,6 @@ private struct FreeformWorldNodesLayer<NodeView: View>: View {
             let rotateID = interaction.rotatingNodeID
             return sortedNodes.filter { node in
                 node.frame.cgRect.intersects(visibleWorld)
-                    || selectedNodeIDs.contains(node.id)
                     || node.id == dragID
                     || node.id == resizeID
                     || node.id == rotateID
@@ -3881,10 +3937,9 @@ private struct FreeformSelectionHandlesLayer<HandleContent: View>: View {
                 if activeTool == .connector {
                     let visibleWorld = camera.bucketedVisibleWorldRect(viewportSize: viewportSize, overscan: 240)
                     return sortedNodes.filter { node in
+                        if node.id == activeConnectorNodeID { return true }
                         let rect = interaction.effectiveFrame(for: node, selectedNodeIDs: selectedNodeIDs)
                         return rect.cgRect.intersects(visibleWorld)
-                            || selectedNodeIDs.contains(node.id)
-                            || node.id == activeConnectorNodeID
                     }
                 }
                 if selectedNodeIDs.isEmpty
@@ -3894,14 +3949,22 @@ private struct FreeformSelectionHandlesLayer<HandleContent: View>: View {
                     && activeRotateNodeID == nil {
                     return []
                 }
-                // Always keep an actively dragged connector-source / resizing / rotating node mounted
-                // so leaving hover bounds mid-drag NEVER destroys the gesture host and strands a ghost line.
+                // Always keep an actively dragged connector-source / resizing / rotating / hovered node mounted
+                // so leaving hover bounds mid-drag NEVER destroys the gesture host; viewport-cull passive
+                // offscreen selected nodes (e.g. after Cmd+A on 200+ node boards).
+                let visibleWorld = camera.bucketedVisibleWorldRect(viewportSize: viewportSize, overscan: 240)
+                let activeDragID = interaction.activeNodeDragID
                 return sortedNodes.filter { node in
-                    selectedNodeIDs.contains(node.id)
-                        || node.id == hovered
+                    if node.id == hovered
+                        || node.id == activeDragID
                         || node.id == activeConnectorNodeID
                         || node.id == activeResizeNodeID
-                        || node.id == activeRotateNodeID
+                        || node.id == activeRotateNodeID {
+                        return true
+                    }
+                    guard selectedNodeIDs.contains(node.id) else { return false }
+                    let rect = interaction.effectiveFrame(for: node, selectedNodeIDs: selectedNodeIDs)
+                    return rect.cgRect.intersects(visibleWorld)
                 }
             }()
 
