@@ -1,0 +1,46 @@
+name: Charkle CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  guardrails-and-companions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run mechanical repository guardrails
+        run: python3 scripts/lint-guardrails.py
+      - name: Run Browser Extension tests
+        run: node --test Resources/BrowserExtension/tests/extension.test.mjs
+      - name: Run Figma Plugin bridge tests
+        run: node scripts/test-figma-plugin.cjs
+
+  macos-swift:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run mechanical repository guardrails
+        run: python3 scripts/lint-guardrails.py
+      - name: Strict zero-warning Swift build & test
+        run: swift build --build-tests -Xswiftc -warnings-as-errors && swift test --skip-build
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck, test, and build Web packages
+        run: npm run typecheck && npm test && npm run build

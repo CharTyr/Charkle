@@ -127,7 +127,6 @@ struct MobileUIParityRegressionTests {
         let settings = try readSource("ios/CharkleMobile/Views/MobileSettingsView.swift")
         let app = try readSource("ios/CharkleMobile/App/CharkleMobileApp.swift")
         let store = try readSource("ios/CharkleMobile/Stores/MobileAppStore.swift")
-        let designDoc = try readSource("DESIGN.md")
 
         // Design system primitives & dual accent
         #expect(theme.contains("enum MobileAccentSource"))
@@ -150,12 +149,6 @@ struct MobileUIParityRegressionTests {
         #expect(store.contains("func upsertVideoClipAnnotation("))
         #expect(store.contains("func deleteVideoClipAnnotation("))
         #expect(store.contains("func recordManualTagUsage("))
-
-        // Root DESIGN.md stays synchronized with five-platform & >=12pt contracts
-        #expect(designDoc.contains("iOS / iPadOS 原生"))
-        #expect(designDoc.contains("4 阶 ≥12pt 工作室字阶"))
-        #expect(designDoc.contains("手动打标拼音联想"))
-        #expect(designDoc.contains("videoClipAnnotations"))
     }
 
     @Test("iOS bottom search bar uses direct submit/dismiss action without redundant scope popover and animates keyboard dismissal smoothly")

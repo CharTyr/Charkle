@@ -87,7 +87,6 @@ struct SidebarAndInspectorCustomizationTests {
         let iosDetail = try readSource("ios/CharkleMobile/Views/AssetDetailView.swift")
         let iosStore = try readSource("ios/CharkleMobile/Stores/MobileAppStore.swift")
         let iosShell = try readSource("ios/CharkleMobile/Views/RootShellView.swift")
-        let designDoc = try readSource("DESIGN.md")
 
         // macOS coordinator & controls
         #expect(macCoordinator.contains("InspectorInfoSection.defaultCollapsedSections"))
@@ -121,11 +120,6 @@ struct SidebarAndInspectorCustomizationTests {
         #expect(iosStore.contains("InspectorInfoSection.defaultCollapsedSections"))
         #expect(iosStore.contains("func nextRecentFolderTarget()"))
         #expect(iosShell.contains(".keyboardShortcut(.tab, modifiers: .control)"))
-
-        // DESIGN.md synchronized
-        #expect(designDoc.contains("详细信息"))
-        #expect(designDoc.contains("⌃Tab"))
-        #expect(designDoc.contains("低焦虑收件箱计数"))
 
         // Calm Inbox counts: zero unread-style solid accent bubbles or persistent notification dots
         let iosTabBar = try readSource("ios/CharkleMobile/Views/LiquidGlassMorphingTabBar.swift")

@@ -130,7 +130,7 @@ final class PinterestSpatialNSView: NSView {
     private let dotPatternLayer = CALayer()
     private var trackingAreaRef: NSTrackingArea?
 
-    override var isFlipped: Bool { true }
+    override nonisolated var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -619,7 +619,7 @@ private final class PinterestSpatialTileView: NSView {
     private var isHovered: Bool = false
     private var isImported: Bool = false
 
-    override var isFlipped: Bool { true }
+    override nonisolated var isFlipped: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
