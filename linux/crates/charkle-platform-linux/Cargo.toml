@@ -1,0 +1,22 @@
+[package]
+name = "charkle-platform-linux"
+version = "0.1.0"
+edition = "2021"
+description = "Linux platform integration layer for Charkle desktop (Ubuntu, Debian, Arch, Kylin ARM64)"
+license = "MIT"
+
+[dependencies]
+arboard = "3"
+dirs = "5"
+notify = "6"
+open = "5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "process", "macros"] }
+tracing = "0.1"
+trash = "5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service"] }
+zbus = { version = "4", default-features = false, features = ["tokio"] }

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Charkle
+Name[zh_CN]=Charkle 灵感库
+Comment=Personal visual reference, moodboard, and inspiration manager
+Comment[zh_CN]=个人灵感素材、情绪板与多端参考库管理工具
+Exec=/usr/bin/charkle-launcher %u
+Icon=charkle
+Terminal=false
+Type=Application
+Categories=Graphics;Utility;AudioVideo;
+Keywords=inspiration;reference;moodboard;assets;design;灵感;素材;
+StartupWMClass=charkle
+MimeType=x-scheme-handler/charkle;
