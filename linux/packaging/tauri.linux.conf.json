@@ -3,11 +3,12 @@
   "bundle": {
     "active": true,
     "targets": ["deb"],
+    "publisher": "Charkle",
+    "shortDescription": "Personal visual reference library, moodboard studio, and inspiration manager",
+    "longDescription": "Charkle is a cross-platform visual reference manager and moodboard studio with bidirectional /.charkle/ sync, offline OCR, local ONNX subject cutout, video studio, and Pure MCP v2.",
     "linux": {
       "deb": {
         "depends": [
-          "libwebkit2gtk-4.1-0",
-          "libgtk-3-0",
           "libayatana-appindicator3-1 | libappindicator3-1",
           "xdg-utils"
         ],

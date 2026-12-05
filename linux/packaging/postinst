@@ -2,7 +2,12 @@
 set -e
 
 if [ -f /usr/bin/charkle-launcher ]; then
-  chmod +x /usr/bin/charkle-launcher || true
+  chmod 0755 /usr/bin/charkle-launcher || true
+  ln -sf /usr/bin/charkle-launcher /usr/bin/charkle || true
+fi
+
+if [ -f /usr/bin/charkle-cli ]; then
+  chmod 0755 /usr/bin/charkle-cli || true
 fi
 
 if command -v update-desktop-database >/dev/null 2>&1; then

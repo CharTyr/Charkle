@@ -16,4 +16,4 @@ if [[ "${CHARKLE_FORCE_X11:-0}" == "1" ]]; then
   export GDK_BACKEND=x11
 fi
 
-exec /usr/bin/charkle "$@"
+exec /usr/bin/charkle-desktop "$@"
