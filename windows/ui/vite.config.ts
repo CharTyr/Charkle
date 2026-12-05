@@ -8,11 +8,16 @@ import tailwindcss from '@tailwindcss/vite';
  * `transport.ts` during Linux desktop builds while keeping Windows builds and Vitest untouched.
  */
 function linuxMediaSchemePlugin(): Plugin {
+  const nodeProc = (
+    globalThis as {
+      process?: { platform?: string; env?: Record<string, string | undefined> };
+    }
+  ).process;
   return {
     name: 'charkle-linux-media-scheme',
     enforce: 'pre',
     transform(code, id) {
-      if (process.platform !== 'linux' || process.env.VITEST) {
+      if (nodeProc?.platform !== 'linux' || nodeProc?.env?.VITEST) {
         return null;
       }
       if (!id.replace(/\\/g, '/').endsWith('/src/api/transport.ts')) {
