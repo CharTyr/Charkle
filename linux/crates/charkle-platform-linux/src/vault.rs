@@ -1,92 +1,126 @@
-use crate::{PlatformError, PlatformResult};
+//! Linux secure credential storage via FreeDesktop Secret Service (`keyring`) with
+//! owner-only (`0600`) fallback JSON file for headless / minimal desktop environments.
+
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
-const SERVICE_NAME: &str = "com.chartyr.charkle";
+use async_trait::async_trait;
+use charkle_types::traits::SecretVault;
 
-/// Stores a secret in the Linux Secret Service (GNOME Keyring / KWallet / UKUI Keyring).
-/// Falls back to a `0600`-permissioned local vault file when no keyring daemon is running.
-pub fn set_secret(account: &str, secret: &str) -> PlatformResult<()> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, account) {
-            if entry.set_password(secret).is_ok() {
-                return Ok(());
+const SERVICE_NAME: &str = "app.charkle.linux";
+
+#[derive(Debug)]
+pub struct LinuxSecretVault {
+    service: String,
+    fallback_lock: Mutex<()>,
+}
+
+impl Default for LinuxSecretVault {
+    fn default() -> Self {
+        Self::with_service(SERVICE_NAME)
+    }
+}
+
+impl LinuxSecretVault {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_service(service: impl Into<String>) -> Self {
+        Self {
+            service: service.into(),
+            fallback_lock: Mutex::new(()),
+        }
+    }
+
+    fn fallback_path(&self) -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("charkle")
+            .join("secrets.fallback.json")
+    }
+
+    fn read_fallback_map(&self) -> HashMap<String, String> {
+        let path = self.fallback_path();
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_fallback_map(&self, map: &HashMap<String, String>) -> Result<(), String> {
+        let path = self.fallback_path();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let body = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+        std::fs::write(&path, body).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    fn get_sync(&self, key: &str) -> Result<Option<String>, String> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(entry) = keyring::Entry::new(&self.service, key) {
+                match entry.get_password() {
+                    Ok(secret) => return Ok(Some(secret)),
+                    Err(keyring::Error::NoEntry) => {}
+                    Err(_) => {}
+                }
             }
         }
+        let _guard = self.fallback_lock.lock().map_err(|_| "vault lock poisoned")?;
+        Ok(self.read_fallback_map().get(key).cloned())
     }
-    write_fallback_secret(account, secret)
-}
 
-pub fn get_secret(account: &str) -> PlatformResult<Option<String>> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, account) {
-            match entry.get_password() {
-                Ok(v) => return Ok(Some(v)),
-                Err(keyring::Error::NoEntry) => {}
-                Err(_) => {}
+    fn set_sync(&self, key: &str, value: &str) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(entry) = keyring::Entry::new(&self.service, key) {
+                if entry.set_password(value).is_ok() {
+                    return Ok(());
+                }
             }
         }
+        let _guard = self.fallback_lock.lock().map_err(|_| "vault lock poisoned")?;
+        let mut map = self.read_fallback_map();
+        map.insert(key.to_string(), value.to_string());
+        self.write_fallback_map(&map)
     }
-    read_fallback_secret(account)
-}
 
-pub fn delete_secret(account: &str) -> PlatformResult<()> {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(entry) = keyring::Entry::new(SERVICE_NAME, account) {
-            let _ = entry.delete_credential();
+    fn delete_sync(&self, key: &str) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(entry) = keyring::Entry::new(&self.service, key) {
+                let _ = entry.delete_credential();
+            }
         }
+        let _guard = self.fallback_lock.lock().map_err(|_| "vault lock poisoned")?;
+        let mut map = self.read_fallback_map();
+        if map.remove(key).is_some() {
+            self.write_fallback_map(&map)?;
+        }
+        Ok(())
     }
-    delete_fallback_secret(account)
 }
 
-fn fallback_vault_path() -> PlatformResult<PathBuf> {
-    let base = dirs::data_local_dir()
-        .ok_or_else(|| PlatformError::Unsupported("XDG_DATA_HOME unavailable".into()))?;
-    let dir = base.join("charkle");
-    fs::create_dir_all(&dir)?;
-    Ok(dir.join("vault.fallback.json"))
-}
-
-fn load_fallback_map() -> PlatformResult<HashMap<String, String>> {
-    let path = fallback_vault_path()?;
-    if !path.exists() {
-        return Ok(HashMap::new());
+#[async_trait]
+impl SecretVault for LinuxSecretVault {
+    async fn get_secret(&self, key: &str) -> Result<Option<String>, String> {
+        self.get_sync(key)
     }
-    let raw = fs::read_to_string(path)?;
-    serde_json::from_str(&raw)
-        .map_err(|e| PlatformError::DesktopService(format!("vault parse failed: {e}")))
-}
 
-fn save_fallback_map(map: &HashMap<String, String>) -> PlatformResult<()> {
-    let path = fallback_vault_path()?;
-    let payload = serde_json::to_string_pretty(map)
-        .map_err(|e| PlatformError::DesktopService(format!("vault serialize failed: {e}")))?;
-    fs::write(&path, payload)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    async fn set_secret(&self, key: &str, value: &str) -> Result<(), String> {
+        self.set_sync(key, value)
     }
-    Ok(())
-}
 
-fn write_fallback_secret(account: &str, secret: &str) -> PlatformResult<()> {
-    let mut map = load_fallback_map()?;
-    map.insert(account.to_string(), secret.to_string());
-    save_fallback_map(&map)
-}
-
-fn read_fallback_secret(account: &str) -> PlatformResult<Option<String>> {
-    let map = load_fallback_map()?;
-    Ok(map.get(account).cloned())
-}
-
-fn delete_fallback_secret(account: &str) -> PlatformResult<()> {
-    let mut map = load_fallback_map()?;
-    map.remove(account);
-    save_fallback_map(&map)
+    async fn delete_secret(&self, key: &str) -> Result<(), String> {
+        self.delete_sync(key)
+    }
 }

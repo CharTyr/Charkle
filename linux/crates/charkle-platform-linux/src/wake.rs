@@ -1,54 +1,89 @@
-use serde::{Deserialize, Serialize};
+//! Cross-process library wake channel via Unix Domain Socket so `charkle-cli` (MCP server)
+//! notifies the running Linux desktop UI immediately after library mutations.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PowerEvent {
-    WillSleep,
-    DidWake,
-}
+use std::io::Write;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
-/// Subscribes to `systemd-logind` `PrepareForSleep(bool)` signals over the system D-Bus.
-/// Emits `PowerEvent::WillSleep` when `active == true` and `PowerEvent::DidWake` when `active == false`.
-#[cfg(target_os = "linux")]
-pub async fn listen_power_events<F>(mut on_event: F) -> crate::PlatformResult<()>
-where
-    F: FnMut(PowerEvent) + Send + 'static,
-{
-    use zbus::export::futures_util::StreamExt;
-
-    let conn = zbus::Connection::system()
-        .await
-        .map_err(|e| crate::PlatformError::DesktopService(format!("system dbus failed: {e}")))?;
-
-    let proxy = zbus::Proxy::new(
-        &conn,
-        "org.freedesktop.login1",
-        "/org/freedesktop/login1",
-        "org.freedesktop.login1.Manager",
-    )
-    .await
-    .map_err(|e| crate::PlatformError::DesktopService(format!("login1 proxy failed: {e}")))?;
-
-    let mut stream = proxy
-        .receive_signal("PrepareForSleep")
-        .await
-        .map_err(|e| crate::PlatformError::DesktopService(format!("signal subscribe failed: {e}")))?;
-
-    while let Some(msg) = stream.next().await {
-        if let Ok(going_to_sleep) = msg.body().deserialize::<bool>() {
-            on_event(if going_to_sleep {
-                PowerEvent::WillSleep
-            } else {
-                PowerEvent::DidWake
-            });
-        }
+fn wake_socket_path(data_dir: Option<&Path>) -> PathBuf {
+    if let Some(dir) = data_dir {
+        return dir.join(".charkle-wake.sock");
     }
-    Ok(())
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
+        return PathBuf::from(runtime_dir).join("charkle-library-wake.sock");
+    }
+    std::env::temp_dir().join("charkle-library-wake.sock")
 }
 
-#[cfg(not(target_os = "linux"))]
-pub async fn listen_power_events<F>(_on_event: F) -> crate::PlatformResult<()>
+pub fn pulse_library_changed(data_dir: Option<&Path>) {
+    let sock_path = wake_socket_path(data_dir);
+    if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+        let _ = stream.write_all(b"wake\n");
+    }
+}
+
+pub struct LibraryWakeHandle {
+    stop: Arc<AtomicBool>,
+    sock_path: PathBuf,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for LibraryWakeHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // Connect once to unblock accept if needed.
+        let _ = UnixStream::connect(&self.sock_path);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        let _ = std::fs::remove_file(&self.sock_path);
+    }
+}
+
+pub fn start_library_wake_listener<F>(data_dir: PathBuf, on_wake: F) -> LibraryWakeHandle
 where
-    F: FnMut(PowerEvent) + Send + 'static,
+    F: Fn() + Send + Sync + 'static,
 {
-    Ok(())
+    let stop = Arc::new(AtomicBool::new(false));
+    let sock_path = wake_socket_path(Some(&data_dir));
+    let _ = std::fs::create_dir_all(&data_dir);
+    let _ = std::fs::remove_file(&sock_path);
+
+    let stop_bg = Arc::clone(&stop);
+    let sock_bg = sock_path.clone();
+    let join = std::thread::Builder::new()
+        .name("charkle-linux-wake".to_string())
+        .spawn(move || {
+            let Ok(listener) = UnixListener::bind(&sock_bg) else {
+                tracing::warn!(sock = %sock_bg.display(), "Failed to bind Linux wake socket");
+                return;
+            };
+            let _ = listener.set_nonblocking(true);
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((_stream, _addr)) => {
+                        if !stop_bg.load(Ordering::Relaxed) {
+                            on_wake();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                    Err(_) => {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                }
+            }
+        })
+        .ok();
+
+    LibraryWakeHandle {
+        stop,
+        sock_path,
+        join,
+    }
 }
