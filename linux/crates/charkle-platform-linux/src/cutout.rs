@@ -3,25 +3,35 @@
 //! Strictly adheres to Charkle's cross-platform subject cutout specification:
 //! - Commercially permissible open model only: Apache-2.0 `isnet-general-use`
 //!   (non-commercial RMBG-1.4/2.0 models are explicitly disallowed).
+//! - Pure-Rust `tract-onnx` runtime (zero external C++ `libonnxruntime.so` ABI risk on ARM64).
 //! - Foreground ratio >= 0.1% and transparent background ratio >= 0.5%, otherwise `NoSubjectDetected`.
 //! - Tight bounding box scans `alpha >= 3/255` with optical margin `clamp(round(max(w, h) * 0.02), 4, 48)` px.
 //! - Outputs Straight Alpha PNG preserving full original resolution (up to 6144px max edge).
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage};
+use image::imageops::FilterType;
+use image::{DynamicImage, GenericImageView, GrayImage, ImageFormat, Luma, RgbaImage};
 use serde::{Deserialize, Serialize};
+use tract_onnx::prelude::*;
 
 pub const CUTOUT_MODEL_ID: &str = "isnet-general-use";
 pub const CUTOUT_MODEL_LICENSE: &str = "Apache-2.0";
 pub const CUTOUT_MODEL_FILENAME: &str = "isnet-general-use.onnx";
 pub const CUTOUT_MODEL_URL: &str =
     "https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx";
+pub const CUTOUT_MODEL_MIN_BYTES: u64 = 50 * 1024 * 1024;
+pub const CUTOUT_INPUT_SIDE: usize = 1024;
 pub const CUTOUT_MAX_EDGE_PX: u32 = 6144;
 pub const MIN_FOREGROUND_RATIO: f64 = 0.001;
 pub const MIN_BACKGROUND_RATIO: f64 = 0.005;
 pub const ALPHA_BBOX_THRESHOLD: u8 = 3;
+
+type CachedPlan = SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+
+static MODEL_CACHE: OnceLock<Mutex<Option<(PathBuf, CachedPlan)>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +64,7 @@ pub struct SubjectCutoutOutput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubjectCutoutError {
     ModelNotInstalled(String),
+    ModelDownloadFailed(String),
     NoSubjectDetected,
     InvalidMaskDimensions,
     InferenceFailed(String),
@@ -64,8 +75,12 @@ impl std::fmt::Display for SubjectCutoutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ModelNotInstalled(p) => {
-                write!(f, "Subject cutout model ({CUTOUT_MODEL_ID}) is not installed at {p}")
+                write!(
+                    f,
+                    "Subject cutout model ({CUTOUT_MODEL_ID}) is not installed at {p}"
+                )
             }
+            Self::ModelDownloadFailed(e) => write!(f, "Failed to download cutout model: {e}"),
             Self::NoSubjectDetected => {
                 write!(f, "No distinct foreground subject detected in image")
             }
@@ -91,7 +106,10 @@ pub fn probe_cutout_model_status(custom_path: Option<&Path>) -> CutoutModelStatu
         .map(Path::to_path_buf)
         .unwrap_or_else(default_cutout_model_path);
     let meta = std::fs::metadata(&path).ok();
-    let installed = meta.as_ref().map(|m| m.is_file() && m.len() > 1024 * 1024).unwrap_or(false);
+    let installed = meta
+        .as_ref()
+        .map(|m| m.is_file() && m.len() >= CUTOUT_MODEL_MIN_BYTES)
+        .unwrap_or(false);
     CutoutModelStatus {
         model_id: CUTOUT_MODEL_ID.to_string(),
         license: CUTOUT_MODEL_LICENSE.to_string(),
@@ -100,6 +118,184 @@ pub fn probe_cutout_model_status(custom_path: Option<&Path>) -> CutoutModelStatu
         file_size_bytes: meta.map(|m| m.len()).unwrap_or(0),
         download_url: CUTOUT_MODEL_URL.to_string(),
     }
+}
+
+/// Downloads the Apache-2.0 `isnet-general-use.onnx` model on demand over HTTPS and installs it
+/// atomically into `$XDG_DATA_HOME/charkle/models/isnet-general-use.onnx`.
+pub async fn download_cutout_model_async(
+    custom_path: Option<&Path>,
+) -> Result<CutoutModelStatus, SubjectCutoutError> {
+    let target = custom_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_cutout_model_path);
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| SubjectCutoutError::ModelDownloadFailed(e.to_string()))?;
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(600))
+        .build()
+        .map_err(|e| SubjectCutoutError::ModelDownloadFailed(e.to_string()))?;
+
+    let resp = client
+        .get(CUTOUT_MODEL_URL)
+        .send()
+        .await
+        .map_err(|e| SubjectCutoutError::ModelDownloadFailed(e.to_string()))?;
+
+    if !resp.status().is_success() {
+        return Err(SubjectCutoutError::ModelDownloadFailed(format!(
+            "HTTP {}",
+            resp.status()
+        )));
+    }
+
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| SubjectCutoutError::ModelDownloadFailed(e.to_string()))?;
+
+    if (bytes.len() as u64) < CUTOUT_MODEL_MIN_BYTES {
+        return Err(SubjectCutoutError::ModelDownloadFailed(format!(
+            "Downloaded model too small ({} bytes)",
+            bytes.len()
+        )));
+    }
+
+    let tmp_path = target.with_extension("onnx.downloading");
+    tokio::fs::write(&tmp_path, &bytes)
+        .await
+        .map_err(|e| SubjectCutoutError::ModelDownloadFailed(e.to_string()))?;
+    tokio::fs::rename(&tmp_path, &target)
+        .await
+        .map_err(|e| SubjectCutoutError::ModelDownloadFailed(e.to_string()))?;
+
+    Ok(probe_cutout_model_status(Some(&target)))
+}
+
+fn load_or_get_model(model_path: &Path) -> Result<std::sync::MutexGuard<'static, Option<(PathBuf, CachedPlan)>>, SubjectCutoutError> {
+    let cache = MODEL_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache
+        .lock()
+        .map_err(|_| SubjectCutoutError::InferenceFailed("Model cache lock poisoned".to_string()))?;
+    let needs_load = match guard.as_ref() {
+        Some((cached_path, _)) => cached_path != model_path,
+        None => true,
+    };
+    if needs_load {
+        let model = tract_onnx::onnx()
+            .model_for_path(model_path)
+            .map_err(|e| SubjectCutoutError::InferenceFailed(format!("Load ONNX failed: {e}")))?
+            .with_input_fact(
+                0,
+                InferenceFact::dt_shape(
+                    f32::datum_type(),
+                    tvec!(1, 3, CUTOUT_INPUT_SIDE, CUTOUT_INPUT_SIDE),
+                ),
+            )
+            .map_err(|e| SubjectCutoutError::InferenceFailed(format!("Input shape failed: {e}")))?
+            .into_optimized()
+            .map_err(|e| SubjectCutoutError::InferenceFailed(format!("Optimize failed: {e}")))?
+            .into_runnable()
+            .map_err(|e| SubjectCutoutError::InferenceFailed(format!("Runnable failed: {e}")))?;
+        *guard = Some((model_path.to_path_buf(), model));
+    }
+    Ok(guard)
+}
+
+/// Decodes a local original image (clamping max edge to `6144px`), runs local `tract-onnx`
+/// ISNet foreground segmentation, upsamples the alpha matte bilinearly to original dimensions,
+/// and outputs a Straight Alpha PNG per Charkle's cross-platform specification.
+pub fn run_subject_cutout_from_path(
+    source_path: &Path,
+    mode: SubjectCutoutMode,
+    custom_model_path: Option<&Path>,
+) -> Result<SubjectCutoutOutput, SubjectCutoutError> {
+    let model_path = custom_model_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_cutout_model_path);
+    if !model_path.is_file() {
+        return Err(SubjectCutoutError::ModelNotInstalled(
+            model_path.display().to_string(),
+        ));
+    }
+
+    let mut source = image::open(source_path)
+        .map_err(|e| SubjectCutoutError::ImageDecodeFailed(e.to_string()))?;
+    let (orig_w, orig_h) = source.dimensions();
+    if orig_w > CUTOUT_MAX_EDGE_PX || orig_h > CUTOUT_MAX_EDGE_PX {
+        source = source.resize(CUTOUT_MAX_EDGE_PX, CUTOUT_MAX_EDGE_PX, FilterType::Lanczos3);
+    }
+    let (w, h) = source.dimensions();
+
+    // Prepare [1, 3, 1024, 1024] NCHW f32 tensor normalized to [-0.5, 0.5]
+    let resized = source
+        .resize_exact(
+            CUTOUT_INPUT_SIDE as u32,
+            CUTOUT_INPUT_SIDE as u32,
+            FilterType::Triangle,
+        )
+        .to_rgb8();
+    let plane = CUTOUT_INPUT_SIDE * CUTOUT_INPUT_SIDE;
+    let mut input_data = vec![0f32; 3 * plane];
+    for y in 0..CUTOUT_INPUT_SIDE {
+        for x in 0..CUTOUT_INPUT_SIDE {
+            let p = resized.get_pixel(x as u32, y as u32);
+            let idx = y * CUTOUT_INPUT_SIDE + x;
+            input_data[idx] = (p[0] as f32) / 255.0 - 0.5;
+            input_data[plane + idx] = (p[1] as f32) / 255.0 - 0.5;
+            input_data[2 * plane + idx] = (p[2] as f32) / 255.0 - 0.5;
+        }
+    }
+
+    let input_tensor: Tensor = tract_onnx::prelude::tract_ndarray::Array4::from_shape_vec(
+        (1, 3, CUTOUT_INPUT_SIDE, CUTOUT_INPUT_SIDE),
+        input_data,
+    )
+    .map_err(|e| SubjectCutoutError::InferenceFailed(e.to_string()))?
+    .into();
+
+    let guard = load_or_get_model(&model_path)?;
+    let (_, runnable) = guard
+        .as_ref()
+        .ok_or_else(|| SubjectCutoutError::InferenceFailed("Model missing in cache".to_string()))?;
+
+    let outputs = runnable
+        .run(tvec!(input_tensor.into()))
+        .map_err(|e| SubjectCutoutError::InferenceFailed(e.to_string()))?;
+    let first = outputs
+        .first()
+        .ok_or_else(|| SubjectCutoutError::InferenceFailed("Empty ONNX output".to_string()))?;
+    let logits = first
+        .to_array_view::<f32>()
+        .map_err(|e| SubjectCutoutError::InferenceFailed(e.to_string()))?;
+
+    let mut min_v = f32::INFINITY;
+    let mut max_v = f32::NEG_INFINITY;
+    for &v in logits.iter() {
+        if v < min_v {
+            min_v = v;
+        }
+        if v > max_v {
+            max_v = v;
+        }
+    }
+    let span = (max_v - min_v).max(1e-6);
+
+    let mut small_mask = GrayImage::new(CUTOUT_INPUT_SIDE as u32, CUTOUT_INPUT_SIDE as u32);
+    for (idx, &v) in logits.iter().take(plane).enumerate() {
+        let norm = ((v - min_v) / span).clamp(0.0, 1.0);
+        let x = (idx % CUTOUT_INPUT_SIDE) as u32;
+        let y = (idx / CUTOUT_INPUT_SIDE) as u32;
+        small_mask.put_pixel(x, y, Luma([(norm * 255.0).round() as u8]));
+    }
+
+    let upsampled = image::imageops::resize(&small_mask, w, h, FilterType::Triangle);
+    let alpha_mask = upsampled.into_raw();
+
+    compose_cutout_png(&source, &alpha_mask, mode)
 }
 
 /// Computes optical padding per cross-platform spec: `clamp(round(max(w, h) * 0.02), 4, 48)`.
@@ -159,7 +355,11 @@ pub fn compose_cutout_png(
     let total = expected as f64;
     let fg_ratio = (fg_count as f64) / total;
     let bg_ratio = (bg_count as f64) / total;
-    if fg_ratio < MIN_FOREGROUND_RATIO || bg_ratio < MIN_BACKGROUND_RATIO || min_x > max_x || min_y > max_y {
+    if fg_ratio < MIN_FOREGROUND_RATIO
+        || bg_ratio < MIN_BACKGROUND_RATIO
+        || min_x > max_x
+        || min_y > max_y
+    {
         return Err(SubjectCutoutError::NoSubjectDetected);
     }
 
@@ -213,30 +413,32 @@ mod tests {
 
     #[test]
     fn compose_cutout_rejects_empty_and_full_masks_and_trims_subject() {
-        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(100, 100, image::Rgba([200, 100, 50, 255])));
+        let img = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            100,
+            100,
+            image::Rgba([200, 100, 50, 255]),
+        ));
 
-        // Empty mask -> NoSubjectDetected
         let empty = vec![0u8; 100 * 100];
         assert_eq!(
             compose_cutout_png(&img, &empty, SubjectCutoutMode::StandaloneTrimmed).unwrap_err(),
             SubjectCutoutError::NoSubjectDetected
         );
 
-        // Full opaque mask (0% background) -> NoSubjectDetected
         let full = vec![255u8; 100 * 100];
         assert_eq!(
             compose_cutout_png(&img, &full, SubjectCutoutMode::StandaloneTrimmed).unwrap_err(),
             SubjectCutoutError::NoSubjectDetected
         );
 
-        // Centered 20x20 subject -> trimmed to (20 + 2*4) = 28x28
         let mut mask = vec![0u8; 100 * 100];
         for y in 40..60 {
             for x in 40..60 {
                 mask[y * 100 + x] = 255;
             }
         }
-        let trimmed = compose_cutout_png(&img, &mask, SubjectCutoutMode::StandaloneTrimmed).unwrap();
+        let trimmed =
+            compose_cutout_png(&img, &mask, SubjectCutoutMode::StandaloneTrimmed).unwrap();
         assert_eq!(trimmed.width, 28);
         assert_eq!(trimmed.height, 28);
 
