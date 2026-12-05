@@ -1,0 +1,24 @@
+{
+  "identifier": "app.charkle.linux",
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0",
+          "libayatana-appindicator3-1 | libappindicator3-1",
+          "xdg-utils"
+        ],
+        "desktopTemplate": "../../linux/packaging/charkle.desktop",
+        "postInstallScript": "../../linux/packaging/postinst",
+        "postRemoveScript": "../../linux/packaging/postrm",
+        "files": {
+          "/usr/bin/charkle-launcher": "../../linux/packaging/charkle-launcher.sh",
+          "/usr/bin/charkle-cli": "../target/release/charkle-cli"
+        }
+      }
+    }
+  }
+}
