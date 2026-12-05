@@ -11,6 +11,9 @@
 //! (3-tier access policy, soft-trash only), and signals any running `charkle-desktop.exe`
 //! via `Local\CharkleLibraryChanged` after every write tool call.
 
+#[cfg(target_os = "linux")]
+extern crate charkle_platform_linux as charkle_platform_win;
+
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;

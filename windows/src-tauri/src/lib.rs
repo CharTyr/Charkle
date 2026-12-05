@@ -6,6 +6,9 @@
 //! multi-DPI Region Capture, Clipboard Listener, Global Hotkeys, System Tray, Autostart,
 //! Single-Instance, and `charkle://` deep links).
 
+#[cfg(target_os = "linux")]
+extern crate charkle_platform_linux as charkle_platform_win;
+
 pub mod commands;
 pub mod desktop;
 pub mod events;
