@@ -1,9 +1,32 @@
-import { defineConfig } from 'vitest/config';
+import { defineConfig, type Plugin } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
+/**
+ * Tauri v2 serves custom URI schemes as `http(s)://<scheme>.localhost` on Windows (WebView2)
+ * but as `<scheme>://localhost` on Linux (WebKit2GTK). Rewrite `charkle-media` origins in
+ * `transport.ts` during Linux desktop builds while keeping Windows builds and Vitest untouched.
+ */
+function linuxMediaSchemePlugin(): Plugin {
+  return {
+    name: 'charkle-linux-media-scheme',
+    enforce: 'pre',
+    transform(code, id) {
+      if (process.platform !== 'linux' || process.env.VITEST) {
+        return null;
+      }
+      if (!id.replace(/\\/g, '/').endsWith('/src/api/transport.ts')) {
+        return null;
+      }
+      return code
+        .replaceAll('https://charkle-media.localhost', 'charkle-media://localhost')
+        .replaceAll('http://charkle-media.localhost', 'charkle-media://localhost');
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [linuxMediaSchemePlugin(), react(), tailwindcss()],
   clearScreen: false,
   server: {
     port: 1420,
