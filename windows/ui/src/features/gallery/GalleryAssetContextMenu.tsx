@@ -19,6 +19,12 @@ import {
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
 import {
+  cutoutModelStatus,
+  downloadCutoutModel,
+  extractSubjectCutout,
+  type SubjectCutoutMode,
+} from '../../api/cutout';
+import {
   ContextMenu,
   MenuItem,
   MenuSeparator,
@@ -113,6 +119,65 @@ export const GalleryAssetContextMenu: React.FC<AssetCardContextMenuProps> = ({
     const hasSingleCardStack = menuTargetIds.length === 1 && stackSiblings.length >= 2;
     return { canMergeStack, hasSingleCardStack, stackSiblings };
   })();
+
+  const cutoutEligibleIds = (() => {
+    const lib = useLibraryStore.getState();
+    const byId = new Map<string, AssetRecord>();
+    for (const item of lib.assets) byId.set(item.id, item);
+    for (const item of lib.allAssets) {
+      if (!byId.has(item.id)) byId.set(item.id, item);
+    }
+    byId.set(asset.id, asset);
+    return menuTargetIds.filter((id) => {
+      const item = byId.get(id);
+      if (!item || item.isTrashed || item.mediaKind !== 'image') return false;
+      const lower = (item.fileName ?? '').toLowerCase();
+      return !lower.endsWith('.svg') && !lower.endsWith('.ico');
+    });
+  })();
+
+  const runSubjectCutout = (mode: SubjectCutoutMode) => {
+    const ids = [...cutoutEligibleIds];
+    onClose();
+    if (ids.length === 0) return;
+    void (async () => {
+      try {
+        const status = await cutoutModelStatus();
+        if (!status.installed) {
+          pushToast({
+            message: '首次提取主体，正在按需下载本地 Apache-2.0 模型 (isnet-general-use)…',
+            tone: 'info',
+          });
+          await downloadCutoutModel();
+        }
+        let succeeded = 0;
+        for (const id of ids) {
+          await extractSubjectCutout(id, mode);
+          succeeded += 1;
+        }
+        if (mode === 'copyToPasteboard') {
+          pushToast({ message: '已拷贝透明主体到剪贴板', tone: 'success' });
+        } else {
+          await useLibraryStore.getState().refreshAssets(destination);
+          const modeLabel =
+            mode === 'newVersion'
+              ? '已存为历史新版本'
+              : mode === 'standaloneFullCanvas'
+                ? '已存为保留原画幅新素材'
+                : '已提取主体并存为新素材';
+          pushToast({
+            message: succeeded > 1 ? `${modeLabel}（${succeeded} 张图片）` : modeLabel,
+            tone: 'success',
+          });
+        }
+      } catch (err) {
+        pushToast({
+          message: err instanceof Error ? err.message : '主体提取失败',
+          tone: 'error',
+        });
+      }
+    })();
+  };
 
   const releasableVideoIds = (() => {
     if (menuTargetIds.length === 1 && menuTargetIds[0] === asset.id) {
@@ -378,6 +443,52 @@ export const GalleryAssetContextMenu: React.FC<AssetCardContextMenuProps> = ({
                   }}
                 >
                   拆分为独立素材
+                </MenuItem>
+              </MenuSub>
+            )}
+
+            {cutoutEligibleIds.length > 0 && (
+              <MenuSub
+                icon={<Sparkle16Regular className="w-4 h-4 text-[var(--accent)]" />}
+                label={
+                  cutoutEligibleIds.length > 1
+                    ? `提取主体 (${cutoutEligibleIds.length} 张图片)`
+                    : '提取主体'
+                }
+                popupClassName="min-w-[216px]"
+              >
+                <MenuItem
+                  data-testid="asset-card-cutout-standalone"
+                  icon={<Sparkle16Regular className="w-4 h-4 text-[var(--accent)]" />}
+                  onSelect={() => runSubjectCutout('standaloneTrimmed')}
+                >
+                  {cutoutEligibleIds.length > 1
+                    ? `存为新素材 (${cutoutEligibleIds.length} 张图片)`
+                    : '存为新素材'}
+                </MenuItem>
+                {menuTargetIds.length === 1 && (
+                  <MenuItem
+                    data-testid="asset-card-cutout-copy"
+                    icon={<Copy16Regular className="w-4 h-4" />}
+                    onSelect={() => runSubjectCutout('copyToPasteboard')}
+                  >
+                    拷贝透明主体
+                  </MenuItem>
+                )}
+                <MenuSeparator />
+                <MenuItem
+                  data-testid="asset-card-cutout-new-version"
+                  icon={<History16Regular className="w-4 h-4" />}
+                  onSelect={() => runSubjectCutout('newVersion')}
+                >
+                  存为新版本
+                </MenuItem>
+                <MenuItem
+                  data-testid="asset-card-cutout-full-canvas"
+                  icon={<Board16Regular className="w-4 h-4" />}
+                  onSelect={() => runSubjectCutout('standaloneFullCanvas')}
+                >
+                  存为新素材（保留原画幅）
                 </MenuItem>
               </MenuSub>
             )}
