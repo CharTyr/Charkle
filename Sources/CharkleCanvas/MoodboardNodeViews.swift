@@ -688,7 +688,6 @@ struct BoardNoteNodeView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .opacity(isBeingEdited ? 0.08 : 1.0)
         .background {
             shape
                 .fill(palette.background)
@@ -700,6 +699,7 @@ struct BoardNoteNodeView: View {
                 shape.strokeBorder(palette.border, lineWidth: CanvasSurface.hairlineWidth)
             }
         }
+        .opacity(isBeingEdited ? 0.0 : 1.0)
         .contentShape(shape)
         .onTapGesture(count: 2) {
             guard !node.isLocked else { return }

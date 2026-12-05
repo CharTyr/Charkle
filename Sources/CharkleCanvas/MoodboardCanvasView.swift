@@ -809,12 +809,13 @@ public struct MoodboardCanvasView: View {
                 viewportSize: viewportSize,
                 sortedNodes: sortedNodes,
                 selectedNodeIDs: selectedNodeIDs,
+                editingNoteID: editingNoteID,
                 activeTool: activeTool,
                 isSpaceKeyPanning: isSpaceKeyPanning
             ) { node, worldRect, screenCenter, screenW, screenH, currentRotation, isSelected, isHovered in
                 let isActiveConnectorSource = (interaction.pendingConnectorSource?.nodeID == node.id)
                 ZStack {
-                    if (activeTool == .connector || isHovered || isSelected || isActiveConnectorSource) && activeTool != .pen && activeTool != .eraser && !isSpaceKeyPanning {
+                    if (activeTool == .connector || isHovered || isSelected || isActiveConnectorSource) && activeTool != .pen && activeTool != .eraser && !isSpaceKeyPanning && editingNoteID != node.id {
                         connectorPortsOverlay(
                             node: node,
                             worldRect: worldRect,

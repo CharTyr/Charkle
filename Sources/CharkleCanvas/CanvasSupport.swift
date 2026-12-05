@@ -639,6 +639,8 @@ public enum CanvasMotion {
     public static let enterMd = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.24)
     public static let settleStrong = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.22)
     public static let exitSm = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.13)
+    public static let noteLiftEnter = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.14)
+    public static let noteLiftExit = Animation.timingCurve(0.23, 1, 0.32, 1, duration: 0.11)
     public static let moveOnScreen = Animation.timingCurve(0.77, 0, 0.175, 1, duration: 0.24)
     public static let drawerEase = Animation.timingCurve(0.32, 0.72, 0, 1, duration: 0.30)
     public static let microOvershoot = Animation.timingCurve(0.34, 1.56, 0.64, 1, duration: 0.26)

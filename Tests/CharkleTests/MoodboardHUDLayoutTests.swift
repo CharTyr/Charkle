@@ -160,4 +160,68 @@ struct MoodboardHUDLayoutTests {
         #expect(wide.showsSelectionBar)
         #expect(!wide.showsCompactConnectorBar)
     }
+
+    @Test("NoteEditPresentationGeometry normalizes shortest straighten turn, clamps edge glide, and honors reduceMotion")
+    func noteEditLiftAndStraightenGeometry() {
+        // Shortest rotation angle in (-180, 180] prevents full-revolution spin
+        #expect(abs(NoteEditPresentationGeometry.shortestRotationDegrees(-4) - (-4)) < 0.0001)
+        #expect(abs(NoteEditPresentationGeometry.shortestRotationDegrees(356) - (-4)) < 0.0001)
+        #expect(abs(NoteEditPresentationGeometry.shortestRotationDegrees(-355) - 5) < 0.0001)
+        #expect(abs(NoteEditPresentationGeometry.shortestRotationDegrees(180) - 180) < 0.0001)
+        #expect(abs(NoteEditPresentationGeometry.shortestRotationDegrees(-180) - 180) < 0.0001)
+        #expect(NoteEditPresentationGeometry.shortestRotationDegrees(.nan) == 0)
+
+        // Note near the left/top viewport edge clamps inward and preserves restingOffset back to desk spot
+        let edgeGeometry = NoteEditPresentationGeometry.compute(
+            nodeFrame: BoardRect(x: 0, y: 0, width: 260, height: 180),
+            nodeRotationDegrees: 356,
+            screenCenter: CGPoint(x: 90, y: 100),
+            zoom: 1.0,
+            viewportSize: CGSize(width: 1200, height: 800)
+        )
+        #expect(edgeGeometry.cardSize == CGSize(width: 260, height: 180))
+        // minX = 130 + 16 = 146; minY = 90 + 56 = 146
+        #expect(abs(edgeGeometry.liftedCenter.x - 146) < 0.001)
+        #expect(abs(edgeGeometry.liftedCenter.y - 146) < 0.001)
+        #expect(abs(edgeGeometry.restingOffset.width - (-56)) < 0.001)
+        #expect(abs(edgeGeometry.restingOffset.height - (-46)) < 0.001)
+        #expect(abs(edgeGeometry.restingRotationDegrees - (-4)) < 0.001)
+
+        // Resting vs lifted visual state
+        let resting = edgeGeometry.visualState(isLifted: false, isDismissingEmpty: false, reduceMotion: false)
+        #expect(abs(resting.scale - 0.97) < 0.0001)
+        #expect(abs(resting.rotationDegrees - (-4)) < 0.0001)
+        #expect(resting.offset == edgeGeometry.restingOffset)
+        #expect(resting.shadowRadius == 8)
+        #expect(resting.accentRingOpacity == 0)
+        #expect(resting.cardOpacity == 1.0)
+
+        let lifted = edgeGeometry.visualState(isLifted: true, isDismissingEmpty: false, reduceMotion: false)
+        #expect(lifted.scale == 1.0)
+        #expect(lifted.rotationDegrees == 0)
+        #expect(lifted.offset == .zero)
+        #expect(lifted.shadowRadius == 18)
+        #expect(lifted.accentRingOpacity == 1.0)
+
+        // Empty newly-created cancel fades cleanly to 0 opacity
+        let emptyDismiss = edgeGeometry.visualState(isLifted: false, isDismissingEmpty: true, reduceMotion: false)
+        #expect(emptyDismiss.cardOpacity == 0.0)
+
+        // Reduce Motion removes all spatial travel, rotation, and scale transitions
+        let reducedResting = edgeGeometry.visualState(isLifted: false, isDismissingEmpty: false, reduceMotion: true)
+        #expect(reducedResting.scale == 1.0)
+        #expect(reducedResting.rotationDegrees == 0)
+        #expect(reducedResting.offset == .zero)
+
+        // Far off-screen note clamps resting offset travel to ±140pt so it never flies across the window
+        let farGeometry = NoteEditPresentationGeometry.compute(
+            nodeFrame: BoardRect(x: 0, y: 0, width: 260, height: 180),
+            nodeRotationDegrees: 0,
+            screenCenter: CGPoint(x: -500, y: 1600),
+            zoom: 1.0,
+            viewportSize: CGSize(width: 1200, height: 800)
+        )
+        #expect(abs(farGeometry.restingOffset.width - (-140)) < 0.001)
+        #expect(abs(farGeometry.restingOffset.height - 140) < 0.001)
+    }
 }

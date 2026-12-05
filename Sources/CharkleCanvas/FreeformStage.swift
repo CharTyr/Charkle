@@ -566,6 +566,7 @@ struct FreeformSelectionHandlesLayer<HandleContent: View>: View {
     let viewportSize: CGSize
     let sortedNodes: [BoardNode]
     let selectedNodeIDs: Set<UUID>
+    let editingNoteID: UUID?
     let activeTool: MoodboardTool
     let isSpaceKeyPanning: Bool
     @ViewBuilder let overlayBuilder: (BoardNode, BoardRect, CGPoint, CGFloat, CGFloat, Double, Bool, Bool) -> HandleContent
@@ -629,7 +630,7 @@ struct FreeformSelectionHandlesLayer<HandleContent: View>: View {
 
                         ZStack {
                             // Constant-width screen-space selection border (crisp at 5% and 800% zoom)
-                            if isSelected {
+                            if isSelected && node.id != editingNoteID {
                                 RoundedRectangle(cornerRadius: max(4, CanvasSurface.Radius.cardOuter * min(1.0, zoom)), style: .continuous)
                                     .strokeBorder(
                                         Color.accentColor.opacity(isMultiSelection ? 0.55 : 0.95),
