@@ -473,4 +473,39 @@ struct BugFixMoodboardPropertyTests {
             #expect(!hidden.isVisible && hidden.opacity == 0 && !hidden.allowsHitTesting)
         }
     }
+
+    // MARK: - 11. BoardCommands.distribute Strict Weak Ordering & Zoom Decode Upper-Bound Alignment
+
+    @Test("Property: BoardCommands.distribute obeys strict weak ordering on epsilon-spaced nodes and MoodboardDocument clamps zoom to [0.05, 8.0]")
+    func distributeStrictWeakOrderingAndZoomBounds() throws {
+        try PropertyRunner.check("distribute weak ordering & zoom clamp", iterations: 80, seed: 0xD157_000C) { rng, iter in
+            // Staggered 0.8e-6 steps that previously created A < C < B < A comparison cycles
+            let count = rng.nextInt(in: 3...12)
+            var nodes: [BoardNode] = []
+            for i in 0..<count {
+                nodes.append(BoardNode(
+                    id: rng.nextUUID(),
+                    kind: .note(title: "D\(i)", text: "Body", style: .paper, fontSize: 13),
+                    frame: BoardRect(x: Double(i) * 0.8e-6, y: Double(i) * 0.8e-6, width: 100, height: 80),
+                    zIndex: i,
+                    updatedAt: baseTime
+                ))
+            }
+            let doc = MoodboardDocument(title: "DistProp", mode: .freeform, nodes: rng.shuffled(nodes))
+            let ids = Set(nodes.map(\.id))
+            let h = BoardCommands.distribute(doc, ids: ids, axis: .horizontal, now: actionTime)
+            let v = BoardCommands.distribute(doc, ids: ids, axis: .vertical, now: actionTime)
+            #expect(h.nodes.count == count && v.nodes.count == count)
+            #expect(h.nodes.allSatisfy { $0.frame.x.isFinite && $0.frame.y.isFinite })
+
+            // MoodboardDocument decode must strictly align with FreeformCameraState [0.05, 8.0]
+            let rawZoom = rng.nextDouble(in: -2.0...25.0)
+            let json = """
+            {"id":"\(rng.nextUUID().uuidString)","title":"Z","viewportZoom":\(rawZoom)}
+            """
+            let decoded = try JSONDecoder().decode(MoodboardDocument.self, from: Data(json.utf8))
+            #expect(decoded.viewportZoom >= 0.05 && decoded.viewportZoom <= 8.0,
+                    "Decoded zoom \(decoded.viewportZoom) escaped [0.05, 8.0] on iter=\(iter)")
+        }
+    }
 }

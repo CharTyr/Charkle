@@ -455,7 +455,7 @@ public struct MoodboardDocument: Codable, Hashable, Identifiable, Sendable {
             y: rawCenter.y.isFinite ? rawCenter.y : 0
         )
         let rawZoom = try c.decodeIfPresent(Double.self, forKey: .viewportZoom) ?? 1.0
-        viewportZoom = (rawZoom.isFinite && rawZoom > 0) ? max(0.05, min(10.0, rawZoom)) : 1.0
+        viewportZoom = (rawZoom.isFinite && rawZoom > 0) ? max(0.05, min(8.0, rawZoom)) : 1.0
         let now = Date()
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? now
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? createdAt

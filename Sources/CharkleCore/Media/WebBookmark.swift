@@ -271,12 +271,17 @@ public nonisolated struct WebBookmark: Sendable {
         guard isWebURL(url), let rawHost = url.host()?.lowercased(), !rawHost.isEmpty else {
             return false
         }
-        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if host == "localhost"
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if host.isEmpty
+            || host == "localhost"
             || host.hasSuffix(".localhost")
             || host.hasSuffix(".local")
+            || host.hasSuffix(".localdomain")
             || host.hasSuffix(".internal")
-            || host.hasSuffix(".home.arpa") {
+            || host.hasSuffix(".home.arpa")
+            || host == "metadata.google.internal" {
             return false
         }
         // Check IPv4 literal (including dotted-quad and integer/hex/octal obfuscations via inet_aton/inet_pton)
@@ -288,6 +293,10 @@ public nonisolated struct WebBookmark: Sendable {
         var addr6 = in6_addr()
         if inet_pton(AF_INET6, host, &addr6) == 1 {
             return !isPrivateIPv6(addr6)
+        }
+        // Reject single-label intranet hostnames without a dot (e.g. http://redis:6379/)
+        guard host.contains(".") else {
+            return false
         }
         return true
     }

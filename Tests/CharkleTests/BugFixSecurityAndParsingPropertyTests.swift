@@ -34,8 +34,13 @@ struct BugFixSecurityAndParsingPropertyTests {
                 "[fc00::\(String(o3, radix: 16)):\(String(o4, radix: 16))]",
                 "[fd12::\(String(o3, radix: 16)):\(String(o4, radix: 16))]",
                 "localhost",
+                "localhost.",
                 "\(rng.nextASCIIString(lengthRange: 1...8)).localhost",
-                "\(rng.nextASCIIString(lengthRange: 1...8)).local"
+                "\(rng.nextASCIIString(lengthRange: 1...8)).localhost.",
+                "\(rng.nextASCIIString(lengthRange: 1...8)).local",
+                "\(rng.nextASCIIString(lengthRange: 1...8)).local.",
+                "metadata.google.internal.",
+                "intranet"
             ]
             let host = rng.pick(privateHosts)
             let rawURL = "\(scheme)://\(host):\(port)\(path)"
@@ -197,7 +202,9 @@ struct BugFixSecurityAndParsingPropertyTests {
         let exts = ["png", "jpg", "webp", "pdf", "docx", "mp4", "pur", "heic"]
         PropertyRunner.check("cleanFileName safety", iterations: 200, seed: 0xF11E_0005) { rng, iter in
             let ext = rng.pick(exts)
-            let rawStem = rng.nextUnicodeString(lengthRange: 1...260)
+            let rawStem = iter == 0
+                ? String(repeating: "a", count: 135) + " " + String(repeating: "b", count: 10)
+                : rng.nextUnicodeString(lengthRange: 1...260)
             let raw = rawStem + "." + ext
             let cleaned = MediaPipeline.cleanFileName(raw)
 
@@ -206,6 +213,7 @@ struct BugFixSecurityAndParsingPropertyTests {
             #expect(!cleaned.contains("/"), "Slash leaked in filename on iter=\(iter): \(cleaned)")
             #expect(!cleaned.contains("\0"), "NUL leaked in filename on iter=\(iter)")
             #expect(cleaned.lowercased().hasSuffix(".\(ext)"), "Extension .\(ext) lost on iter=\(iter): \(cleaned)")
+            #expect(MediaPipeline.cleanFileName(cleaned) == cleaned, "cleanFileName not idempotent on iter=\(iter): \(cleaned)")
         }
     }
 

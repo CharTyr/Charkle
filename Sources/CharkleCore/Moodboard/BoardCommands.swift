@@ -145,7 +145,7 @@ public nonisolated enum BoardCommands {
             .sorted { lhs, rhs in
                 let la = axis == .horizontal ? lhs.box.minX : lhs.box.minY
                 let ra = axis == .horizontal ? rhs.box.minX : rhs.box.minY
-                if abs(la - ra) > 1e-6 { return la < ra }
+                if la != ra { return la < ra }
                 return lhs.unit.root.id.uuidString < rhs.unit.root.id.uuidString
             }
 

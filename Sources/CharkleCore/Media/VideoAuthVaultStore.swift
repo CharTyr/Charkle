@@ -6,19 +6,28 @@ import Foundation
 /// - Blocks HTTPS -> HTTP downgrade and strips `Cookie` / `Authorization` headers across host redirects
 ///   so credentials such as Bilibili `SESSDATA` can never leak to third-party PCDN hosts.
 public nonisolated enum VideoNetworkSafety {
-    private static let forbiddenHostSuffixes = [".local", ".localhost", ".internal", ".home.arpa"]
+    private static let forbiddenHostSuffixes = [".local", ".localhost", ".localdomain", ".internal", ".home.arpa"]
 
     public static func isAllowedPublicURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              url.user() == nil, url.password() == nil,
               let rawHost = url.host()?.lowercased(), !rawHost.isEmpty else {
             return false
         }
-        let host = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if host == "localhost" || forbiddenHostSuffixes.contains(where: { host.hasSuffix($0) }) {
+        let host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if host.isEmpty
+            || host == "localhost"
+            || host == "metadata.google.internal"
+            || forbiddenHostSuffixes.contains(where: { host.hasSuffix($0) }) {
             return false
         }
         if isIPAddressLiteral(host) {
             return isPublicIPAddress(host)
+        }
+        guard host.contains(".") else {
+            return false
         }
         return true
     }

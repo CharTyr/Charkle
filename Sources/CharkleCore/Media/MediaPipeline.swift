@@ -1601,11 +1601,11 @@ public nonisolated struct MediaPipeline: Sendable {
         if validExt {
             let rawStem = ns.deletingPathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
             let maxStem = max(1, 140 - ext.count - 1)
-            let stem = String(rawStem.prefix(maxStem))
+            let stem = String(rawStem.prefix(maxStem)).trimmingCharacters(in: .whitespacesAndNewlines)
             let safeStem = (stem.isEmpty || stem == "." || stem == "..") ? "Reference" : stem
             return "\(safeStem).\(ext)"
         }
-        let name = String(replaced.prefix(140))
+        let name = String(replaced.prefix(140)).trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty || name == "." || name == ".." ? "Reference" : name
     }
 
