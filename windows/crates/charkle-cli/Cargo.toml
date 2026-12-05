@@ -24,4 +24,4 @@ workspace = true
 charkle-platform-win = { path = "../charkle-platform-win" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-charkle-platform-linux = { path = "../../../linux/crates/charkle-platform-linux" }
+charkle-platform-linux = { path = "../../../linux/crates/charkle-platform-linux", default-features = false }

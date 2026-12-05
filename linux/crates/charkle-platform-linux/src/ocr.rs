@@ -1,11 +1,14 @@
-//! Linux offline OCR via Tesseract (`tesseract-ocr`) implementing `NativeOcrProvider`.
+//! Linux offline OCR via Tesseract (`tesseract-ocr`) with `OnceLock`-cached language probing.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use async_trait::async_trait;
 use charkle_types::traits::NativeOcrProvider;
 use serde::{Deserialize, Serialize};
+
+static OCR_DIAG_CACHE: OnceLock<OcrDiagnostics> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,7 +20,7 @@ pub struct OcrDiagnostics {
     pub diagnostic_message: Option<String>,
 }
 
-pub fn probe_ocr_diagnostics() -> OcrDiagnostics {
+fn probe_ocr_diagnostics_uncached() -> OcrDiagnostics {
     let output = match Command::new("tesseract").arg("--list-langs").output() {
         Ok(out) if out.status.success() => out,
         _ => {
@@ -74,6 +77,14 @@ pub fn probe_ocr_diagnostics() -> OcrDiagnostics {
         has_english,
         diagnostic_message,
     }
+}
+
+/// Returns cached Tesseract OCR language diagnostics (avoids spawning `tesseract --list-langs`
+/// repeatedly on every OCR call or Settings open).
+pub fn probe_ocr_diagnostics() -> OcrDiagnostics {
+    OCR_DIAG_CACHE
+        .get_or_init(probe_ocr_diagnostics_uncached)
+        .clone()
 }
 
 #[derive(Debug, Default, Clone, Copy)]

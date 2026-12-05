@@ -1,21 +1,18 @@
-//! On-demand local ONNX subject cutout engine for Linux (ARM64 / x86_64).
+//! High-throughput on-demand local ONNX subject cutout engine for Linux (ARM64 / x86_64).
 //!
 //! Strictly adheres to Charkle's cross-platform subject cutout specification:
 //! - Commercially permissible open model only: Apache-2.0 `isnet-general-use`
 //!   (non-commercial RMBG-1.4/2.0 models are explicitly disallowed).
-//! - Pure-Rust `tract-onnx` runtime (zero external C++ `libonnxruntime.so` ABI risk on ARM64).
+//! - Pure-Rust `tract-onnx` runtime (gated behind `cutout-onnx` feature so `charkle-cli` stays lean).
+//! - Tight contiguous-slice pixel loops + fast Sub-filtered PNG encoding for multi-megapixel images.
 //! - Foreground ratio >= 0.1% and transparent background ratio >= 0.5%, otherwise `NoSubjectDetected`.
 //! - Tight bounding box scans `alpha >= 3/255` with optical margin `clamp(round(max(w, h) * 0.02), 4, 48)` px.
-//! - Outputs Straight Alpha PNG preserving full original resolution (up to 6144px max edge).
 
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 
-use image::imageops::FilterType;
-use image::{DynamicImage, GenericImageView, GrayImage, ImageFormat, Luma, RgbaImage};
+use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
+use image::{ColorType, DynamicImage, GenericImageView, ImageEncoder, RgbaImage};
 use serde::{Deserialize, Serialize};
-use tract_onnx::prelude::*;
 
 pub const CUTOUT_MODEL_ID: &str = "isnet-general-use";
 pub const CUTOUT_MODEL_LICENSE: &str = "Apache-2.0";
@@ -29,9 +26,19 @@ pub const MIN_FOREGROUND_RATIO: f64 = 0.001;
 pub const MIN_BACKGROUND_RATIO: f64 = 0.005;
 pub const ALPHA_BBOX_THRESHOLD: u8 = 3;
 
-type CachedPlan = SimplePlan<TypedFact, Box<dyn TypedOp>, Graph<TypedFact, Box<dyn TypedOp>>>;
+#[cfg(feature = "cutout-onnx")]
+type CachedPlan = tract_onnx::prelude::SimplePlan<
+    tract_onnx::prelude::TypedFact,
+    Box<dyn tract_onnx::prelude::TypedOp>,
+    tract_onnx::prelude::Graph<
+        tract_onnx::prelude::TypedFact,
+        Box<dyn tract_onnx::prelude::TypedOp>,
+    >,
+>;
 
-static MODEL_CACHE: OnceLock<Mutex<Option<(PathBuf, CachedPlan)>>> = OnceLock::new();
+#[cfg(feature = "cutout-onnx")]
+static MODEL_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(PathBuf, CachedPlan)>>> =
+    std::sync::OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,8 +127,6 @@ pub fn probe_cutout_model_status(custom_path: Option<&Path>) -> CutoutModelStatu
     }
 }
 
-/// Downloads the Apache-2.0 `isnet-general-use.onnx` model on demand over HTTPS and installs it
-/// atomically into `$XDG_DATA_HOME/charkle/models/isnet-general-use.onnx`.
 pub async fn download_cutout_model_async(
     custom_path: Option<&Path>,
 ) -> Result<CutoutModelStatus, SubjectCutoutError> {
@@ -175,8 +180,12 @@ pub async fn download_cutout_model_async(
     Ok(probe_cutout_model_status(Some(&target)))
 }
 
-fn load_or_get_model(model_path: &Path) -> Result<std::sync::MutexGuard<'static, Option<(PathBuf, CachedPlan)>>, SubjectCutoutError> {
-    let cache = MODEL_CACHE.get_or_init(|| Mutex::new(None));
+#[cfg(feature = "cutout-onnx")]
+fn load_or_get_model(
+    model_path: &Path,
+) -> Result<std::sync::MutexGuard<'static, Option<(PathBuf, CachedPlan)>>, SubjectCutoutError> {
+    use tract_onnx::prelude::*;
+    let cache = MODEL_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = cache
         .lock()
         .map_err(|_| SubjectCutoutError::InferenceFailed("Model cache lock poisoned".to_string()))?;
@@ -205,14 +214,16 @@ fn load_or_get_model(model_path: &Path) -> Result<std::sync::MutexGuard<'static,
     Ok(guard)
 }
 
-/// Decodes a local original image (clamping max edge to `6144px`), runs local `tract-onnx`
-/// ISNet foreground segmentation, upsamples the alpha matte bilinearly to original dimensions,
-/// and outputs a Straight Alpha PNG per Charkle's cross-platform specification.
+#[cfg(feature = "cutout-onnx")]
 pub fn run_subject_cutout_from_path(
     source_path: &Path,
     mode: SubjectCutoutMode,
     custom_model_path: Option<&Path>,
 ) -> Result<SubjectCutoutOutput, SubjectCutoutError> {
+    use image::imageops::FilterType;
+    use image::{GrayImage, Luma};
+    use tract_onnx::prelude::*;
+
     let model_path = custom_model_path
         .map(Path::to_path_buf)
         .unwrap_or_else(default_cutout_model_path);
@@ -226,11 +237,11 @@ pub fn run_subject_cutout_from_path(
         .map_err(|e| SubjectCutoutError::ImageDecodeFailed(e.to_string()))?;
     let (orig_w, orig_h) = source.dimensions();
     if orig_w > CUTOUT_MAX_EDGE_PX || orig_h > CUTOUT_MAX_EDGE_PX {
-        source = source.resize(CUTOUT_MAX_EDGE_PX, CUTOUT_MAX_EDGE_PX, FilterType::Lanczos3);
+        source = source.resize(CUTOUT_MAX_EDGE_PX, CUTOUT_MAX_EDGE_PX, FilterType::Triangle);
     }
     let (w, h) = source.dimensions();
 
-    // Prepare [1, 3, 1024, 1024] NCHW f32 tensor normalized to [-0.5, 0.5]
+    // Contiguous-slice RGB -> NCHW f32 normalization (avoids 1M bounds-checked get_pixel calls)
     let resized = source
         .resize_exact(
             CUTOUT_INPUT_SIDE as u32,
@@ -240,14 +251,13 @@ pub fn run_subject_cutout_from_path(
         .to_rgb8();
     let plane = CUTOUT_INPUT_SIDE * CUTOUT_INPUT_SIDE;
     let mut input_data = vec![0f32; 3 * plane];
-    for y in 0..CUTOUT_INPUT_SIDE {
-        for x in 0..CUTOUT_INPUT_SIDE {
-            let p = resized.get_pixel(x as u32, y as u32);
-            let idx = y * CUTOUT_INPUT_SIDE + x;
-            input_data[idx] = (p[0] as f32) / 255.0 - 0.5;
-            input_data[plane + idx] = (p[1] as f32) / 255.0 - 0.5;
-            input_data[2 * plane + idx] = (p[2] as f32) / 255.0 - 0.5;
-        }
+    let (r_plane, gb_plane) = input_data.split_at_mut(plane);
+    let (g_plane, b_plane) = gb_plane.split_at_mut(plane);
+    const INV_255: f32 = 1.0 / 255.0;
+    for (idx, rgb) in resized.as_raw().chunks_exact(3).enumerate() {
+        r_plane[idx] = (rgb[0] as f32) * INV_255 - 0.5;
+        g_plane[idx] = (rgb[1] as f32) * INV_255 - 0.5;
+        b_plane[idx] = (rgb[2] as f32) * INV_255 - 0.5;
     }
 
     let input_tensor: Tensor = tract_onnx::prelude::tract_ndarray::Array4::from_shape_vec(
@@ -282,20 +292,30 @@ pub fn run_subject_cutout_from_path(
             max_v = v;
         }
     }
-    let span = (max_v - min_v).max(1e-6);
+    let inv_span = 255.0 / (max_v - min_v).max(1e-6);
 
-    let mut small_mask = GrayImage::new(CUTOUT_INPUT_SIDE as u32, CUTOUT_INPUT_SIDE as u32);
-    for (idx, &v) in logits.iter().take(plane).enumerate() {
-        let norm = ((v - min_v) / span).clamp(0.0, 1.0);
-        let x = (idx % CUTOUT_INPUT_SIDE) as u32;
-        let y = (idx / CUTOUT_INPUT_SIDE) as u32;
-        small_mask.put_pixel(x, y, Luma([(norm * 255.0).round() as u8]));
+    let mut small_raw = vec![0u8; plane];
+    for (dst, &v) in small_raw.iter_mut().zip(logits.iter()) {
+        *dst = ((v - min_v) * inv_span).clamp(0.0, 255.0).round() as u8;
     }
+    let small_mask = GrayImage::from_raw(CUTOUT_INPUT_SIDE as u32, CUTOUT_INPUT_SIDE as u32, small_raw)
+        .unwrap_or_else(|| GrayImage::from_pixel(1, 1, Luma([0])));
 
     let upsampled = image::imageops::resize(&small_mask, w, h, FilterType::Triangle);
     let alpha_mask = upsampled.into_raw();
 
     compose_cutout_png(&source, &alpha_mask, mode)
+}
+
+#[cfg(not(feature = "cutout-onnx"))]
+pub fn run_subject_cutout_from_path(
+    _source_path: &Path,
+    _mode: SubjectCutoutMode,
+    _custom_model_path: Option<&Path>,
+) -> Result<SubjectCutoutOutput, SubjectCutoutError> {
+    Err(SubjectCutoutError::InferenceFailed(
+        "Built without cutout-onnx feature".to_string(),
+    ))
 }
 
 /// Computes optical padding per cross-platform spec: `clamp(round(max(w, h) * 0.02), 4, 48)`.
@@ -304,9 +324,7 @@ pub fn compute_optical_padding(bbox_w: u32, bbox_h: u32) -> u32 {
     (max_dim * 0.02).round().clamp(4.0, 48.0) as u32
 }
 
-/// Applies a single-channel 0..255 alpha mask to an RGBA image, validates foreground/background
-/// ratios against the Charkle spec, optionally trims to tight bounding box + optical padding,
-/// and encodes Straight Alpha PNG bytes.
+/// Contiguous-slice alpha compositing + tight bounding-box scan + fast Straight Alpha PNG encoding.
 pub fn compose_cutout_png(
     source: &DynamicImage,
     alpha_mask: &[u8],
@@ -326,29 +344,28 @@ pub fn compose_cutout_png(
     let mut max_x = 0u32;
     let mut max_y = 0u32;
 
-    for y in 0..h {
-        for x in 0..w {
-            let idx = (y as usize) * (w as usize) + (x as usize);
-            let a = alpha_mask[idx];
-            let px = rgba.get_pixel_mut(x, y);
-            px[3] = a;
-            if a >= ALPHA_BBOX_THRESHOLD {
-                fg_count += 1;
-                if x < min_x {
-                    min_x = x;
-                }
-                if y < min_y {
-                    min_y = y;
-                }
-                if x > max_x {
-                    max_x = x;
-                }
-                if y > max_y {
-                    max_y = y;
-                }
-            } else {
-                bg_count += 1;
+    let w_usize = w as usize;
+    let raw_mut = rgba.as_mut();
+    for (idx, (px, &a)) in raw_mut.chunks_exact_mut(4).zip(alpha_mask.iter()).enumerate() {
+        px[3] = a;
+        if a >= ALPHA_BBOX_THRESHOLD {
+            fg_count += 1;
+            let x = (idx % w_usize) as u32;
+            let y = (idx / w_usize) as u32;
+            if x < min_x {
+                min_x = x;
             }
+            if y < min_y {
+                min_y = y;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+        } else {
+            bg_count += 1;
         }
     }
 
@@ -385,13 +402,18 @@ pub fn compose_cutout_png(
     };
 
     let (out_w, out_h) = final_img.dimensions();
-    let mut out = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(final_img)
-        .write_to(&mut out, ImageFormat::Png)
+    let mut out = Vec::with_capacity(((out_w as usize) * (out_h as usize)).min(8 * 1024 * 1024));
+    let encoder = PngEncoder::new_with_quality(
+        &mut out,
+        CompressionType::Fast,
+        PngFilterType::Sub,
+    );
+    encoder
+        .write_image(final_img.as_raw(), out_w, out_h, ColorType::Rgba8.into())
         .map_err(|e| SubjectCutoutError::InferenceFailed(format!("PNG encode error: {e}")))?;
 
     Ok(SubjectCutoutOutput {
-        png_bytes: out.into_inner(),
+        png_bytes: out,
         width: out_w,
         height: out_h,
         foreground_ratio: fg_ratio,

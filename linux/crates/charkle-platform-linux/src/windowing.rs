@@ -1,11 +1,15 @@
-//! Linux window chrome, surface state, GNOME/KDE accent detection, and resize hit-test constants.
+//! Linux window chrome, surface state, TTL-cached GNOME accent detection, and resize hit-test constants.
 
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::{detect_environment, DisplayServer};
+
+const ACCENT_CACHE_TTL: Duration = Duration::from_secs(15);
+static ACCENT_CACHE: OnceLock<Mutex<Option<(Instant, Option<String>)>>> = OnceLock::new();
 
 pub const HIT_LEFT: isize = 10;
 pub const HIT_RIGHT: isize = 11;
@@ -76,7 +80,7 @@ pub fn recommended_window_hints() -> LinuxWindowHints {
 
 pub type SurfaceChangeCallback = Arc<dyn Fn(WindowSurfaceState) + Send + Sync + 'static>;
 
-fn read_gnome_accent_hex() -> Option<String> {
+fn read_gnome_accent_hex_uncached() -> Option<String> {
     let out = Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "accent-color"])
         .output()
@@ -101,6 +105,22 @@ fn read_gnome_accent_hex() -> Option<String> {
         _ => return None,
     };
     Some(hex.to_string())
+}
+
+fn read_gnome_accent_hex() -> Option<String> {
+    let cache = ACCENT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < ACCENT_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = read_gnome_accent_hex_uncached();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
 }
 
 pub fn read_desktop_backdrop_hex() -> Option<String> {

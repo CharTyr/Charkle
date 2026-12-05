@@ -5,6 +5,10 @@ edition = "2021"
 description = "Linux platform integration layer for Charkle desktop (Ubuntu, Debian, Arch, Kylin ARM64)"
 license = "MIT"
 
+[features]
+default = ["cutout-onnx"]
+cutout-onnx = ["dep:tract-onnx"]
+
 [dependencies]
 arboard = "3"
 async-trait = "0.1"
@@ -23,10 +27,11 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
-tract-onnx = "0.21"
+tract-onnx = { version = "0.21", optional = true }
 trash = "5"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["sync-secret-service"] }
+x11rb = "0.13"
