@@ -677,6 +677,14 @@ public struct NotchShelfView: View {
                         let boardID: UUID? = shelfState.targetMode == .activeMoodboard
                             ? (coordinator.activeMoodboardID ?? moodboards.boards.first?.id)
                             : nil
+                        let destLabel: String = switch shelfState.targetMode {
+                        case .inbox:
+                            "收件箱"
+                        case .folder:
+                            folderID.flatMap { library.folder(byID: $0)?.name } ?? "收件箱"
+                        case .activeMoodboard:
+                            moodboards.boards.first(where: { $0.id == boardID })?.title ?? "活跃情绪板"
+                        }
                         Task {
                             guard let plan = await LocalFileImportCoordinator.prepare(
                                 inputs, surface: .background, override: override, coordinator: coordinator, library: library
@@ -686,15 +694,23 @@ public struct NotchShelfView: View {
                                 await moodboards.reloadActiveBoardIfNeeded(id: boardID)
                                 await moodboards.refreshBoards()
                             }
-                            if created.isEmpty {
+                            guard !created.isEmpty else {
                                 let message = library.lastError ?? "未能收入内容或素材已存在"
                                 coordinator.showToast(message, icon: "exclamationmark.triangle", tone: .warning)
                                 onShowImportStatus(message)
-                            } else if plan.mode == .copy {
-                                coordinator.showToast("已收入 \(created.count) 项素材", icon: "arrow.down.circle.fill")
+                                return
                             }
-                            if let moveSummary = await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator) {
-                                onShowImportStatus(moveSummary)
+                            let importedSummary = "已收入「\(destLabel)」(\(created.count) 项)"
+                            if plan.mode == .copy {
+                                coordinator.showToast(importedSummary, icon: "arrow.down.circle.fill", tone: .success)
+                            }
+                            if let completionSummary = await LocalFileImportCoordinator.finish(
+                                plan,
+                                created: created,
+                                coordinator: coordinator,
+                                importedSummary: importedSummary
+                            ) {
+                                onShowImportStatus(completionSummary)
                             }
                         }
                     },
@@ -852,7 +868,10 @@ public struct NotchShelfView: View {
                     Text(banner)
                         .font(CharkleTheme.text(.body, weight: .semibold))
                         .foregroundStyle(.white)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
                 }
+                .padding(.horizontal, 14)
             } else if shelfState.isDropTargeted {
                 HStack(spacing: 10) {
                     Image(systemName: "arrow.down.circle.fill")

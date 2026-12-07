@@ -2505,12 +2505,19 @@ extension SidebarView {
                 if !newRootFolders.isEmpty {
                     await sortRootFoldersAlphabetically()
                 }
+                let importedSummary = "已导入文件夹并整理 \(imported.count) 项素材"
                 if imported.isEmpty && newRootFolders.isEmpty {
                     coordinator.showToast(library.lastError ?? "导入文件夹失败", icon: "exclamationmark.triangle", tone: .warning)
                 } else if plan.mode == .copy || imported.isEmpty {
-                    coordinator.showToast("已导入文件夹并整理 \(imported.count) 项素材", icon: "folder.badge.plus", tone: .success)
+                    coordinator.showToast(importedSummary, icon: "folder.badge.plus", tone: .success)
                 }
-                await LocalFileImportCoordinator.finish(plan, created: imported, coordinator: coordinator)
+                await LocalFileImportCoordinator.finish(
+                    plan,
+                    created: imported,
+                    coordinator: coordinator,
+                    importedSummary: importedSummary,
+                    successIcon: "folder.badge.plus"
+                )
             }
         }
         return true
@@ -2601,12 +2608,19 @@ extension SidebarView {
                     _ = await library.moveFolder(id: folder.id, newParentID: parentID, insertAtIndex: insertIndex + offset)
                 }
                 if let parentID { expandedFolderIDs.insert(parentID) }
+                let importedSummary = "已按序导入目录（\(imported.count) 项素材）"
                 if imported.isEmpty && newFolders.isEmpty {
                     coordinator.showToast(library.lastError ?? "导入目录失败", icon: "exclamationmark.triangle", tone: .warning)
                 } else if plan.mode == .copy || imported.isEmpty {
-                    coordinator.showToast("已按序导入目录（\(imported.count) 项素材）", icon: "folder.badge.plus", tone: .success)
+                    coordinator.showToast(importedSummary, icon: "folder.badge.plus", tone: .success)
                 }
-                await LocalFileImportCoordinator.finish(plan, created: imported, coordinator: coordinator)
+                await LocalFileImportCoordinator.finish(
+                    plan,
+                    created: imported,
+                    coordinator: coordinator,
+                    importedSummary: importedSummary,
+                    successIcon: "folder.badge.plus"
+                )
             }
         }
         return true

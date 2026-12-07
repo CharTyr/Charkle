@@ -21,10 +21,16 @@ public enum LocalImportMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
-public struct LocalImportMoveReport: Sendable {
+public struct LocalImportMoveReport: Sendable, Equatable {
     public fileprivate(set) var moved = 0
     public fileprivate(set) var unverified = 0
     public fileprivate(set) var failed = 0
+
+    public init(moved: Int = 0, unverified: Int = 0, failed: Int = 0) {
+        self.moved = moved
+        self.unverified = unverified
+        self.failed = failed
+    }
 }
 
 public enum LocalImportTransfer {

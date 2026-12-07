@@ -226,20 +226,143 @@ struct LocalImportTransferTests {
         let nextCallback = try #require(notchView.range(of: "onAddToMoodboard:", range: externalDrop.upperBound..<notchView.endIndex))
         #expect(notchView[externalDrop.lowerBound..<nextCallback.lowerBound].contains("surface: .background"))
         #expect(notchView[externalDrop.lowerBound..<nextCallback.lowerBound].contains("plan.inputs"))
+        #expect(notchView[externalDrop.lowerBound..<nextCallback.lowerBound].contains("importedSummary:"))
 
         let notchController = try read("Sources/CharkleApp/Notch/NotchShelfController.swift")
         let appKitDrop = try #require(notchController.range(of: "private func handleAppKitDrop"))
         let promises = try #require(notchController.range(of: "// 2. File promises", range: appKitDrop.upperBound..<notchController.endIndex))
         #expect(notchController[appKitDrop.lowerBound..<promises.lowerBound].contains("surface: .background"))
         #expect(notchController[appKitDrop.lowerBound..<promises.lowerBound].contains("plan.inputs"))
+        #expect(notchController[appKitDrop.lowerBound..<promises.lowerBound].contains("importedSummary: message"))
 
         let app = try read("Sources/CharkleApp/CharkleAppEntry.swift")
         let collect = try #require(app.range(of: "public func collectClipboard()"))
         let nextMethod = try #require(app.range(of: "\n    public func ", range: collect.upperBound..<app.endIndex))
         #expect(app[collect.lowerBound..<nextMethod.lowerBound].contains("surface: .background"))
         #expect(app[collect.lowerBound..<nextMethod.lowerBound].contains("plan.inputs"))
+        #expect(app[collect.lowerBound..<nextMethod.lowerBound].contains("importedSummary: msg"))
         #expect(app.contains("Button(\"粘贴并移动\")"))
         #expect(app.contains("Button(\"粘贴并连接\")"))
+    }
+
+    @Test func formatsMoveAndLinkSummariesWithDestination() {
+        #expect(
+            LocalFileImportCoordinator.moveSummary(
+                LocalImportMoveReport(moved: 1),
+                importedSummary: "已收入「收件箱」(1 项)"
+            ) == "已收入「收件箱」(1 项)，原文件已移至系统废纸篓"
+        )
+        #expect(
+            LocalFileImportCoordinator.moveSummary(
+                LocalImportMoveReport(moved: 2),
+                importedSummary: nil
+            ) == "已导入素材，2 项原文件已移至系统废纸篓"
+        )
+        #expect(
+            LocalFileImportCoordinator.moveSummary(
+                LocalImportMoveReport(moved: 1, unverified: 1, failed: 2),
+                importedSummary: "已收入「灵感」(4 项)"
+            ) == "已收入「灵感」(4 项)；1 项原文件已移至系统废纸篓；1 项与导入内容不一致，已保留原文件；2 项无法移至系统废纸篓，已保留原文件"
+        )
+        #expect(
+            LocalFileImportCoordinator.moveSummary(
+                LocalImportMoveReport(moved: 0, unverified: 0, failed: 1),
+                importedSummary: "已收入「收件箱」(1 项)"
+            ) == "已收入「收件箱」(1 项)；1 项无法移至系统废纸篓，已保留原文件"
+        )
+        #expect(
+            LocalFileImportCoordinator.linkSummary(
+                linkedCount: 1,
+                copiedCount: 0,
+                importedSummary: "已收入「收件箱」(1 项)"
+            ) == "已收入「收件箱」(1 项)，已连接原文件"
+        )
+        #expect(
+            LocalFileImportCoordinator.linkSummary(
+                linkedCount: 2,
+                copiedCount: 1,
+                importedSummary: "已收入「参考图」(3 项)"
+            ) == "已收入「参考图」(3 项)（2 项已连接，1 项已复制）"
+        )
+        #expect(
+            LocalFileImportCoordinator.linkSummary(linkedCount: 2, copiedCount: 0)
+                == "已连接导入 2 项素材，原文件保留在原目录"
+        )
+    }
+
+    @Test @MainActor func finishPreservesDestinationAndAvoidsTrashIcon() async throws {
+        let suite = "charkle.local-import-finish-tests.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let coordinator = AppCoordinatorStore(defaults: defaults)
+
+        let directory = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = try makeFile(in: directory, named: "drop.png", contents: "pixel-data")
+        let hash = try LocalImportTransfer.sha256Hex(of: source)
+        let created = [AssetRecord(title: "drop", fileName: "drop.png", contentHash: hash)]
+
+        let movePlan = LocalFileImportCoordinator.Plan(
+            mode: .move,
+            inputs: [.fileURL(source)],
+            movableSources: [source],
+            linkableSources: []
+        )
+        let recorder = TrashRecorder()
+        let moveText = await LocalFileImportCoordinator.finish(
+            movePlan,
+            created: created,
+            coordinator: coordinator,
+            importedSummary: "已收入「收件箱」(1 项)",
+            trash: recorder.record
+        )
+        #expect(recorder.urls == [source])
+        #expect(moveText == "已收入「收件箱」(1 项)，原文件已移至系统废纸篓")
+        let successToast = try #require(coordinator.toasts.last)
+        #expect(successToast.message == moveText)
+        #expect(successToast.iconName == "arrow.down.circle.fill")
+        #expect(successToast.iconName != "trash")
+        #expect(successToast.tone == .success)
+
+        let failedText = await LocalFileImportCoordinator.finish(
+            movePlan,
+            created: created,
+            coordinator: coordinator,
+            importedSummary: "已收入「收件箱」(1 项)"
+        ) { _ in
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        #expect(failedText == "已收入「收件箱」(1 项)；1 项无法移至系统废纸篓，已保留原文件")
+        let warningToast = try #require(coordinator.toasts.last)
+        #expect(warningToast.message == failedText)
+        #expect(warningToast.iconName == "exclamationmark.triangle")
+        #expect(warningToast.tone == .warning)
+
+        let linkedCreated = [
+            AssetRecord(
+                title: "drop",
+                fileName: "drop.png",
+                contentHash: hash,
+                linkedOriginalPath: source.path
+            )
+        ]
+        let linkPlan = LocalFileImportCoordinator.Plan(
+            mode: .link,
+            inputs: [.linkedFileURL(source)],
+            movableSources: [],
+            linkableSources: [source]
+        )
+        let linkText = await LocalFileImportCoordinator.finish(
+            linkPlan,
+            created: linkedCreated,
+            coordinator: coordinator,
+            importedSummary: "已收入「收件箱」(1 项)"
+        )
+        #expect(linkText == "已收入「收件箱」(1 项)，已连接原文件")
+        let linkToast = try #require(coordinator.toasts.last)
+        #expect(linkToast.message == linkText)
+        #expect(linkToast.iconName == "link")
+        #expect(linkToast.tone == .success)
     }
 
     private func makeDirectory(in parent: URL = FileManager.default.temporaryDirectory, named name: String = UUID().uuidString) throws -> URL {

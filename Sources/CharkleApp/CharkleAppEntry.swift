@@ -816,8 +816,14 @@ public final class CharkleRuntime {
                 msg = "剪贴板已收入「\(destLabel)」(\(count) 项)"
                 icon = "doc.on.clipboard.fill"
             }
-            if let moveSummary = await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator) {
-                notchController?.flashConfirmation(moveSummary)
+            if let completionSummary = await LocalFileImportCoordinator.finish(
+                plan,
+                created: created,
+                coordinator: coordinator,
+                importedSummary: msg,
+                successIcon: icon
+            ) {
+                notchController?.flashConfirmation(completionSummary)
             } else {
                 coordinator.showToast(msg, icon: icon, tone: .success)
                 notchController?.flashConfirmation(msg)

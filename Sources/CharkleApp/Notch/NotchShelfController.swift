@@ -1577,13 +1577,6 @@ public final class NotchShelfController {
                     flashConfirmation(library.lastError ?? "未能收入内容或素材已存在")
                     return
                 }
-                let moveSummary = await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
-                if coordinator.pendingVersionStackPrompt?.source == .notchShelf {
-                    if let moveSummary { flashConfirmation(moveSummary) }
-                    expand(trigger: .statusBanner, pinOpen: true)
-                    panel?.makeKey()
-                    return
-                }
                 let count = created.count
                 let message: String
                 if hasSocialPost {
@@ -1595,7 +1588,19 @@ public final class NotchShelfController {
                 } else {
                     message = "已收入「\(destLabel)」(\(count) 项)"
                 }
-                flashConfirmation(moveSummary ?? message)
+                let completionSummary = await LocalFileImportCoordinator.finish(
+                    plan,
+                    created: created,
+                    coordinator: coordinator,
+                    importedSummary: message
+                )
+                if coordinator.pendingVersionStackPrompt?.source == .notchShelf {
+                    if let completionSummary { flashConfirmation(completionSummary) }
+                    expand(trigger: .statusBanner, pinOpen: true)
+                    panel?.makeKey()
+                    return
+                }
+                flashConfirmation(completionSummary ?? message)
             }
             return true
         }

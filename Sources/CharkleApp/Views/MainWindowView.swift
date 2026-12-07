@@ -4256,10 +4256,17 @@ public struct MainWindowView: View {
                                     coordinator.showToast("已导入 \(created.count) 项到收件箱，但加入情绪板失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
                                     return
                                 }
+                                let importedSummary = "已粘贴导入并加入情绪板 (\(created.count) 项)"
                                 if plan.mode == .copy {
-                                    coordinator.showToast("已粘贴导入并加入情绪板 (\(created.count) 项)", icon: "doc.on.clipboard", tone: .success)
+                                    coordinator.showToast(importedSummary, icon: "doc.on.clipboard", tone: .success)
                                 }
-                                await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
+                                await LocalFileImportCoordinator.finish(
+                                    plan,
+                                    created: created,
+                                    coordinator: coordinator,
+                                    importedSummary: importedSummary,
+                                    successIcon: "doc.on.clipboard"
+                                )
                             }
                         }
                     },
@@ -4281,10 +4288,16 @@ public struct MainWindowView: View {
                                 coordinator.showToast("已导入 \(created.count) 项到收件箱，但放置到画布失败：\(moodboards.lastError ?? "请稍后重试")", icon: "exclamationmark.triangle", tone: .warning)
                                 return
                             }
+                            let importedSummary = "已入收件箱并放置在画布 (\(created.count) 项)"
                             if plan.mode == .copy {
-                                coordinator.showToast("已入收件箱并放置在画布 (\(created.count) 项)", icon: "arrow.down.circle.fill", tone: .success)
+                                coordinator.showToast(importedSummary, icon: "arrow.down.circle.fill", tone: .success)
                             }
-                            await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
+                            await LocalFileImportCoordinator.finish(
+                                plan,
+                                created: created,
+                                coordinator: coordinator,
+                                importedSummary: importedSummary
+                            )
                         }
                     },
                     onDropLibraryAssetIDs: { ids, dropPoint in
@@ -5110,16 +5123,25 @@ public struct MainWindowView: View {
                     coordinator.showToast(library.lastError ?? "粘贴导入失败或素材已存在", icon: "exclamationmark.triangle", tone: .warning)
                     return
                 }
+                let destLabel = targetFolderID.flatMap { library.folder(byID: $0)?.name } ?? "收件箱"
+                let importedSummary = hasWebURL
+                    ? "已收藏网页书签至「\(destLabel)」(\(created.count) 项)"
+                    : "已粘贴导入「\(destLabel)」(\(created.count) 项)"
+                let successIcon = hasWebURL ? "safari" : "doc.on.clipboard"
                 if plan.mode == .copy {
                     coordinator.showToast(
-                        hasWebURL
-                            ? "已收藏网页书签 (\(created.count) 项)"
-                            : "已粘贴导入 \(created.count) 项素材",
-                        icon: hasWebURL ? "safari" : "doc.on.clipboard",
+                        importedSummary,
+                        icon: successIcon,
                         tone: .success
                     )
                 }
-                await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
+                await LocalFileImportCoordinator.finish(
+                    plan,
+                    created: created,
+                    coordinator: coordinator,
+                    importedSummary: importedSummary,
+                    successIcon: successIcon
+                )
             }
         }
     }
@@ -5346,10 +5368,17 @@ public struct MainWindowView: View {
             }
             await moodboards.reloadActiveBoardIfNeeded(id: boardID)
             await moodboards.refreshBoards()
+            let importedSummary = "已收入并上板 (\(created.count) 项)"
             if plan.mode == .copy {
-                coordinator.showToast("已收入并上板 (\(created.count) 项)", icon: "sparkles.rectangle.stack", tone: .success)
+                coordinator.showToast(importedSummary, icon: "sparkles.rectangle.stack", tone: .success)
             }
-            await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
+            await LocalFileImportCoordinator.finish(
+                plan,
+                created: created,
+                coordinator: coordinator,
+                importedSummary: importedSummary,
+                successIcon: "sparkles.rectangle.stack"
+            )
         }
     }
 
@@ -5498,14 +5527,21 @@ public struct MainWindowView: View {
                 coordinator.showToast("已导入 \(created.count) 项素材，但未能全部归入历史版本", icon: "exclamationmark.triangle", tone: .warning)
                 return
             }
+            let importedSummary = "已归入《\(targetAsset.title)》历史版本（共 \(siblings.count) 版）"
             if plan.mode == .copy {
                 coordinator.showToast(
-                    "已归入《\(targetAsset.title)》历史版本（共 \(siblings.count) 版）",
+                    importedSummary,
                     icon: "square.stack.3d.up.fill",
                     tone: .success
                 )
             }
-            await LocalFileImportCoordinator.finish(plan, created: created, coordinator: coordinator)
+            await LocalFileImportCoordinator.finish(
+                plan,
+                created: created,
+                coordinator: coordinator,
+                importedSummary: importedSummary,
+                successIcon: "square.stack.3d.up.fill"
+            )
         }
     }
 
