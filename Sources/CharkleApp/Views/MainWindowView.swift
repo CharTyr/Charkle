@@ -306,17 +306,20 @@ public struct MainWindowView: View {
                 )
                 .frame(width: sidebarTargetWidth, alignment: .leading)
                 .clipped()
+                .contentShape(Rectangle())
                 .background {
                     CharkleSidebarMaterialBackground()
                 }
                 .frame(minHeight: 0, maxHeight: .infinity)
                 .opacity(isSidebarVisible ? 1 : 0)
-                .allowsHitTesting(isSidebarVisible)
-                .disabled(!isSidebarVisible)
-                .accessibilityHidden(!isSidebarVisible)
                 .frame(width: isSidebarVisible ? sidebarTargetWidth : 0, alignment: .trailing)
                 .ignoresSafeArea(.container, edges: .top)
                 .clipped()
+                .contentShape(Rectangle())
+                .allowsHitTesting(isSidebarVisible)
+                .disabled(!isSidebarVisible)
+                .accessibilityHidden(!isSidebarVisible)
+                .zIndex(10)
                 .layoutPriority(1)
 
                 if isSidebarVisible {
@@ -340,6 +343,8 @@ public struct MainWindowView: View {
                     }
                     .ignoresSafeArea(.container, edges: .top)
                     .clipped()
+                    .contentShape(Rectangle())
+                    .zIndex(0)
                     .layoutPriority(0)
 
                 let showRightInspector = coordinator.isInspectorVisible
@@ -392,12 +397,14 @@ public struct MainWindowView: View {
                 .frame(width: effectiveInspectorWidth)
                 .frame(minHeight: 0, maxHeight: .infinity)
                 .opacity(showRightInspector ? 1 : 0)
-                .allowsHitTesting(showRightInspector)
-                .disabled(!showRightInspector)
-                .accessibilityHidden(!showRightInspector)
                 .frame(width: showRightInspector ? effectiveInspectorWidth : 0, alignment: .leading)
                 .ignoresSafeArea(.container, edges: .top)
                 .clipped()
+                .contentShape(Rectangle())
+                .allowsHitTesting(showRightInspector)
+                .disabled(!showRightInspector)
+                .accessibilityHidden(!showRightInspector)
+                .zIndex(10)
                 .layoutPriority(1)
             }
             .onGeometryChange(for: CGSize.self) { proxy in

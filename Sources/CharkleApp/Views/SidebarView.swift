@@ -410,6 +410,7 @@ public struct SidebarView: View {
             }
             .scrollIndicators(.hidden)
             .clipped()
+            .contentShape(Rectangle())
 
             CharkleHairlineDivider()
 
@@ -760,6 +761,7 @@ public struct SidebarView: View {
             }
             .scrollIndicators(.hidden)
             .clipped()
+            .contentShape(Rectangle())
 
             CharkleHairlineDivider()
 

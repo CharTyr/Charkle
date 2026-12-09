@@ -145,18 +145,15 @@ final class CanvasInputCatcherView: NSView {
         return targetFrame.contains(windowPoint)
     }
 
-    private func isPointInsideEmbeddedScrollView(_ windowPoint: NSPoint, in window: NSWindow) -> Bool {
+    internal func isPointInsideEmbeddedScrollView(_ windowPoint: NSPoint, in window: NSWindow) -> Bool {
         guard let hitView = window.contentView?.hitTest(windowPoint) else { return false }
         var cursor: NSView? = hitView
         while let cur = cursor {
             if cur === self { return false }
-            if let sv = cur as? NSScrollView, sv.documentView != nil {
-                // Allow embedded UI scroll views (e.g. compact bottom dock horizontal strip) to scroll natively
-                let svRect = sv.convert(sv.bounds, to: nil)
-                let selfRect = convert(bounds, to: nil)
-                if svRect.height < selfRect.height * 0.45 {
-                    return true
-                }
+            if let sv = cur as? NSScrollView, sv.documentView != nil, !self.isDescendant(of: sv) {
+                // Allow embedded or floating scroll views above the canvas (e.g. compact dock strip,
+                // active Note editor, or collapsed sidebar folder peek overlay) to handle input natively.
+                return true
             }
             cursor = cur.superview
         }
@@ -164,17 +161,19 @@ final class CanvasInputCatcherView: NSView {
     }
 
     private func isPointInsideCanvas(_ windowPoint: NSPoint) -> Bool {
+        guard !isHiddenOrHasHiddenAncestor, bounds.width > 0, bounds.height > 0 else { return false }
         let local = convert(windowPoint, from: nil)
         return bounds.contains(local)
     }
 
-    private func handleLocalEvent(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
-        guard !isSuspended else { return event }
+    internal func handleLocalEvent(_ event: NSEvent, in window: NSWindow) -> NSEvent? {
+        guard !isSuspended, !isHiddenOrHasHiddenAncestor else { return event }
         switch event.type {
         case .magnify:
             guard window.attachedSheet == nil && NSApp?.modalWindow == nil else { return event }
+            guard isPointInsideCanvas(event.locationInWindow),
+                  !isPointInsideEmbeddedScrollView(event.locationInWindow, in: window) else { return event }
             let locInView = convert(event.locationInWindow, from: nil)
-            guard bounds.contains(locInView) else { return event }
             let swiftUIPoint = CGPoint(x: locInView.x, y: bounds.height - locInView.y)
             if event.phase.contains(.ended) || event.phase.contains(.cancelled) {
                 onPanEnded?()
@@ -188,15 +187,18 @@ final class CanvasInputCatcherView: NSView {
 
         case .scrollWheel:
             guard window.attachedSheet == nil && NSApp?.modalWindow == nil else { return event }
-            let locInView = convert(event.locationInWindow, from: nil)
-            guard bounds.contains(locInView) else { return event }
-            // Let scroll wheel scroll inside an actively edited Sticky Note TextEditor or compact HUD strip
-            if !event.modifierFlags.contains(.option)
-                && !event.modifierFlags.contains(.command)
-                && (isPointInsideActiveTextView(event.locationInWindow, in: window)
-                    || isPointInsideEmbeddedScrollView(event.locationInWindow, in: window)) {
+            guard isPointInsideCanvas(event.locationInWindow) else { return event }
+            // Let scroll wheel scroll inside an actively edited Sticky Note TextEditor, compact HUD strip,
+            // or floating overlay scroll view (such as the collapsed sidebar folder peek panel).
+            if isPointInsideEmbeddedScrollView(event.locationInWindow, in: window) {
                 return event
             }
+            if !event.modifierFlags.contains(.option)
+                && !event.modifierFlags.contains(.command)
+                && isPointInsideActiveTextView(event.locationInWindow, in: window) {
+                return event
+            }
+            let locInView = convert(event.locationInWindow, from: nil)
             let swiftUIPoint = CGPoint(x: locInView.x, y: bounds.height - locInView.y)
             if event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command) {
                 // Ignore trailing trackpad momentum during wheel zoom so zoom halts crisply on finger lift
@@ -234,7 +236,9 @@ final class CanvasInputCatcherView: NSView {
         case .otherMouseDown:
             // Middle mouse button (buttonNumber == 2) pans from anywhere over the canvas
             guard window.attachedSheet == nil && NSApp?.modalWindow == nil else { return event }
-            guard event.buttonNumber == 2, isPointInsideCanvas(event.locationInWindow) else { return event }
+            guard event.buttonNumber == 2,
+                  isPointInsideCanvas(event.locationInWindow),
+                  !isPointInsideEmbeddedScrollView(event.locationInWindow, in: window) else { return event }
             isMiddleDragging = true
             lastWindowPoint = event.locationInWindow
             NSCursor.closedHand.set()
@@ -258,8 +262,9 @@ final class CanvasInputCatcherView: NSView {
 
         case .rightMouseDown:
             guard window.attachedSheet == nil && NSApp?.modalWindow == nil else { return event }
-            let locInView = convert(event.locationInWindow, from: nil)
-            if bounds.contains(locInView) {
+            if isPointInsideCanvas(event.locationInWindow),
+               !isPointInsideEmbeddedScrollView(event.locationInWindow, in: window) {
+                let locInView = convert(event.locationInWindow, from: nil)
                 let swiftUIPoint = CGPoint(x: locInView.x, y: bounds.height - locInView.y)
                 onRightClickAt?(swiftUIPoint)
             }
@@ -329,12 +334,15 @@ final class CanvasInputCatcherView: NSView {
 
         case .leftMouseDown:
             if event.modifierFlags.contains(.control), window.attachedSheet == nil, NSApp?.modalWindow == nil {
-                let locInView = convert(event.locationInWindow, from: nil)
-                if bounds.contains(locInView) {
+                if isPointInsideCanvas(event.locationInWindow),
+                   !isPointInsideEmbeddedScrollView(event.locationInWindow, in: window) {
+                    let locInView = convert(event.locationInWindow, from: nil)
                     onRightClickAt?(CGPoint(x: locInView.x, y: bounds.height - locInView.y))
                 }
             }
-            guard isSpaceHeld, isPointInsideCanvas(event.locationInWindow) else { return event }
+            guard isSpaceHeld,
+                  isPointInsideCanvas(event.locationInWindow),
+                  !isPointInsideEmbeddedScrollView(event.locationInWindow, in: window) else { return event }
             isSpaceLeftDragging = true
             didDragDuringSpace = true
             lastWindowPoint = event.locationInWindow

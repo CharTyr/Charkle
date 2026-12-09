@@ -1189,6 +1189,19 @@ public struct StageInteractiveBridge: NSViewRepresentable {
             teardown()
         }
 
+        internal func isPointInsideUnrelatedScrollView(_ windowPoint: NSPoint, in window: NSWindow) -> Bool {
+            guard let hitView = window.contentView?.hitTest(windowPoint) else { return false }
+            var cursor: NSView? = hitView
+            while let cur = cursor {
+                if cur === self { return false }
+                if let sv = cur as? NSScrollView, sv.documentView != nil, !self.isDescendant(of: sv) {
+                    return true
+                }
+                cursor = cur.superview
+            }
+            return false
+        }
+
         private func handleScrollWheel(_ event: NSEvent) -> NSEvent? {
             guard isWheelZoomEnabled,
                   let hostWindow = self.window,
@@ -1203,6 +1216,9 @@ public struct StageInteractiveBridge: NSViewRepresentable {
             }
             let localPoint = convert(event.locationInWindow, from: nil)
             guard bounds.contains(localPoint) else {
+                return event
+            }
+            if isPointInsideUnrelatedScrollView(event.locationInWindow, in: hostWindow) {
                 return event
             }
             let dy = event.scrollingDeltaY

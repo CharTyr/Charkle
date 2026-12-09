@@ -624,6 +624,7 @@ public struct QuickLookOverlayView: View {
                             CharkleWindowDragArea()
                         }
                         .opacity(showSecondaryControls ? 1 : 0)
+                        .zIndex(10)
                     } else {
                         // Minimal cinema reveal strip when controls are collapsed
                         HStack {
@@ -653,6 +654,7 @@ public struct QuickLookOverlayView: View {
                         .background {
                             CharkleWindowDragArea()
                         }
+                        .zIndex(10)
                     }
 
                     Spacer(minLength: 12)
@@ -722,6 +724,7 @@ public struct QuickLookOverlayView: View {
                         .padding(.horizontal, 24)
                         .padding(.bottom, 8)
                         .opacity(showSecondaryControls ? 1 : 0)
+                        .zIndex(10)
                     }
 
                     // Floating Liquid Glass Bottom HUD Controls
@@ -730,6 +733,7 @@ public struct QuickLookOverlayView: View {
                             .padding(.bottom, isCinemaMode ? 14 : 22)
                             .opacity(showSecondaryControls ? 1 : 0)
                             .scaleEffect(showSecondaryControls ? 1.0 : (reduceMotion ? 1.0 : 0.96), anchor: .bottom)
+                            .zIndex(10)
                     }
                 }
 
@@ -742,11 +746,14 @@ public struct QuickLookOverlayView: View {
                     }
                     .padding(.horizontal, 18)
                     .transition(.opacity)
+                    .zIndex(10)
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .ignoresSafeArea(.container, edges: .top)
             .clipped()
+            .contentShape(Rectangle())
+            .zIndex(0)
             .layoutPriority(0)
 
             if showsInspectorPane {
@@ -783,12 +790,14 @@ public struct QuickLookOverlayView: View {
             .frame(width: effectiveInspectorWidth)
             .frame(maxHeight: .infinity)
             .opacity(showsInspectorPane ? 1 : 0)
-            .allowsHitTesting(showsInspectorPane)
-            .disabled(!showsInspectorPane)
-            .accessibilityHidden(!showsInspectorPane)
             .frame(width: showsInspectorPane ? effectiveInspectorWidth : 0, alignment: .leading)
             .ignoresSafeArea(.container, edges: .top)
             .clipped()
+            .contentShape(Rectangle())
+            .allowsHitTesting(showsInspectorPane)
+            .disabled(!showsInspectorPane)
+            .accessibilityHidden(!showsInspectorPane)
+            .zIndex(10)
             .layoutPriority(1)
         }
         .onGeometryChange(for: CGFloat.self) { proxy in

@@ -327,6 +327,12 @@ public struct MoodboardCanvasView: View {
                     freeformInfiniteStage
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
+                        .contentShape(Rectangle())
+                        .onHover { hovering in
+                            if !hovering {
+                                hoverState.clearAll()
+                            }
+                        }
                         .allowsHitTesting(!isAnyLocalModalPresented)
 
                     if document.nodes.isEmpty && document.inkStrokes.isEmpty {
@@ -421,6 +427,7 @@ public struct MoodboardCanvasView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .clipped()
+                .contentShape(Rectangle())
             }
             .onAppear {
                 liveDocRef.update(document)
@@ -876,6 +883,7 @@ public struct MoodboardCanvasView: View {
         }
         .coordinateSpace(name: "charkle-freeform-stage")
         .clipped()
+        .contentShape(Rectangle())
     }
 }
 

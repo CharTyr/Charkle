@@ -289,6 +289,7 @@ public struct GalleryFilmstripView: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                         .clipped()
+                        .contentShape(Rectangle())
                         .background {
                             Color.clear
                                 .onGeometryChange(for: CGSize.self) { proxy in
