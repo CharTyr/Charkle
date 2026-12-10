@@ -54,6 +54,7 @@ Every rich asset type MUST render its native interactive viewer in **both** `Qui
 - **Folder Counts**: Always display `library.subtreeAssetCount(for: folder.id)` (not `folder.assetCount`) so parent folders show total nested asset counts matching the recursive folder view.
 - **Smart Tag Cap**: Render Top 10 most-used + up to 5 recent/frequent tags inline; hide remaining tags behind the searchable `"全部"` / `"查看全部 N 个标签"` popover (`allTagsPopoverContent`), while keeping any actively selected tag visible.
 - **Folder Insertion Slots**: Always keep a dedicated trailing root insertion slot after `ForEach(visibleFolderTree)` (even when the last top-level folder is expanded), and adjust same-parent downward drag indices (`if oldIndex < runningInsertIndex { adjustedIndex = runningInsertIndex - 1 }`) so drops land exactly on the highlighted blue insertion line.
+- **Scroll Viewport Hit-Test Clipping**: Both the collapsed rail and expanded sidebar `ScrollView`s MUST apply `.clipped().contentShape(Rectangle())` so scrolled rows never intercept pointer events over the top window-drag/search controls or the pinned bottom Settings button.
 
 ---
 
@@ -61,6 +62,7 @@ Every rich asset type MUST render its native interactive viewer in **both** `Qui
 
 - **Always preview original resolution**: Opening Quick Look MUST load the actual original image (`highResImage`) rather than stopping at the `grid520` / `preview1400` thumbnail (which looks blurry on long web screenshots and high-DPI illustrations).
 - **Long-strip scroll mode**: Automatically detect tall strip images (`isTallStripImage`: `pixelHeight >= 1600 && Double(pixelHeight) / Double(pixelWidth) >= 2.2`) and default into smooth vertical full-width scrolling (`isLongStripScrollMode`) with an explicit toggle back to fit-to-stage view, plus dynamic `maxZoomLimit` scaled up to `16x` for ultra-high-resolution artwork.
+- **Zoomed Stage Layering & Containment**: Keep the top bar (normal & collapsed cinema reveal strip), `VideoClipAnnotationPanel`, `floatingBottomHUD`, and stepping chevrons at `.zIndex(10)` above `mediaStage` so zoomed media never obscures or intercepts controls, and clip both the left preview stage (`zIndex(0)`) and right `InspectorView` (`zIndex(10)`) with `.clipped().contentShape(Rectangle())` before `.allowsHitTesting(showsInspectorPane)`.
 
 ---
 

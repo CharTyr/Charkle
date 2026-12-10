@@ -20,7 +20,7 @@
 | [macOS Native Design & Component Spec](../macos/native-design-system.md) | Canonical macOS 15–26/27 native shell, anti-slop geometry, `CharkleControls` primitives, AppKit bridges, SwiftPM UI selections, and 120fps zero-flicker motion contracts | Active |
 | [Directory Structure](./directory-structure.md) | `CharkleCanvas` and `CharkleApp` layout, resource bundling, component placement | Active |
 | [Component Guidelines](./component-guidelines.md) | SwiftUI composition, duotone SVG icons, macOS menu color swatches, Notch morphing clip contract, rich viewers | Active |
-| [AppKit Bridge Guidelines](./appkit-bridge-guidelines.md) | SwiftUI↔AppKit drag/drop rules, `nonisolated isFlipped`, multi-item drag, pasteboard caching, GPU zoom animations | Active |
+| [AppKit Bridge Guidelines](./appkit-bridge-guidelines.md) | SwiftUI↔AppKit drag/drop rules, `nonisolated isFlipped`, multi-item drag, pasteboard caching, GPU zoom animations, viewport hit-test clipping & floating ScrollView yielding | Active |
 | [State Management](./state-management.md) | `@Observable` domain stores, derived caches, `@ObservationIgnored` + `isolated deinit`, isolated canvas camera state | Active |
 | [Type Safety](./type-safety.md) | Swift 6 `@MainActor` isolation, typed drag envelopes (`CharkleDragIdentifiers`), exhaustive enums | Active |
 | [Quality Guidelines](./quality-guidelines.md) | Motion discipline, Reduce Motion, Light/Dark parity, idle CPU `< 1%`, verification gates | Active |
@@ -38,6 +38,7 @@ Before editing `Sources/CharkleApp/` or `Sources/CharkleCanvas/`:
 - [ ] For macOS `.contextMenu` color icons, render `NSImage` with `isTemplate = false` (`CharkleIconCache.shared.menuFolderIcon`).
 - [ ] Keep Notch Shelf content at its fixed final target width inside `.clipShape(shape)` with `animatableData` on both shell and rim paths.
 - [ ] In `InspectorView`, resolve image metadata synchronously via `library.resolvedImageMetadata(for:)` and keep `AssetThumbnailSurface` gated by `loadedAssetID == asset.id` so switching assets never flickers.
+- [ ] Never rely on `.clipped()` alone for hit-test containment on zoomed/panned stages or scrollable panes — always pair `.clipped().contentShape(Rectangle())` (before `.allowsHitTesting(isVisible)` on collapsible panes), keep explicit `.zIndex` layering (`centerWorkspace` `0`, `SidebarView` / `InspectorView` / Quick Look chrome `10`, resize dividers `20`), and yield AppKit local event monitors to unrelated overlay `NSScrollView`s (`!self.isDescendant(of: sv)`).
 
 ---
 

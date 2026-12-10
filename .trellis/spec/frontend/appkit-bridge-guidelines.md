@@ -106,3 +106,68 @@ ThumbnailCard(item)
   - Attach `HorizontalWheelScrollRedirector()` to horizontal thumbnail strips (`NotchShelfView`, `GalleryFilmstripView`) so standard vertical wheel scrolls horizontally without requiring `Shift` while preserving native trackpad horizontal gestures.
 - **Hover-to-play muted video & GIF preview (`HoverMediaPreview.swift`)**:
   - Enforce a `140ms` dwell debounce, single active preview, strict local-cache-only lookup (`ThumbnailImageLoader.resolveLocalCachedOriginalURL` -> `engine.cachedOriginalURL`, never triggering cloud downloads), `AVQueuePlayer.isMuted = true`, off-main-thread `CGImageSource` GIF frame decoding, and immediate teardown on live scroll, pointer down, Quick Look open, or exit.
+
+---
+
+## Scenario 7: Viewport Hit-Test Clipping, Explicit Pane Z-Order & Floating ScrollView Yielding
+
+### 1. Scope / Trigger
+- Trigger: Any macOS SwiftUI container that scales, translates, positions, or scrolls interactive subviews beyond its layout bounds (`MoodboardCanvasView` / `FreeformCameraViewport` / `FreeformSelectionHandlesLayer` / `FreeformMultiSelectionBoxOverlay` / `FreeformConnectorLabelsLayer`, `GalleryFilmstripView`, `QuickLookOverlayView`, `MainWindowView` 3-pane `HStack`, `SidebarView` `ScrollView`), plus AppKit `NSEvent.addLocalMonitorForEvents` bridges (`CanvasInputCatcherView` in `FreeformInputBridge.swift`, `StageInteractiveBridge.BridgeNSView` in `CanvasSupport.swift`).
+
+### 2. Why It Fails
+- **`.clipped()` and `.clipShape(...)` clip visuals ONLY on macOS SwiftUI** — they do **not** clip descendant hit-testing for `Button` clicks, `TapGesture` / `DragGesture`, `.contextMenu`, `.onHover`, or embedded AppKit `NSTextField` controls (such as `BoardGroupFrameView`'s title field).
+- In `MainWindowView`'s 3-pane `HStack`, `centerWorkspace` follows `SidebarView` at default `zIndex(0)`. When a user zooms into a Moodboard (or Gallery Filmstrip) and a transformed node, group `TextField`, resize/rotate handle, or connector label extends into `x < 0`, clicking sidebar buttons like **全部素材** or right-clicking sidebar blank space hits the visually clipped canvas node instead of the sidebar.
+- Placing `.contentShape(Rectangle())` **after** `.allowsHitTesting(isVisible)` on an animated collapsible drawer (`SidebarView` / `InspectorView`) allows hit-testing to remain active while the drawer animates closed.
+- In `QuickLookOverlayView`, placing the top bar before `mediaStage` in a `VStack` at equal `zIndex(0)` lets a zoomed image paint over and intercept clicks on the close button (`xmark`) and top controls.
+- In `CanvasInputCatcherView` / `StageInteractiveBridge`, gating local event monitors solely on `bounds.contains(localPoint)` (or restricting embedded scroll detection to `< 45%` of canvas height) steals scroll-wheel, magnify, middle-drag, and Space-drag events from tall floating overlay `NSScrollView`s mounted above the stage (such as `CollapsedSidebarFolderPeekOverlay`).
+
+### 3. Executable Contracts
+- **Hit-test containment**: Every clipped zoomed/panned/scrollable viewport container MUST pair `.clipped()` with `.contentShape(Rectangle())`:
+  - `MoodboardCanvasView`: `freeformInfiniteStage` (both inner return and root mount) and the outer overlay `ZStack`, plus `.onHover { if !$0 { hoverState.clearAll() } }` on `freeformInfiniteStage` to clear hover ports immediately when the pointer exits the canvas.
+  - `MainWindowView`: `SidebarView` inner frame + animated width slot, `centerWorkspace`, and `InspectorView` animated width slot.
+  - `SidebarView`: both collapsed and expanded `.scrollIndicators(.hidden)` `ScrollView`s.
+  - `GalleryFilmstripView`: zoomed `stageMediaContent` container `ZStack`.
+  - `QuickLookOverlayView`: left media stage `ZStack` and right `InspectorView` animated width slot.
+- **Modifier order on collapsible panes**: Always apply `.clipped().contentShape(Rectangle())` **before** `.allowsHitTesting(isVisible)` / `.disabled(!isVisible)`.
+- **Explicit z-index hierarchy**:
+  - `MainWindowView` 3-pane `HStack`: `centerWorkspace` = `0`, `SidebarView` & `InspectorView` = `10`, `sidebarResizeDivider` & `inspectorResizeDivider` = `20`, floating `CollapsedSidebarFolderPeekOverlay` = `145`.
+  - `QuickLookOverlayView`: left stage = `0`, right `InspectorView` = `10`, `quickLookInspectorResizeDivider` = `20`; inside the left stage, top title bar (normal & collapsed cinema reveal strip), `VideoClipAnnotationPanel`, `floatingBottomHUD`, and stepping chevrons = `10` above `mediaStage`.
+- **AppKit local event monitor overlay yielding**:
+  - `CanvasInputCatcherView` (`FreeformInputBridge.swift`) and `StageInteractiveBridge.BridgeNSView` (`CanvasSupport.swift`) MUST guard against `isHiddenOrHasHiddenAncestor` and empty `bounds`, and yield when `window.contentView?.hitTest(windowPoint)` walks up to an `NSScrollView` with `sv.documentView != nil && !self.isDescendant(of: sv)` (no arbitrary height-ratio threshold).
+
+### 4. Wrong vs Correct
+```swift
+// WRONG: .clipped() leaves zoomed canvas nodes & NSTextField intercepting SidebarView clicks/menus,
+// and .allowsHitTesting before .contentShape leaks hits during hide animations.
+HStack(spacing: 0) {
+    SidebarView(...)
+        .allowsHitTesting(isSidebarVisible)
+        .frame(width: isSidebarVisible ? sidebarWidth : 0)
+        .clipped()
+    centerWorkspace
+        .clipped()
+}
+
+// CORRECT: Clip hit-testing to viewport bounds before .allowsHitTesting and enforce explicit pane zIndex.
+HStack(spacing: 0) {
+    SidebarView(...)
+        .frame(width: isSidebarVisible ? sidebarWidth : 0)
+        .clipped()
+        .contentShape(Rectangle())
+        .allowsHitTesting(isSidebarVisible)
+        .zIndex(10)
+    sidebarResizeDivider.zIndex(20)
+    centerWorkspace
+        .clipped()
+        .contentShape(Rectangle())
+        .zIndex(0)
+}
+```
+
+### 5. Tests Required
+- `Tests/CharkleTests/MoodboardViewportHitTestRegressionTests.swift` (real `NSWindow` + `NSHostingView` event dispatch):
+  1. `moodboardCanvasClipsZoomedHitTestingEvenWithoutSidebarZIndex`: 400% zoomed node + group `TextField` cannot intercept adjacent sidebar button clicks, `hitTest`, or sidebar blank-area context menus, while inside-canvas node context menu still resolves.
+  2. `mainWindowSidebarNavigationNotHijackedByZoomedMoodboard`: real `MainWindowView` clicks on **全部素材** in both expanded and collapsed (`76pt`) sidebar navigate to `.allItems` with empty `moodboards.selectedCanvasNodeIDs`.
+  3. `freeformInputBridgeYieldsToFloatingScrollOverlay`: tall (`> 45%` height) floating `NSScrollView` receives scroll/mouse input instead of panning/zooming `CanvasInputCatcherView` or `StageInteractiveBridge`, uncovered canvas still pans, and hidden bridge ignores events.
+  4. `quickLookTopCloseButtonStaysAboveZoomedStage`: driving `StageInteractiveBridge.onWheelZoom?(4.0)` to 400% zoom still lets the top-trailing close button invoke `onClose`.
+  5. `galleryFilmstripClipsZoomedPreviewStageFromSidebar`: 400% zoomed `GalleryFilmstripView` never hijacks adjacent sidebar clicks or context menus.
