@@ -2826,7 +2826,7 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                 cachedPairs.append((asset.id, cached))
             }
         }
-        let md5Lookup = cachedPairs.isEmpty ? [:] : await Self.computeMD5DigestsOffActor(cachedPairs)
+        let digestLookup = cachedPairs.isEmpty ? [:] : await Self.computeOriginalDigestsOffActor(cachedPairs)
 
         let result: PermanentDeleteResult = try await database.transaction { store in
             let folders = try store.fetchFolders()
@@ -2858,39 +2858,65 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
                     continue
                 }
                 let mounted = asset.driveFileID?.hasPrefix("mounted-") == true
+                let resolvedMountedRemote: String?
                 if mounted, let remote = asset.driveFileID {
                     // Upgrade legacy inode-based `mounted-<ino>` IDs into stable mount-relative path IDs
-                    // so deletion succeeds even after rclone rotates NFS inodes.
-                    let resolvedRemote: String
+                    // so deletion succeeds even after rclone rotates NFS inodes, while carrying the deleted
+                    // content identity so a brand-new file placed at the same path is never mis-deleted.
                     if remote.hasPrefix(MountedVolumeTransport.pathIDPrefix) {
-                        resolvedRemote = remote
+                        resolvedMountedRemote = remote
                     } else {
                         let relDir = mountedRelativeFolderPath(asset.folderID)
-                        resolvedRemote = "\(MountedVolumeTransport.pathIDPrefix)\(rootPrefix)/\(relDir)/\(asset.fileName)"
+                        resolvedMountedRemote = "\(MountedVolumeTransport.pathIDPrefix)\(rootPrefix)/\(relDir)/\(asset.fileName)"
                     }
-                    try store.setState("local.delete.asset." + id.uuidString, resolvedRemote)
-                    try store.setState("deleted.drive." + resolvedRemote, true)
+                } else {
+                    resolvedMountedRemote = nil
+                }
+
+                // Record and apply `.deleteAsset` BEFORE writing authoritative verified MD5 and
+                // upgraded path tombstones so `SyncOperations.apply(.deleteAsset)` never clobbers them.
+                try store.record(.deleteAsset(id, driveID: mounted ? nil : asset.driveFileID))
+
+                let deleteMarker = DeletedDriveMarker(
+                    sha256: asset.contentHash,
+                    fileSizeBytes: asset.fileSizeBytes,
+                    deletedAt: Date()
+                )
+                if let resolvedRemote = resolvedMountedRemote, let remote = asset.driveFileID {
+                    let mountedTarget = LocalMountedDeleteTarget(
+                        remoteID: resolvedRemote,
+                        sha256: asset.contentHash,
+                        fileSizeBytes: asset.fileSizeBytes
+                    )
+                    try store.setState("local.delete.asset." + id.uuidString, mountedTarget)
+                    try store.setState("deleted.drive." + resolvedRemote, deleteMarker)
                     if resolvedRemote != remote {
-                        try store.setState("deleted.drive." + remote, true)
+                        try store.setState("deleted.drive." + remote, deleteMarker)
                     }
                 } else if let remote = asset.driveFileID, !remote.isEmpty {
-                    try store.setState("deleted.drive." + remote, true)
+                    try store.setState("deleted.drive." + remote, deleteMarker)
                 }
                 if !asset.contentHash.isEmpty {
-                    let md5 = md5Lookup[id]
+                    let verifiedMD5: String?
+                    if let digest = digestLookup[id],
+                       digest.sha256 == asset.contentHash,
+                       !digest.md5.isEmpty {
+                        verifiedMD5 = digest.md5
+                    } else {
+                        verifiedMD5 = nil
+                    }
                     let fp = DeletedAssetFingerprint(
                         assetID: id,
                         sha256: asset.contentHash,
-                        md5: md5,
+                        md5: verifiedMD5,
                         fileName: asset.fileName,
                         deletedAt: Date()
                     )
                     try store.setState("deleted.content." + asset.contentHash, fp)
-                    if let md5, !md5.isEmpty {
-                        try store.setState("deleted.md5." + md5, fp)
+                    if let verifiedMD5 {
+                        try store.setState("deleted.md5." + verifiedMD5, fp)
                     }
                 }
-                try store.record(.deleteAsset(id, driveID: mounted ? nil : asset.driveFileID))
                 deletedIDs.append(id)
             }
 
@@ -2968,13 +2994,18 @@ public final actor LiveCharkleEngine: CharkleEngineProtocol {
         try? data.write(to: url, options: .atomic)
     }
 
+    private struct OriginalDigest: Sendable {
+        let sha256: String
+        let md5: String
+    }
+
     @concurrent
-    private static func computeMD5DigestsOffActor(_ pairs: [(UUID, URL)]) async -> [UUID: String] {
-        var result: [UUID: String] = [:]
+    private static func computeOriginalDigestsOffActor(_ pairs: [(UUID, URL)]) async -> [UUID: OriginalDigest] {
+        var result: [UUID: OriginalDigest] = [:]
         result.reserveCapacity(pairs.count)
         for (id, url) in pairs {
             if let digest = try? MediaPipeline.digests(url) {
-                result[id] = digest.md5
+                result[id] = OriginalDigest(sha256: digest.sha256, md5: digest.md5)
             }
         }
         return result

@@ -2,7 +2,7 @@ import Foundation
 
 /// RFC 4918 WebDAV `DriveTransport` compatible with Jianguoyun (坚果云), Nextcloud,
 /// Synology NAS, Alist, OwnCloud, and standard Apache/Nginx/Caddy WebDAV servers.
-public final actor WebDAVTransport: DriveTransport {
+public final actor WebDAVTransport: DriveTransport, AtomicStagedReplaceTransport {
     public nonisolated let displayName = "WebDAV"
 
     private static let defaultSession: URLSession = makePooledSession()
@@ -302,6 +302,32 @@ public final actor WebDAVTransport: DriveTransport {
         )
     }
 
+    func replaceFileAtomically(
+        stagedFileID: String,
+        toParentID: String,
+        targetName: String
+    ) async throws -> RemoteDriveFile {
+        try DriveFiles.validateName(targetName)
+        let targetRel = joinRelative(parent: toParentID, name: targetName)
+        if targetRel != stagedFileID {
+            var req = makeRequest(for: url(forRelativePath: stagedFileID, isDirectory: false), method: "MOVE")
+            req.setValue(url(forRelativePath: targetRel, isDirectory: false).absoluteString, forHTTPHeaderField: "Destination")
+            req.setValue("T", forHTTPHeaderField: "Overwrite")
+            let (data, response) = try await dataWithRetry(for: req)
+            try validate(response, data: data, allowed: [200, 201, 204])
+        }
+        return RemoteDriveFile(
+            id: targetRel,
+            name: targetName,
+            mimeType: MediaPipeline.mimeType(fileName: targetName),
+            size: nil,
+            modifiedTime: Date(),
+            md5Checksum: nil,
+            parents: [toParentID],
+            trashed: false
+        )
+    }
+
     public func trashFile(fileID: String) async throws {
         let isCollection = knownFolderIDs.contains(fileID)
         let req = makeRequest(for: url(forRelativePath: fileID, isDirectory: isCollection), method: "DELETE")
@@ -567,7 +593,7 @@ public final actor WebDAVTransport: DriveTransport {
             // Skip self directory entry returned by PROPFIND Depth: 1
             if rel == selfRel || rel.isEmpty { continue }
             let name = (rel as NSString).lastPathComponent
-            if name == ".DS_Store" || name.hasPrefix(".charkle-write-") { continue }
+            if name == ".DS_Store" || DriveFiles.isReplacementArtifact(name) { continue }
 
             let mime: String
             if entry.isCollection {

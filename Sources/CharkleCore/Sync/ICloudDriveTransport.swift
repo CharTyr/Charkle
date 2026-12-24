@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 ///
 /// Uses `NSFileCoordinator` and automatically triggers + awaits `startDownloadingUbiquitousItem(at:)`
 /// whenever iCloud Drive has evicted a file to a `.icloud` placeholder stub.
-public final actor ICloudDriveTransport: DriveTransport {
+public final actor ICloudDriveTransport: DriveTransport, AtomicStagedReplaceTransport {
     public nonisolated let displayName: String = "iCloud Drive"
     public static let pathIDPrefix = "icloud-path:"
 
@@ -313,6 +313,53 @@ public final actor ICloudDriveTransport: DriveTransport {
         let target = folder.appending(path: name)
         if source.standardizedFileURL.path != target.standardizedFileURL.path {
             try await ensureUbiquitousFileDownloaded(at: source)
+            let isCaseOnlyRename = source.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path
+                && source.lastPathComponent.caseInsensitiveCompare(name) == .orderedSame
+            let coordinator = NSFileCoordinator(filePresenter: nil)
+            var coordError: NSError?
+            var opError: Error?
+            coordinator.coordinate(
+                writingItemAt: source,
+                options: .forMoving,
+                writingItemAt: target,
+                options: .forMoving,
+                error: &coordError
+            ) { src, dst in
+                do {
+                    if !isCaseOnlyRename {
+                        let dstStub = Self.evictedStubURL(for: dst)
+                        if FileManager.default.fileExists(atPath: dst.path)
+                            || (dstStub.map { FileManager.default.fileExists(atPath: $0.path) } ?? false) {
+                            throw DriveTransportError.fileAlreadyExists(name)
+                        }
+                    }
+                    try FileManager.default.moveItem(at: src, to: dst)
+                } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                    opError = DriveTransportError.fileAlreadyExists(name)
+                } catch let error as POSIXError where error.code == .EEXIST {
+                    opError = DriveTransportError.fileAlreadyExists(name)
+                } catch {
+                    opError = error
+                }
+            }
+            if let coordError { throw coordError }
+            if let opError { throw opError }
+        }
+        return try metadata(target, parentID: toParentID)
+    }
+
+    func replaceFileAtomically(
+        stagedFileID: String,
+        toParentID: String,
+        targetName: String
+    ) async throws -> RemoteDriveFile {
+        try verifyBaseDirectory()
+        let source = try locate(stagedFileID)
+        let folder = try locate(toParentID)
+        try DriveFiles.validateName(targetName)
+        let target = folder.appending(path: targetName)
+        if source.standardizedFileURL.path != target.standardizedFileURL.path {
+            try await ensureUbiquitousFileDownloaded(at: source)
             let coordinator = NSFileCoordinator(filePresenter: nil)
             var coordError: NSError?
             var opError: Error?
@@ -324,7 +371,7 @@ public final actor ICloudDriveTransport: DriveTransport {
                 error: &coordError
             ) { src, dst in
                 do {
-                    try DriveFiles.installStagedFile(src, at: dst)
+                    try DriveFiles.installStagedFile(src, at: dst, removeStaging: true)
                 } catch {
                     opError = error
                 }
@@ -332,6 +379,7 @@ public final actor ICloudDriveTransport: DriveTransport {
             if let coordError { throw coordError }
             if let opError { throw opError }
         }
+        locations.removeValue(forKey: stagedFileID)
         return try metadata(target, parentID: toParentID)
     }
 

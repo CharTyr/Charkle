@@ -1125,6 +1125,96 @@ public nonisolated struct MediaPipeline: Sendable {
         catch let error as CocoaError where error.code == .fileNoSuchFile { return }
     }
 
+    struct DigestedSnapshot: Sendable {
+        let url: URL
+        let sha256: String
+        let md5: String
+        let bytes: Int64
+
+        func cleanup() {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    /// Creates an isolated, immutable snapshot of `sourceURL` inside `stagingDirectory` and computes
+    /// `(sha256, md5, bytes)` over those exact snapshot bytes so later uploads cannot observe a
+    /// concurrent external edit (TOCTOU) between hashing and transfer.
+    static func createDigestedSnapshot(from sourceURL: URL, in stagingDirectory: URL) throws -> DigestedSnapshot {
+        let resolvedSource = sourceURL.resolvingSymlinksInPath()
+        // Always use a fixed short ASCII name (45 bytes) so arbitrarily long user filenames or
+        // extensions can never trigger `ENAMETOOLONG` (> 255 bytes on APFS) during staging.
+        let snapshotURL = stagingDirectory.appending(path: "\(UUID().uuidString).snapshot")
+
+        var st = stat()
+        let protectedFlags = UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND)
+        let canClone = resolvedSource.withUnsafeFileSystemRepresentation { src -> Bool in
+            guard let src, stat(src, &st) == 0 else { return false }
+            let isRegular = (st.st_mode & S_IFMT) == S_IFREG
+            let hasProtectedFlags = (st.st_flags & protectedFlags) != 0
+            return isRegular && !hasProtectedFlags
+        }
+        if canClone {
+            let cloneResult = resolvedSource.withUnsafeFileSystemRepresentation { src in
+                snapshotURL.withUnsafeFileSystemRepresentation { dst in
+                    guard let src, let dst else { return Int32(-1) }
+                    return clonefile(src, dst, 0)
+                }
+            }
+            if cloneResult == 0 {
+                do {
+                    let digest = try digests(snapshotURL)
+                    return DigestedSnapshot(
+                        url: snapshotURL,
+                        sha256: digest.sha256,
+                        md5: digest.md5,
+                        bytes: digest.bytes
+                    )
+                } catch {
+                    try? FileManager.default.removeItem(at: snapshotURL)
+                    throw error
+                }
+            }
+            try? FileManager.default.removeItem(at: snapshotURL)
+        }
+
+        do {
+            let reader = try FileHandle(forReadingFrom: resolvedSource)
+            defer { try? reader.close() }
+            guard FileManager.default.createFile(
+                atPath: snapshotURL.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            ) else {
+                throw CocoaError(.fileWriteUnknown, userInfo: [NSURLErrorKey: snapshotURL])
+            }
+            let writer = try FileHandle(forWritingTo: snapshotURL)
+            var writerClosed = false
+            defer {
+                if !writerClosed { try? writer.close() }
+            }
+            var sha = SHA256()
+            var md5 = Insecure.MD5()
+            var size: Int64 = 0
+            while let chunk = try reader.read(upToCount: 1_048_576), !chunk.isEmpty {
+                try writer.write(contentsOf: chunk)
+                sha.update(data: chunk)
+                md5.update(data: chunk)
+                size += Int64(chunk.count)
+            }
+            writerClosed = true
+            try writer.close()
+            return DigestedSnapshot(
+                url: snapshotURL,
+                sha256: hex(sha.finalize()),
+                md5: hex(md5.finalize()),
+                bytes: size
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: snapshotURL)
+            throw error
+        }
+    }
+
     static func digests(_ url: URL) throws -> (sha256: String, md5: String, bytes: Int64) {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }

@@ -58,9 +58,12 @@ nonisolated final class SQLiteConnection {
     private var statementCache: [String: OpaquePointer] = [:]
     private var statementOrder: [String] = []
 
-    init(path: String) throws {
+    init(path: String, readOnly: Bool = false) throws {
         var db: OpaquePointer?
-        let result = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+        let flags = readOnly
+            ? (SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX)
+            : (SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX)
+        let result = sqlite3_open_v2(path, &db, flags, nil)
         guard let db, result == SQLITE_OK else {
             if let db { sqlite3_close_v2(db) }
             throw LibraryDatabaseError("Could not open SQLite library (\(result)).")

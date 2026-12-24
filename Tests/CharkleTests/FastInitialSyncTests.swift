@@ -204,19 +204,22 @@ struct FastInitialSyncTests {
         let originalCountAtFirstMetadata = Mutex<Int?>(nil)
         let originalCountAtFirstThumbnailBatch = Mutex<Int?>(nil)
 
+        let ownAssetIDs = Set(createdIDsInChronologicalOrder)
+        let deviceBSync = await deviceB.driveSync
         let observer = NotificationCenter.default.addObserver(
             forName: CharkleSyncNotifications.didSyncProgressively,
-            object: nil,
+            object: deviceBSync,
             queue: nil
         ) { note in
             let kind = note.userInfo?[CharkleSyncNotifications.progressKindKey] as? String ?? ""
-            let thumbIDs = note.userInfo?[CharkleSyncNotifications.thumbnailAssetIDsKey] as? [UUID] ?? []
+            let thumbIDs = (note.userInfo?[CharkleSyncNotifications.thumbnailAssetIDsKey] as? [UUID] ?? [])
+                .filter { ownAssetIDs.contains($0) }
             progressiveKinds.withLock { $0.append(kind) }
             if kind == CharkleSyncNotifications.progressKindMetadata {
                 originalCountAtFirstMetadata.withLock {
                     if $0 == nil { $0 = spy.metrics.originalDownloadCount }
                 }
-            } else if kind == CharkleSyncNotifications.progressKindThumbnails {
+            } else if kind == CharkleSyncNotifications.progressKindThumbnails, !thumbIDs.isEmpty {
                 progressiveThumbnailBatches.withLock { $0.append(thumbIDs) }
                 originalCountAtFirstThumbnailBatch.withLock {
                     if $0 == nil { $0 = spy.metrics.originalDownloadCount }

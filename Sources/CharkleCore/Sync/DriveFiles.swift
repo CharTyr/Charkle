@@ -4,6 +4,17 @@ import Foundation
 import os
 import UniformTypeIdentifiers
 
+/// Internal capability implemented by path-based transports (`MountedVolumeTransport`,
+/// `ICloudDriveTransport`, `WebDAVTransport`) to atomically swap a verified staged replacement file
+/// onto its target path with zero disappearance window.
+protocol AtomicStagedReplaceTransport: DriveTransport {
+    func replaceFileAtomically(
+        stagedFileID: String,
+        toParentID: String,
+        targetName: String
+    ) async throws -> RemoteDriveFile
+}
+
 nonisolated enum DriveFiles {
     static let rootID = "root"
 
@@ -166,7 +177,7 @@ nonisolated enum DriveFiles {
         // iCloud may expose a hidden file as an evicted placeholder with another leading dot.
         guard name.hasPrefix(".") else { return false }
         let name = name.drop(while: { $0 == "." })
-        return ["charkle-write-", "charkle-backup-", "charkle-icloud-"].contains { name.hasPrefix($0) }
+        return ["charkle-write-", "charkle-backup-", "charkle-icloud-", "charkle-replace-"].contains { name.hasPrefix($0) }
     }
 
     static func writeFile(_ source: URL, to destination: URL, beforeInstall: () throws -> Void = {}) throws {

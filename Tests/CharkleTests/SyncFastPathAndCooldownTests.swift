@@ -204,8 +204,9 @@ struct SyncFastPathAndCooldownTests {
         let conflict = try #require(retry.contentConflicts.first)
         let copy = try #require(try await engine.database.asset(id: conflict.conflictID))
         let copyDriveID = try #require(copy.driveFileID)
+        let updatedPrimaryID = try #require(try await engine.database.asset(id: asset.id)?.driveFileID)
         #expect(try await drive.downloadData(fileID: copyDriveID) == remoteBytes)
-        #expect(try await drive.downloadData(fileID: binding) == localBytes)
+        #expect(try await drive.downloadData(fileID: updatedPrimaryID) == localBytes)
         #expect(try await drive.listFiles(inFolderID: inbox.id).count == 2)
     }
 

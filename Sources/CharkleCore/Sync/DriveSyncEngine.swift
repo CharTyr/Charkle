@@ -173,7 +173,7 @@ public final actor DriveSyncEngine {
     private func notifyProgressiveMetadata(hasBoards: Bool) {
         NotificationCenter.default.post(
             name: CharkleSyncNotifications.didSyncProgressively,
-            object: nil,
+            object: self,
             userInfo: [
                 CharkleSyncNotifications.progressKindKey: CharkleSyncNotifications.progressKindMetadata,
                 CharkleSyncNotifications.hasBoardsKey: hasBoards
@@ -185,7 +185,7 @@ public final actor DriveSyncEngine {
         guard !assetIDs.isEmpty else { return }
         NotificationCenter.default.post(
             name: CharkleSyncNotifications.didSyncProgressively,
-            object: nil,
+            object: self,
             userInfo: [
                 CharkleSyncNotifications.progressKindKey: CharkleSyncNotifications.progressKindThumbnails,
                 CharkleSyncNotifications.thumbnailAssetIDsKey: assetIDs
@@ -371,6 +371,7 @@ public final actor DriveSyncEngine {
                 layout: layout,
                 transport: transport,
                 config: config,
+                scope: scope,
                 pending: pending,
                 afterContentSeq: cursorSeq,
                 capturedConflicts: capturedConflicts,
@@ -400,8 +401,13 @@ public final actor DriveSyncEngine {
             }
 
             let unboundLinkedIDs: Set<UUID> = config.mode.isCloudBacked
-                ? (try await unboundCloudLinkedAssetIDs(for: transport))
+                ? (try await unboundCloudLinkedAssetIDs(
+                    for: transport,
+                    inventoryFiles: savedFiles,
+                    layoutRoot: layout.root
+                ))
                 : []
+            var unprojectedContentAssetIDs = Set<UUID>()
             if !pending.isEmpty || !unboundLinkedIDs.isEmpty {
                 revealProgressIfSilent()
                 let totalUploadWork = max(pending.count, unboundLinkedIDs.count)
@@ -414,6 +420,7 @@ public final actor DriveSyncEngine {
                     transport: transport,
                     scope: scope
                 )
+                unprojectedContentAssetIDs = uploadResult.unprojectedContentAssetIDs
                 var inventoryMutated = false
                 if !uploadResult.removedFiles.isEmpty {
                     for removedID in uploadResult.removedFiles {
@@ -466,6 +473,13 @@ public final actor DriveSyncEngine {
                     }
                     guard isSafeWithoutPhysicalProjection else { break }
                 }
+                if case .asset(let delta) = row.1.change,
+                   delta.touchesContent,
+                   row.1.projectLocation != false,
+                   unprojectedContentAssetIDs.contains(delta.id) {
+                    // Never publish or acknowledge a content op whose physical bytes were not projected.
+                    break
+                }
                 publishable.append(row)
                 switch row.1.change {
                 case .board(let delta): changedBoards.insert(delta.id)
@@ -487,6 +501,124 @@ public final actor DriveSyncEngine {
                 pulled = try await pullOps(layout, from: transport, scope: scope, syncEmbeddings: config.syncEmbeddings)
                 report.downloadedOps += pulled.count
                 changedBoards.formUnion(pulled.boards)
+            }
+
+            // Only after `pushOps` durably publishes new `driveFileID` bindings, trash any superseded
+            // remote IDs left behind by ID-based `replaceOriginal` (and clear their durable trackers).
+            let pendingReplacePrefix = scope + ".pendingReplaceTrash."
+            let pendingReplaces: [(String, PendingReplacedRemoteCleanup)] = (try? await database.states(
+                withPrefix: pendingReplacePrefix,
+                as: PendingReplacedRemoteCleanup.self
+            )) ?? []
+            if !pendingReplaces.isEmpty {
+                let currentCursorSeq: Int64 = if options.deferOpPruning, let opCursorKey {
+                    (try? await database.state(opCursorKey, as: Int64.self)) ?? cursorSeq
+                } else {
+                    0
+                }
+                let remainingOps = options.deferOpPruning
+                    ? try await database.pendingOps(afterSeq: currentCursorSeq, as: SyncOperation.self, limit: 10_000)
+                    : try await database.pendingOps(as: SyncOperation.self, limit: 10_000)
+                let unpushedIdentityOrContentAssetIDs = Set(remainingOps.compactMap { row -> UUID? in
+                    if case .asset(let delta) = row.1.change,
+                       delta.touchesContent || delta.fields["driveFileID"] != nil {
+                        return delta.id
+                    }
+                    return nil
+                })
+                var clearedReplaceKeys: [String] = []
+                var trashedReplacedIDs: [String] = []
+                let isPathTransport = Self.isPathBasedTransport(transport)
+                for (stateKey, entry) in pendingReplaces {
+                    guard !unpushedIdentityOrContentAssetIDs.contains(entry.assetID),
+                          !unprojectedContentAssetIDs.contains(entry.assetID) else { continue }
+                    let boundLiveAsset = try await database.asset(driveID: entry.replacedRemoteID)
+                    guard boundLiveAsset == nil else {
+                        clearedReplaceKeys.append(stateKey)
+                        continue
+                    }
+                    guard Self.isRemoteIDCompatible(entry.replacedRemoteID, with: transport) else {
+                        clearedReplaceKeys.append(stateKey)
+                        continue
+                    }
+                    do {
+                        if isPathTransport {
+                            if let expectedSHA = entry.expectedSHA256, !expectedSHA.isEmpty {
+                                let trashedOrAbsent = try await Self.trashPathBoundRemoteFile(
+                                    remoteID: entry.replacedRemoteID,
+                                    expectedSHA256s: [expectedSHA],
+                                    transport: transport,
+                                    staging: media.staging
+                                )
+                                clearedReplaceKeys.append(stateKey)
+                                if trashedOrAbsent {
+                                    trashedReplacedIDs.append(entry.replacedRemoteID)
+                                }
+                            } else {
+                                // Without content identity on a path-based transport, never blindly delete by path.
+                                clearedReplaceKeys.append(stateKey)
+                            }
+                        } else {
+                            try await Self.trashIfPresentStatic(entry.replacedRemoteID, transport: transport)
+                            clearedReplaceKeys.append(stateKey)
+                            trashedReplacedIDs.append(entry.replacedRemoteID)
+                        }
+                    } catch {
+                        if Self.isFatalSyncError(error) { throw error }
+                    }
+                }
+                if !clearedReplaceKeys.isEmpty {
+                    let toClear = clearedReplaceKeys
+                    try? await database.transaction { store in
+                        for key in toClear {
+                            try store.setState(key, Optional<PendingReplacedRemoteCleanup>.none)
+                        }
+                    }
+                }
+                if !trashedReplacedIDs.isEmpty {
+                    for id in trashedReplacedIDs {
+                        savedFiles.removeValue(forKey: id)
+                    }
+                    state.files = savedFiles
+                    try await database.setState(scope + ".inventory", state)
+                }
+            }
+
+            // Enqueue projecting sync ops for any conflict copies captured during `reconcile` as well as
+            // any durable `pending.conflictOp.*` markers left by a prior interrupted/failed `pushOps`,
+            // strictly AFTER `pushOps` + deferred old-ID cleanup so `copy` never blocks `driveFileID` binds.
+            let persistedConflictOps: [(String, Bool)] = (try? await database.states(
+                withPrefix: "pending.conflictOp.",
+                as: Bool.self
+            )) ?? []
+            var conflictCopyIDs = Set(reconciled.conflicts.map(\.conflictID))
+            var orphanConflictOpKeys: [String] = []
+            for (key, active) in persistedConflictOps {
+                let rawID = String(key.dropFirst("pending.conflictOp.".count))
+                if active, let uuid = UUID(uuidString: rawID) {
+                    conflictCopyIDs.insert(uuid)
+                } else {
+                    orphanConflictOpKeys.append(key)
+                }
+            }
+            if !conflictCopyIDs.isEmpty || !orphanConflictOpKeys.isEmpty {
+                let idsToEnqueue = Array(conflictCopyIDs).sorted { $0.uuidString < $1.uuidString }
+                let keysToClean = orphanConflictOpKeys
+                try await database.transaction { store in
+                    for key in keysToClean {
+                        try store.setState(key, Optional<Bool>.none)
+                    }
+                    for copyID in idsToEnqueue {
+                        let stateKey = "pending.conflictOp." + copyID.uuidString
+                        guard let copy = try store.asset(id: copyID) else {
+                            try store.setState(stateKey, Optional<Bool>.none)
+                            continue
+                        }
+                        if (try store.state(stateKey, as: Bool.self)) == true {
+                            _ = try store.saveAssetLocally(copy, projectLocation: true)
+                        }
+                    }
+                }
             }
 
             updateProgress(phase: .merging, detail: "正在同步情绪板与缩略图…", progress: 0.88, forceBroadcast: true)
@@ -771,6 +903,9 @@ public final actor DriveSyncEngine {
                 }
             }
 
+            var unprojectedSecondaryContentAssetIDs = Set<UUID>()
+            let pendingSecondaryReplaceTrashKey = scope + ".pendingReplaceTrash"
+            var deferredSecondaryTrash: [PendingSecondaryReplacedRemoteCleanup] = (try? await database.state(pendingSecondaryReplaceTrashKey)) ?? []
             do {
                 updateProgress(phase: .uploading(completed: 0, total: allFolders.count), detail: "同步目录结构…", progress: 0.45, forceBroadcast: true)
                 for folder in allFolders {
@@ -795,15 +930,34 @@ public final actor DriveSyncEngine {
                     }
                     // Without a local original there is nothing to mirror. Skip this asset rather than
                     // failing the whole backend; the remote copy keeps its previous content.
-                    guard media.cachedOriginal(for: asset) != nil else { return false }
+                    guard media.cachedOriginal(for: asset) != nil else {
+                        if changedContent.contains(asset.id) {
+                            unprojectedSecondaryContentAssetIDs.insert(asset.id)
+                        }
+                        return false
+                    }
                     return remoteAssets[asset.id.uuidString]?.contentHash == nil || changedContent.contains(asset.id)
                 }
                 if !unmappedCached.isEmpty {
+                    let secondarySnapshotDir = media.staging.appending(
+                        path: "secondary-upload-\(UUID().uuidString)",
+                        directoryHint: .isDirectory
+                    )
+                    try FileManager.default.createDirectory(at: secondarySnapshotDir, withIntermediateDirectories: true)
+                    defer { try? FileManager.default.removeItem(at: secondarySnapshotDir) }
+
                     let total = unmappedCached.count
                     var uploadsSinceCheckpoint = 0
                     var takenNamesByParent: [String: Set<String>] = [:]
                     for (index, asset) in unmappedCached.enumerated() {
-                        guard let localURL = media.cachedOriginal(for: asset) else { continue }
+                        guard let localURL = media.cachedOriginal(for: asset) else {
+                            if changedContent.contains(asset.id) {
+                                unprojectedSecondaryContentAssetIDs.insert(asset.id)
+                            }
+                            continue
+                        }
+                        let snapshot = try MediaPipeline.createDigestedSnapshot(from: localURL, in: secondarySnapshotDir)
+                        defer { snapshot.cleanup() }
                         let targetParentID = asset.folderID.flatMap { remoteFolders[$0.uuidString] } ?? layout.inbox
                         let existingFiles: [RemoteDriveFile]
                         if let cached = parentListingCache[targetParentID] {
@@ -817,23 +971,42 @@ public final actor DriveSyncEngine {
 
                         let safeName = DriveFiles.sanitizedFileName(asset.fileName)
                         let shortID = String(asset.id.uuidString.lowercased().prefix(8))
-                        let hash = try MediaPipeline.digests(localURL)
                         // The file changed again after its content op. The next refresh records a newer op
                         // that a later sync mirrors; skipping keeps one asset from blocking the backend.
-                        if changedContent.contains(asset.id), hash.sha256 != asset.contentHash { continue }
+                        if changedContent.contains(asset.id), snapshot.sha256 != asset.contentHash {
+                            unprojectedSecondaryContentAssetIDs.insert(asset.id)
+                            continue
+                        }
                         let assetKey = asset.id.uuidString
                         if let binding = remoteAssets[assetKey] {
                             let remoteID = binding.id
-                            if binding.contentHash == hash.sha256 { continue }
+                            if binding.contentHash == snapshot.sha256 { continue }
                             if let remote = existingFiles.first(where: { $0.id == remoteID }) {
                                 let remoteHash = try await remoteFileHash(fileID: remoteID, transport: transport)
-                                if remoteHash == hash.sha256 {
-                                    remoteAssets[assetKey] = SecondaryAssetBinding(id: remoteID, contentHash: hash.sha256)
+                                if remoteHash == snapshot.sha256 {
+                                    remoteAssets[assetKey] = SecondaryAssetBinding(id: remoteID, contentHash: snapshot.sha256)
                                     continue
                                 }
                                 if remoteHash == binding.contentHash {
-                                    let uploaded = try await replaceOriginal(asset, at: localURL, replacing: remote, parent: targetParentID, transport: transport)
-                                    remoteAssets[assetKey] = SecondaryAssetBinding(id: uploaded.id, contentHash: hash.sha256)
+                                    let replaced = try await replaceOriginal(
+                                        asset,
+                                        snapshot: snapshot,
+                                        replacing: remote,
+                                        parent: targetParentID,
+                                        transport: transport,
+                                        expectedOldSHA256: binding.contentHash
+                                    )
+                                    let uploaded = replaced.uploaded
+                                    boundRemoteIDs.remove(remoteID)
+                                    boundRemoteIDs.insert(uploaded.id)
+                                    remoteAssets[assetKey] = SecondaryAssetBinding(id: uploaded.id, contentHash: snapshot.sha256)
+                                    if let deferredID = replaced.deferredTrashRemoteID,
+                                       !deferredSecondaryTrash.contains(where: { $0.remoteID == deferredID }) {
+                                        deferredSecondaryTrash.append(PendingSecondaryReplacedRemoteCleanup(
+                                            remoteID: deferredID,
+                                            expectedSHA256: replaced.deferredTrashExpectedSHA256 ?? binding.contentHash
+                                        ))
+                                    }
                                     parentListingCache[targetParentID] = nil
                                     takenNamesByParent[targetParentID] = nil
                                     continue
@@ -852,10 +1025,10 @@ public final actor DriveSyncEngine {
                             guard candidate.name.caseInsensitiveCompare(safeName) == .orderedSame
                                     || candidate.name.caseInsensitiveCompare(alternative) == .orderedSame else { continue }
                             if let md5 = candidate.md5Checksum {
-                                guard md5.caseInsensitiveCompare(hash.md5) == .orderedSame else { continue }
+                                guard md5.caseInsensitiveCompare(snapshot.md5) == .orderedSame else { continue }
                             } else {
-                                guard candidate.size == nil || candidate.size == hash.bytes,
-                                      try await remoteFileMatchesHash(fileID: candidate.id, expectedSHA256: hash.sha256, transport: transport) else { continue }
+                                guard candidate.size == nil || candidate.size == snapshot.bytes,
+                                      try await remoteFileMatchesHash(fileID: candidate.id, expectedSHA256: snapshot.sha256, transport: transport) else { continue }
                             }
                             match = candidate
                             break
@@ -876,16 +1049,30 @@ public final actor DriveSyncEngine {
                             startIndex: 0
                         )
 
-                        let uploaded = if let match {
-                            match
+                        let uploaded: RemoteDriveFile
+                        if let match {
+                            uploaded = match
                         } else {
-                            try await Self.uploadWithConflictRetry(
-                                localURL: localURL, preferredName: safeName, reservedName: uploadedName,
+                            let created = try await Self.uploadWithConflictRetry(
+                                localURL: snapshot.url, preferredName: safeName, reservedName: uploadedName,
                                 shortID: shortID, mimeType: asset.mimeType, parentID: targetParentID,
                                 initialTaken: takenNames, transport: transport
                             )
+                            do {
+                                try Self.verifyUploadedChecksum(
+                                    created,
+                                    expectedMD5: snapshot.md5,
+                                    fileName: asset.fileName
+                                )
+                            } catch {
+                                if Self.isRemoteIDCompatible(created.id, with: transport) {
+                                    try? await Self.trashIfPresentStatic(created.id, transport: transport)
+                                }
+                                throw error
+                            }
+                            uploaded = created
                         }
-                        remoteAssets[assetKey] = SecondaryAssetBinding(id: uploaded.id, contentHash: hash.sha256)
+                        remoteAssets[assetKey] = SecondaryAssetBinding(id: uploaded.id, contentHash: snapshot.sha256)
                         boundRemoteIDs.insert(uploaded.id)
                         if match == nil {
                             parentListingCache[targetParentID, default: []].append(uploaded)
@@ -896,6 +1083,9 @@ public final actor DriveSyncEngine {
                             uploadsSinceCheckpoint = 0
                             try await database.setState(remoteFoldersKey, remoteFolders)
                             try await database.setState(remoteAssetsKey, remoteAssets)
+                            if !deferredSecondaryTrash.isEmpty {
+                                try await database.setState(pendingSecondaryReplaceTrashKey, deferredSecondaryTrash)
+                            }
                         }
 
                         let frac = 0.50 + 0.25 * (Double(index + 1) / Double(max(1, total)))
@@ -909,11 +1099,17 @@ public final actor DriveSyncEngine {
             } catch {
                 try? await database.setState(remoteFoldersKey, remoteFolders)
                 try? await database.setState(remoteAssetsKey, remoteAssets)
+                if !deferredSecondaryTrash.isEmpty {
+                    try? await database.setState(pendingSecondaryReplaceTrashKey, deferredSecondaryTrash)
+                }
                 throw error
             }
 
             try await database.setState(remoteFoldersKey, remoteFolders)
             try await database.setState(remoteAssetsKey, remoteAssets)
+            if !deferredSecondaryTrash.isEmpty {
+                try await database.setState(pendingSecondaryReplaceTrashKey, deferredSecondaryTrash)
+            }
 
             // 4. Bootstrap full metadata snapshot for a newly initialized secondary target scope
             // so an empty library restoring from this replica preserves exact UUIDs, folders, tags, notes, clips, and boards.
@@ -928,8 +1124,17 @@ public final actor DriveSyncEngine {
             }
 
             // 4b. Push local metadata/board ops after this backend's cursor (excluding primary-only driveFileID bindings)
-            let pendingAfterCursor = pending
-            let secondaryOps = pendingAfterCursor.filter { row in
+            var publishableSecondaryPending: [(Int64, SyncOperation)] = []
+            for row in pending {
+                if case .asset(let delta) = row.1.change,
+                   delta.touchesContent,
+                   row.1.projectLocation != false,
+                   unprojectedSecondaryContentAssetIDs.contains(delta.id) {
+                    break
+                }
+                publishableSecondaryPending.append(row)
+            }
+            let secondaryOps = publishableSecondaryPending.filter { row in
                 switch row.1.change {
                 case .asset(let delta):
                     let isPrimaryBindingOnly = row.1.projectLocation == false
@@ -960,8 +1165,42 @@ public final actor DriveSyncEngine {
                 report.downloadedOps += pulled.count
                 changedBoards.formUnion(pulled.boards)
             }
-            if let lastSeq = pendingAfterCursor.last?.0, lastSeq > cursorSeq {
+            if let lastSeq = publishableSecondaryPending.last?.0, lastSeq > cursorSeq {
                 try await database.setState(opCursorKey, lastSeq)
+            }
+
+            // Trash superseded secondary remote IDs only after new bindings + bootstrap/ops are durably persisted.
+            if !deferredSecondaryTrash.isEmpty {
+                let isPathTransport = Self.isPathBasedTransport(transport)
+                let activeRemoteIDs = Set(remoteAssets.values.map(\.id))
+                var remainingSecondaryTrash: [PendingSecondaryReplacedRemoteCleanup] = []
+                for item in deferredSecondaryTrash {
+                    guard !activeRemoteIDs.contains(item.remoteID),
+                          Self.isRemoteIDWithinTargetRoot(item.remoteID, layoutRoot: layout.root, transport: transport) else {
+                        continue
+                    }
+                    do {
+                        if isPathTransport {
+                            if let expectedSHA = item.expectedSHA256, !expectedSHA.isEmpty {
+                                _ = try await Self.trashPathBoundRemoteFile(
+                                    remoteID: item.remoteID,
+                                    expectedSHA256s: [expectedSHA],
+                                    transport: transport,
+                                    staging: media.staging
+                                )
+                            }
+                        } else {
+                            try await Self.trashIfPresentStatic(item.remoteID, transport: transport)
+                        }
+                    } catch {
+                        if Self.isFatalSyncError(error) { throw error }
+                        remainingSecondaryTrash.append(item)
+                    }
+                }
+                try? await database.setState(
+                    pendingSecondaryReplaceTrashKey,
+                    remainingSecondaryTrash.isEmpty ? Optional<[PendingSecondaryReplacedRemoteCleanup]>.none : remainingSecondaryTrash
+                )
             }
 
             // 5. Mirror boards, thumbnails, and search embeddings
@@ -1181,6 +1420,17 @@ public final actor DriveSyncEngine {
             : try await database.pendingOps(as: SyncOperation.self, limit: 1)
         guard pending.isEmpty else { return nil }
 
+        let pendingConflictOps: [(String, Bool)] = (try? await database.states(
+            withPrefix: "pending.conflictOp.",
+            as: Bool.self
+        )) ?? []
+        guard !pendingConflictOps.contains(where: \.1) else { return nil }
+        let pendingReplaceTrashes: [(String, PendingReplacedRemoteCleanup)] = (try? await database.states(
+            withPrefix: cached.scope + ".pendingReplaceTrash.",
+            as: PendingReplacedRemoteCleanup.self
+        )) ?? []
+        guard pendingReplaceTrashes.isEmpty else { return nil }
+
         let dirtyBoards: [String: String] = (try? await database.projection("boards")) ?? [:]
         guard dirtyBoards.isEmpty else { return nil }
         if config.syncThumbnails {
@@ -1192,7 +1442,12 @@ public final actor DriveSyncEngine {
             guard dirtyEmbeddings.isEmpty else { return nil }
         }
         guard !(try await hasMissingPinnedOriginals()) else { return nil }
-        if config.mode.isCloudBacked, !(try await unboundCloudLinkedAssetIDs(for: transport).isEmpty) {
+        if config.mode.isCloudBacked,
+           !(try await unboundCloudLinkedAssetIDs(
+               for: transport,
+               inventoryFiles: previous.files,
+               layoutRoot: cached.layout.root
+           ).isEmpty) {
             return nil
         }
 
@@ -1588,6 +1843,13 @@ public final actor DriveSyncEngine {
                     let updatedCursors = cursors
                     let updatedAssetIDs = Set(batch.compactMap { Self.contentAssetID(for: $0.line.operation) })
                     try await database.transaction { store in
+                        var beforeContentHashes: [UUID: String] = [:]
+                        beforeContentHashes.reserveCapacity(updatedAssetIDs.count)
+                        for id in updatedAssetIDs {
+                            if let before = try store.asset(id: id) {
+                                beforeContentHashes[id] = before.contentHash
+                            }
+                        }
                         let protectedIDs = updatedAssetIDs.isEmpty
                             ? [] : try store.pendingContentAssetIDs().intersection(updatedAssetIDs)
                         let localContent = try protectedIDs.compactMap { try store.asset(id: $0) }
@@ -1615,6 +1877,14 @@ public final actor DriveSyncEngine {
                                 current.richMetadata = Self.mergeRefreshedRichMetadata(incoming: technical, into: current.richMetadata)
                             }
                             _ = try store.saveAssetLocally(current)
+                        }
+                        for id in updatedAssetIDs where !protectedIDs.contains(id) {
+                            guard let beforeHash = beforeContentHashes[id],
+                                  let after = try store.asset(id: id),
+                                  !after.isTrashed,
+                                  !after.contentHash.isEmpty,
+                                  after.contentHash != beforeHash else { continue }
+                            try store.setState("stale.media." + id.uuidString, after.contentHash)
                         }
                         try store.setState(scope + ".deviceCursors", updatedCursors)
                     }
@@ -2796,11 +3066,24 @@ extension DriveSyncEngine {
         let isConflict: Bool
     }
 
+    private struct ContentVerifiedTrashCandidate: Sendable {
+        let file: RemoteDriveFile
+        let expectedSHA256: String
+        let expectedMD5: String?
+    }
+
     private enum RemoteDownloadOutcome: Sendable {
         case prepared(PreparedRemoteAsset)
         case skipped(fileName: String)
         case deferred(fileID: String, fileName: String)
-        case deletedLocally(fileID: String, fileName: String)
+        case deletedLocally(file: RemoteDriveFile, sha256: String, md5: String)
+    }
+
+    private struct PendingPathDeleteTarget: Sendable {
+        let remoteID: String
+        let assetID: UUID
+        let localStateKey: String?
+        let explicitSHA256: String?
     }
 
     private func reconcile(
@@ -2808,6 +3091,7 @@ extension DriveSyncEngine {
         layout: Layout,
         transport: any DriveTransport,
         config: DriveSyncConfig,
+        scope: String,
         pending: [(Int64, SyncOperation)],
         afterContentSeq: Int64,
         capturedConflicts: [String: RemoteDriveFile],
@@ -2818,10 +3102,12 @@ extension DriveSyncEngine {
         removedFileIDs: Set<String>, conflicts: [SyncContentConflict]
     ) {
         let isMountedTransport = transport is MountedVolumeTransport
+        let isPathTransport = Self.isPathBasedTransport(transport)
         var pendingMoves = Set<UUID>()
         let pendingContent = try await database.pendingContentAssetIDs(afterSeq: afterContentSeq)
         var pendingFolders = Set<UUID>()
         var pendingDeletedDriveIDs = Set<String>()
+        var pendingDeletedPathTargets: [String: [PendingPathDeleteTarget]] = [:]
         var pendingDeletedFolderDriveIDs = Set<String>()
         for (_, op) in pending {
             switch op.change {
@@ -2830,12 +3116,29 @@ extension DriveSyncEngine {
             case .folder(let folder) where op.projectLocation != false:
                 pendingFolders.insert(folder.id)
             case .deleteAsset(let id, let driveID):
-                if let driveID, !driveID.isEmpty {
+                if isPathTransport {
+                    if let driveID, !driveID.isEmpty, Self.isRemoteIDCompatible(driveID, with: transport) {
+                        pendingDeletedPathTargets[driveID, default: []].append(
+                            PendingPathDeleteTarget(remoteID: driveID, assetID: id, localStateKey: nil, explicitSHA256: nil)
+                        )
+                    } else if let driveID, !driveID.isEmpty {
+                        pendingDeletedDriveIDs.insert(driveID)
+                    }
+                    if isMountedTransport {
+                        let stateKey = "local.delete.asset." + id.uuidString
+                        if let target = try? await database.state(stateKey, as: LocalMountedDeleteTarget.self) {
+                            pendingDeletedPathTargets[target.remoteID, default: []].append(
+                                PendingPathDeleteTarget(
+                                    remoteID: target.remoteID,
+                                    assetID: id,
+                                    localStateKey: stateKey,
+                                    explicitSHA256: target.sha256
+                                )
+                            )
+                        }
+                    }
+                } else if let driveID, !driveID.isEmpty {
                     pendingDeletedDriveIDs.insert(driveID)
-                }
-                if isMountedTransport,
-                   let local = try? await database.state("local.delete.asset." + id.uuidString, as: String.self) {
-                    pendingDeletedDriveIDs.insert(local)
                 }
             case .deleteFolder(let id, let driveID):
                 if let driveID, !driveID.isEmpty {
@@ -2851,7 +3154,7 @@ extension DriveSyncEngine {
 
         // Clear stale path-based deletion markers when actively syncing MountedVolume / iCloud Drive / WebDAV
         // and the item is confirmed absent from the active remote root (and not pending deletion).
-        if Self.isPathBasedTransport(transport) {
+        if isPathTransport {
             let activeFileIDs = Set(update.current.files.keys)
             let deletedPrefix: String
             let deletedFolderPrefix: String
@@ -2881,13 +3184,16 @@ extension DriveSyncEngine {
                 }
                 return false
             }
-            let deletedMarkers: [(String, Bool)] = (try? await database.states(withPrefix: deletedPrefix, as: Bool.self)) ?? []
+            let deletedMarkers: [(String, DeletedDriveMarker)] = (try? await database.states(withPrefix: deletedPrefix, as: DeletedDriveMarker.self)) ?? []
             let deletedFolderMarkers: [(String, Bool)] = (try? await database.states(withPrefix: deletedFolderPrefix, as: Bool.self)) ?? []
             var markersToClear: [String] = []
-            for (key, _) in deletedMarkers {
+            for (key, marker) in deletedMarkers {
                 let remoteID = String(key.dropFirst("deleted.drive.".count))
                 guard belongsToCurrentPathRoot(remoteID) else { continue }
-                if !activeFileIDs.contains(remoteID), !pendingDeletedDriveIDs.contains(remoteID) {
+                if !marker.isActive
+                    || (!activeFileIDs.contains(remoteID)
+                        && !pendingDeletedDriveIDs.contains(remoteID)
+                        && pendingDeletedPathTargets[remoteID] == nil) {
                     markersToClear.append(key)
                 }
             }
@@ -2898,11 +3204,23 @@ extension DriveSyncEngine {
                     markersToClear.append(key)
                 }
             }
+            if isMountedTransport {
+                let localDeleteEntries: [(String, LocalMountedDeleteTarget)] = (try? await database.states(
+                    withPrefix: "local.delete.asset.",
+                    as: LocalMountedDeleteTarget.self
+                )) ?? []
+                let pendingKeys = Set(pendingDeletedPathTargets.values.flatMap { $0.compactMap(\.localStateKey) })
+                for (key, target) in localDeleteEntries {
+                    if !activeFileIDs.contains(target.remoteID), !pendingKeys.contains(key) {
+                        markersToClear.append(key)
+                    }
+                }
+            }
             if !markersToClear.isEmpty {
                 let toClear = markersToClear
                 try? await database.transaction { store in
                     for key in toClear {
-                        try store.setState(key, Optional<Bool>.none)
+                        try store.setState(key, Optional<DeletedDriveMarker>.none)
                     }
                 }
             }
@@ -3017,14 +3335,33 @@ extension DriveSyncEngine {
         var conflicts: [SyncContentConflict] = []
         var conflictDownloadIDs = Set<String>()
 
-        // Preload bindings, assets, and deletion/hidden marker prefixes in 4 bulk reads
+        // Preload bindings, assets, and deletion/hidden marker prefixes in bulk reads
         // instead of issuing O(N) individual SQLite queries during fresh-install reconciliation.
         let bindings = try await database.assetDriveBindings()
         var linked = Dictionary(uniqueKeysWithValues: bindings)
+        let staleMediaEntries: [(String, String)] = (try? await database.states(withPrefix: "stale.media.", as: String.self)) ?? []
+        var staleMediaByAssetID: [UUID: String] = [:]
+        staleMediaByAssetID.reserveCapacity(staleMediaEntries.count)
+        for (key, hash) in staleMediaEntries {
+            if let assetID = UUID(uuidString: String(key.dropFirst("stale.media.".count))) {
+                staleMediaByAssetID[assetID] = hash
+            }
+        }
+        let pendingReplaceEntries: [(String, PendingReplacedRemoteCleanup)] = (try? await database.states(
+            withPrefix: scope + ".pendingReplaceTrash.",
+            as: PendingReplacedRemoteCleanup.self
+        )) ?? []
+        var pendingReplaceByRemoteID: [String: (storageKey: String, entry: PendingReplacedRemoteCleanup)] = [:]
+        pendingReplaceByRemoteID.reserveCapacity(pendingReplaceEntries.count)
+        for (key, entry) in pendingReplaceEntries {
+            pendingReplaceByRemoteID[entry.replacedRemoteID] = (key, entry)
+        }
         let visible = update.current.files.values.filter { file in
             guard !file.isFolder else { return false }
+            guard !DriveFiles.isReplacementArtifact(file.name) else { return false }
             if update.current.deferredFileIDs?.contains(file.id) == true || update.previous[file.id] != file { return true }
             guard let id = linked[file.id] else { return true }
+            if staleMediaByAssetID[id] != nil { return true }
             return media.thumbnailURL(for: id, tier: .grid520) == nil
         }.sorted { $0.id < $1.id }
 
@@ -3034,16 +3371,26 @@ extension DriveSyncEngine {
         assetsByID.reserveCapacity(fetchedLocalAssets.count)
         for asset in fetchedLocalAssets { assetsByID[asset.id] = asset }
 
-        let deletedDriveEntries: [(String, Bool)] = (try? await database.states(withPrefix: "deleted.drive.", as: Bool.self)) ?? []
-        var deletedDriveIDs = Set<String>()
-        for (key, value) in deletedDriveEntries where value {
-            deletedDriveIDs.insert(String(key.dropFirst("deleted.drive.".count)))
+        let deletedDriveEntries: [(String, DeletedDriveMarker)] = (try? await database.states(withPrefix: "deleted.drive.", as: DeletedDriveMarker.self)) ?? []
+        var deletedDriveMarkers: [String: (storageKey: String, marker: DeletedDriveMarker)] = [:]
+        deletedDriveMarkers.reserveCapacity(deletedDriveEntries.count)
+        for (key, marker) in deletedDriveEntries where marker.isActive {
+            deletedDriveMarkers[String(key.dropFirst("deleted.drive.".count))] = (key, marker)
         }
+        let deletedContentEntries: [(String, DeletedAssetFingerprint)] = (try? await database.states(withPrefix: "deleted.content.", as: DeletedAssetFingerprint.self)) ?? []
+        let deletedHashesByAssetID: [UUID: Set<String>] = Dictionary(
+            grouping: deletedContentEntries.map(\.1),
+            by: \.assetID
+        ).mapValues { Set($0.map(\.sha256).filter { !$0.isEmpty }) }
         let deletedMD5Entries: [(String, DeletedAssetFingerprint)] = (try? await database.states(withPrefix: "deleted.md5.", as: DeletedAssetFingerprint.self)) ?? []
-        var deletedMD5s: [String: DeletedAssetFingerprint] = [:]
+        var deletedMD5s: [String: (storageKey: String, fingerprint: DeletedAssetFingerprint)] = [:]
         deletedMD5s.reserveCapacity(deletedMD5Entries.count)
         for (key, fp) in deletedMD5Entries {
-            deletedMD5s[String(key.dropFirst("deleted.md5.".count))] = fp
+            let normalizedKey = String(key.dropFirst("deleted.md5.".count)).lowercased()
+            guard !normalizedKey.isEmpty,
+                  !fp.sha256.isEmpty,
+                  fp.md5?.lowercased() == normalizedKey else { continue }
+            deletedMD5s[normalizedKey] = (key, fp)
         }
         let remoteHiddenEntries: [(String, Bool)] = (try? await database.states(withPrefix: "remote.hidden.", as: Bool.self)) ?? []
         var remoteHiddenIDs = Set<String>()
@@ -3068,20 +3415,141 @@ extension DriveSyncEngine {
         downloadJobs.reserveCapacity(visible.count)
         var locationUpdates: [PendingLocationUpdate] = []
         var thumbnailLinkJobs: [ThumbnailLinkFallbackJob] = []
-        var remoteTrashFromDeleted: [(fileID: String, persistDeletedMarker: Bool)] = []
+        var explicitRemoteTrashes: [String] = []
+        var contentVerifiedRemoteTrashes: [(candidate: ContentVerifiedTrashCandidate, clearStateKey: String?)] = []
+        var staleMediaKeysToClear: [String] = []
 
         for file in visible {
             try Task.checkCancellation()
+            let existing = linked[file.id].flatMap { assetsByID[$0] }
+            if let pendingReplace = pendingReplaceByRemoteID[file.id], existing == nil {
+                if isPathTransport {
+                    if let expectedSHA = pendingReplace.entry.expectedSHA256, !expectedSHA.isEmpty {
+                        let liveHash: String?
+                        do {
+                            liveHash = try await remoteFileHash(fileID: file.id, transport: transport)
+                        } catch DriveTransportError.fileNotFound {
+                            try? await database.setState(pendingReplace.storageKey, Optional<PendingReplacedRemoteCleanup>.none)
+                            removedFileIDs.insert(file.id)
+                            continue
+                        } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+                            try? await database.setState(pendingReplace.storageKey, Optional<PendingReplacedRemoteCleanup>.none)
+                            removedFileIDs.insert(file.id)
+                            continue
+                        } catch {
+                            if Self.isFatalSyncError(error) { throw error }
+                            deferredFileIDs.insert(file.id)
+                            continue
+                        }
+                        if liveHash == expectedSHA {
+                            // Old superseded path still holds the superseded bytes awaiting post-`pushOps` cleanup.
+                            continue
+                        }
+                    }
+                    // Path now holds a brand-new file C (or has no content identity): clear stale tracker
+                    // immediately so C is preserved and discovered cleanly instead of suppressed or deleted.
+                    pendingReplaceByRemoteID.removeValue(forKey: file.id)
+                    try? await database.setState(pendingReplace.storageKey, Optional<PendingReplacedRemoteCleanup>.none)
+                } else {
+                    // Superseded ID from an interrupted ID-based replaceOriginal awaiting `pushOps` before deferred trash.
+                    continue
+                }
+            }
             if pendingDeletedDriveIDs.contains(file.id) {
                 removedFileIDs.insert(file.id)
                 continue
             }
-            if deletedDriveIDs.contains(file.id) {
-                if Self.isRemoteIDCompatible(file.id, with: transport) {
-                    remoteTrashFromDeleted.append((file.id, false))
+            if isPathTransport, let pendingTargets = pendingDeletedPathTargets[file.id], existing == nil {
+                var expectedHashes = Set<String>()
+                for item in pendingTargets {
+                    if let sha = item.explicitSHA256, !sha.isEmpty {
+                        expectedHashes.insert(sha)
+                    }
+                    if let fallbackHashes = deletedHashesByAssetID[item.assetID] {
+                        expectedHashes.formUnion(fallbackHashes)
+                    }
                 }
-                removedFileIDs.insert(file.id)
-                continue
+                if let driveMarkerSHA = deletedDriveMarkers[file.id]?.marker.sha256, !driveMarkerSHA.isEmpty {
+                    expectedHashes.insert(driveMarkerSHA)
+                }
+                if !expectedHashes.isEmpty {
+                    let liveHash: String?
+                    do {
+                        liveHash = try await remoteFileHash(fileID: file.id, transport: transport)
+                    } catch DriveTransportError.fileNotFound {
+                        removedFileIDs.insert(file.id)
+                        continue
+                    } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+                        removedFileIDs.insert(file.id)
+                        continue
+                    } catch {
+                        if Self.isFatalSyncError(error) { throw error }
+                        deferredFileIDs.insert(file.id)
+                        continue
+                    }
+                    if let liveHash, expectedHashes.contains(liveHash) {
+                        removedFileIDs.insert(file.id)
+                        continue
+                    }
+                }
+                // Path now holds different content (or lacks content identity): clear stale pending path tombstones
+                // so the new file at this path is preserved and discovered cleanly instead of deleted.
+                let staleKeys = pendingTargets.compactMap(\.localStateKey) + ["deleted.drive." + file.id]
+                deletedDriveMarkers.removeValue(forKey: file.id)
+                try? await database.transaction { store in
+                    for key in staleKeys {
+                        try store.setState(key, Optional<DeletedDriveMarker>.none)
+                    }
+                }
+            }
+            if let driveEntry = deletedDriveMarkers[file.id], existing == nil {
+                if isPathTransport {
+                    if let expectedSHA256 = driveEntry.marker.sha256, !expectedSHA256.isEmpty {
+                        let matchesDeletedPathContent: Bool
+                        do {
+                            matchesDeletedPathContent = try await remoteFileMatchesHash(
+                                fileID: file.id,
+                                expectedSHA256: expectedSHA256,
+                                transport: transport
+                            )
+                        } catch DriveTransportError.fileNotFound {
+                            try? await database.setState(driveEntry.storageKey, Optional<DeletedDriveMarker>.none)
+                            removedFileIDs.insert(file.id)
+                            continue
+                        } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+                            try? await database.setState(driveEntry.storageKey, Optional<DeletedDriveMarker>.none)
+                            removedFileIDs.insert(file.id)
+                            continue
+                        } catch {
+                            if Self.isFatalSyncError(error) { throw error }
+                            deferredFileIDs.insert(file.id)
+                            continue
+                        }
+                        if matchesDeletedPathContent {
+                            if Self.isRemoteIDCompatible(file.id, with: transport) {
+                                contentVerifiedRemoteTrashes.append((
+                                    ContentVerifiedTrashCandidate(
+                                        file: file,
+                                        expectedSHA256: expectedSHA256,
+                                        expectedMD5: file.md5Checksum
+                                    ),
+                                    clearStateKey: driveEntry.storageKey
+                                ))
+                            }
+                            continue
+                        }
+                    }
+                    // Path holds new content or only had a legacy contentless boolean marker: clear the
+                    // path marker and let normal content reconciliation (`deleted.content.*`) decide safely.
+                    deletedDriveMarkers.removeValue(forKey: file.id)
+                    try? await database.setState(driveEntry.storageKey, Optional<DeletedDriveMarker>.none)
+                } else {
+                    if Self.isRemoteIDCompatible(file.id, with: transport) {
+                        explicitRemoteTrashes.append(file.id)
+                    }
+                    removedFileIDs.insert(file.id)
+                    continue
+                }
             }
             if Self.isLikelyIncompleteZeroByteMedia(file) {
                 deferredFileIDs.insert(file.id)
@@ -3089,11 +3557,11 @@ extension DriveSyncEngine {
             }
             let previous = update.previous[file.id]
             let folderID = file.parents.first.flatMap { folderIDs[$0] }
-            let existing = linked[file.id].flatMap { assetsByID[$0] }
-            // Keep the queued local original. A changed remote file becomes a separate version.
+            // Keep the queued local original. A changed remote file (including a peer-rotated remote ID
+            // where `previous == nil`) becomes a separate version if its SHA-256 differs.
             if let existing, pendingContent.contains(existing.id) {
                 if existing.mediaKind != .webBookmark,
-                   Self.contentChanged(before: previous, after: file, existing: existing),
+                   (previous == nil || Self.contentChanged(before: previous, after: file, existing: existing)),
                    capturedConflicts[file.id].map({ Self.contentChanged(before: $0, after: file) }) ?? true {
                     conflictDownloadIDs.insert(file.id)
                     downloadJobs.append(RemoteDownloadJob(file: file, folderID: existing.folderID, existing: existing, isConflict: true))
@@ -3101,15 +3569,100 @@ extension DriveSyncEngine {
                 continue
             }
             if existing == nil,
-               let md5 = file.md5Checksum, !md5.isEmpty,
-               let deleted = deletedMD5s[md5],
-               (try await database.assets(contentHash: deleted.sha256)).isEmpty {
-                remoteTrashFromDeleted.append((file.id, true))
-                removedFileIDs.insert(file.id)
-                continue
+               linked[file.id] == nil,
+               let rawMD5 = file.md5Checksum, !rawMD5.isEmpty {
+                let normalizedMD5 = rawMD5.lowercased()
+                if let entry = deletedMD5s[normalizedMD5] {
+                    let deleted = entry.fingerprint
+                    let activeContentFP = try await database.state(
+                        "deleted.content." + deleted.sha256,
+                        as: DeletedAssetFingerprint.self
+                    )
+                    if activeContentFP?.md5?.lowercased() == normalizedMD5,
+                       (try await database.assets(contentHash: deleted.sha256)).isEmpty,
+                       (try await database.asset(driveID: file.id)) == nil {
+                        // Verify the remote file's SHA-256 matches `deleted.sha256` before trashing an
+                        // unbound file via MD5 tombstone, preventing legacy poisoned `deleted.md5.*`
+                        // entries or MD5 collisions from deleting unrelated cloud files.
+                        let matchesDeletedContent: Bool
+                        do {
+                            matchesDeletedContent = try await remoteFileMatchesHash(
+                                fileID: file.id,
+                                expectedSHA256: deleted.sha256,
+                                transport: transport
+                            )
+                        } catch DriveTransportError.fileNotFound {
+                            removedFileIDs.insert(file.id)
+                            continue
+                        } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+                            removedFileIDs.insert(file.id)
+                            continue
+                        } catch {
+                            if Self.isFatalSyncError(error) { throw error }
+                            deferredFileIDs.insert(file.id)
+                            continue
+                        }
+                        if matchesDeletedContent {
+                            if Self.isRemoteIDCompatible(file.id, with: transport) {
+                                contentVerifiedRemoteTrashes.append((
+                                    ContentVerifiedTrashCandidate(
+                                        file: file,
+                                        expectedSHA256: deleted.sha256,
+                                        expectedMD5: normalizedMD5
+                                    ),
+                                    clearStateKey: nil
+                                ))
+                            }
+                            continue
+                        } else {
+                            // Self-heal mismatched legacy MD5 tombstone so it cannot match again.
+                            deletedMD5s.removeValue(forKey: normalizedMD5)
+                            try? await database.transaction { store in
+                                try store.setState(entry.storageKey, Optional<DeletedAssetFingerprint>.none)
+                                if let stored = try store.state(
+                                    "deleted.content." + deleted.sha256,
+                                    as: DeletedAssetFingerprint.self
+                                ), stored.md5?.lowercased() == normalizedMD5 {
+                                    let healed = DeletedAssetFingerprint(
+                                        assetID: stored.assetID,
+                                        sha256: stored.sha256,
+                                        md5: nil,
+                                        fileName: stored.fileName,
+                                        deletedAt: stored.deletedAt
+                                    )
+                                    try store.setState("deleted.content." + deleted.sha256, healed)
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let retry = update.current.deferredFileIDs?.contains(file.id) == true
-            let changedContent = retry || Self.contentChanged(before: previous, after: file, existing: existing)
+            let staleCachedOriginal: Bool = if let existing, previous == nil, !existing.isTrashed,
+                                               !existing.contentHash.isEmpty,
+                                               let stored = media.storedOriginal(for: existing) {
+                (try? MediaPipeline.digests(stored).sha256) != existing.contentHash
+            } else {
+                false
+            }
+            let hasFreshSyncedThumbnail = config.syncThumbnails
+                && existing.map {
+                    thumbnails[$0.id.uuidString.lowercased() + ".jpg"] != nil
+                        && media.thumbnailURL(for: $0.id, tier: .grid520) != nil
+                } == true
+            let staleRemoteMedia: Bool = if let existing, !existing.isTrashed,
+                                            !existing.contentHash.isEmpty,
+                                            staleMediaByAssetID[existing.id] == existing.contentHash {
+                !hasFreshSyncedThumbnail
+            } else {
+                false
+            }
+            if let existing, staleMediaByAssetID[existing.id] != nil,
+               existing.isTrashed || staleMediaByAssetID[existing.id] != existing.contentHash || hasFreshSyncedThumbnail {
+                staleMediaKeysToClear.append("stale.media." + existing.id.uuidString)
+            }
+            let changedContent = retry || staleCachedOriginal || staleRemoteMedia
+                || Self.contentChanged(before: previous, after: file, existing: existing)
             if let existing, !changedContent {
                 // Only enqueue a SQLite location update if a genuinely newer Drive-side rename/move
                 // or hidden-trash restoration occurred. On a fresh install (`previous == nil`), trust
@@ -3159,16 +3712,57 @@ extension DriveSyncEngine {
             downloadJobs.append(RemoteDownloadJob(file: file, folderID: folderID, existing: existing))
         }
 
-        if !remoteTrashFromDeleted.isEmpty {
+        if !staleMediaKeysToClear.isEmpty {
+            let toClear = staleMediaKeysToClear
+            try? await database.transaction { store in
+                for key in toClear {
+                    try store.setState(key, Optional<String>.none)
+                }
+            }
+        }
+
+        if !explicitRemoteTrashes.isEmpty {
             let trashConcurrency = Self.concurrencyLimit(for: transport, directDefault: 6)
-            let markerIDsToSave = try await Self.runBounded(items: remoteTrashFromDeleted, maxConcurrent: trashConcurrency) { item -> String? in
-                try await Self.trashIfPresentStatic(item.fileID, transport: transport)
-                return item.persistDeletedMarker ? item.fileID : nil
-            }.compactMap { $0 }
-            if !markerIDsToSave.isEmpty {
+            _ = try await Self.runBounded(items: explicitRemoteTrashes, maxConcurrent: trashConcurrency) { fileID -> String in
+                try await Self.trashIfPresentStatic(fileID, transport: transport)
+                return fileID
+            }
+        }
+        if !contentVerifiedRemoteTrashes.isEmpty {
+            let trashConcurrency = Self.concurrencyLimit(for: transport, directDefault: 6)
+            let staging = media.staging
+            let results = try await Self.runBounded(
+                items: contentVerifiedRemoteTrashes,
+                maxConcurrent: trashConcurrency
+            ) { item -> (fileID: String, trashed: Bool, clearStateKey: String?) in
+                let trashed = try await Self.trashContentVerifiedRemoteFile(
+                    item.candidate,
+                    transport: transport,
+                    staging: staging
+                )
+                return (item.candidate.file.id, trashed, item.clearStateKey)
+            }
+            var keysToClear: [String] = []
+            for res in results {
+                if res.trashed {
+                    removedFileIDs.insert(res.fileID)
+                    if let key = res.clearStateKey {
+                        keysToClear.append(key)
+                    }
+                } else {
+                    // Remote file changed concurrently after hash verification: keep it alive and defer
+                    // reconciliation instead of trashing or writing a permanent ID tombstone.
+                    deferredFileIDs.insert(res.fileID)
+                    if let key = res.clearStateKey {
+                        keysToClear.append(key)
+                    }
+                }
+            }
+            if !keysToClear.isEmpty {
+                let toClear = keysToClear
                 try? await database.transaction { store in
-                    for fileID in markerIDsToSave {
-                        try store.setState("deleted.drive." + fileID, true)
+                    for key in toClear {
+                        try store.setState(key, Optional<DeletedDriveMarker>.none)
                     }
                 }
             }
@@ -3343,15 +3937,31 @@ extension DriveSyncEngine {
                             detail: "延后处理：\(fileName)",
                             progress: ratio
                         )
-                    case .deletedLocally(let fileID, let fileName):
-                        try await Self.trashIfPresentStatic(fileID, transport: transport)
-                        try? await database.setState("deleted.drive." + fileID, true)
-                        removedFileIDs.insert(fileID)
-                        updateProgress(
-                            phase: .downloading(completed: completedDownloads, total: totalDownloads),
-                            detail: "同步删除：\(fileName)",
-                            progress: ratio
+                    case .deletedLocally(let file, let sha256, let md5):
+                        let trashed = try await Self.trashContentVerifiedRemoteFile(
+                            ContentVerifiedTrashCandidate(
+                                file: file,
+                                expectedSHA256: sha256,
+                                expectedMD5: md5
+                            ),
+                            transport: transport,
+                            staging: media.staging
                         )
+                        if trashed {
+                            removedFileIDs.insert(file.id)
+                            updateProgress(
+                                phase: .downloading(completed: completedDownloads, total: totalDownloads),
+                                detail: "同步删除：\(file.name)",
+                                progress: ratio
+                            )
+                        } else {
+                            deferredFileIDs.insert(file.id)
+                            updateProgress(
+                                phase: .downloading(completed: completedDownloads, total: totalDownloads),
+                                detail: "延后处理：\(file.name)",
+                                progress: ratio
+                            )
+                        }
                     }
                 }
             }
@@ -3492,19 +4102,26 @@ extension DriveSyncEngine {
                 }
             }
             if !job.isConflict, matching == nil,
+               (try await database.asset(driveID: file.id)) == nil,
                try await database.state("deleted.content." + hash.sha256, as: DeletedAssetFingerprint.self) != nil,
                (try await database.assets(contentHash: hash.sha256)).isEmpty {
                 try? FileManager.default.removeItem(at: folder)
-                return .deletedLocally(fileID: file.id, fileName: file.name)
+                return .deletedLocally(file: file, sha256: hash.sha256, md5: hash.md5)
             }
             var id = job.isConflict ? UUID() : (matching?.id ?? DriveFiles.stableUUID("asset:" + file.id))
-            if try await database.isTombstoned("asset", id: id) {
-                if matching == nil, Self.isPathBasedTransport(transport) {
+            if matching == nil, Self.isPathBasedTransport(transport) {
+                // On path-based transports (`MountedVolume`, `ICloudDrive`, `WebDAV`), a previously
+                // discovered asset keeps its original `stableUUID("asset:<oldPath>")` even after being
+                // renamed, moved, or deleted. When a brand-new unrelated file later occupies `<oldPath>`,
+                // allocate a fresh UUID instead of colliding with a tombstoned OR live relocated asset.
+                if try await database.isTombstoned("asset", id: id) {
                     id = UUID()
-                } else {
-                    try? FileManager.default.removeItem(at: folder)
-                    return .skipped(fileName: file.name)
+                } else if (try await database.asset(id: id)) != nil {
+                    id = UUID()
                 }
+            } else if try await database.isTombstoned("asset", id: id) {
+                try? FileManager.default.removeItem(at: folder)
+                return .skipped(fileName: file.name)
             }
 
             let mime = isGoogleDocument ? "application/pdf" : file.mimeType
@@ -3579,8 +4196,14 @@ extension DriveSyncEngine {
             var result: AssetRecord
             if let current = try store.asset(id: rendered.id) {
                 // Guard against two parallel identical-content remote files claiming the same local record,
-                // while still allowing legitimate re-binding from nil or an obsolete/old-transport driveFileID.
+                // or an unmatched discovery colliding with a live asset bound to a different remote path/ID.
                 if let matching, current.driveFileID != matching.driveFileID {
+                    return nil
+                }
+                if matching == nil,
+                   let currentDriveID = current.driveFileID,
+                   !currentDriveID.isEmpty,
+                   currentDriveID != rendered.driveFileID {
                     return nil
                 }
                 if matching?.driveFileID != nil,
@@ -3625,6 +4248,7 @@ extension DriveSyncEngine {
                 result.isLocalOriginalCached = true
             }
             let saved = try store.saveAssetLocally(result, projectLocation: false)
+            try store.setState("stale.media." + result.id.uuidString, Optional<String>.none)
             if result.isLocalOriginalCached { try store.touchOriginal(result.id) }
             if let print = analysis.featurePrintData {
                 let vector = AssetVector(featurePrint: print)
@@ -3648,7 +4272,11 @@ extension DriveSyncEngine {
                 _ = try media.installOriginal(prepared.temporaryURL, for: copy, moveSource: true)
                 copy.isLocalOriginalCached = true
                 copy.ocrText = copy.ocrText ?? prepared.analysis.ocrText
-                _ = try store.saveAssetLocally(copy, projectLocation: true)
+                // Persist `copy` durably in SQLite now for crash recovery, but defer recording its
+                // projecting `sync_op` until after this round's `uploadPhysical` + `pushOps` so it
+                // never blocks `bindUploadedAsset`'s `driveFileID` op behind `cutoff`.
+                try store.put(copy)
+                try store.setState("pending.conflictOp." + copy.id.uuidString, true)
                 try store.touchOriginal(copy.id)
                 if let print = prepared.analysis.featurePrintData {
                     let vector = AssetVector(featurePrint: print)
@@ -3686,12 +4314,22 @@ extension DriveSyncEngine {
         LibraryDatabaseError("待同步的原文件不可用或内容已变化。恢复原文件后请重试同步。")
     }
 
-    private func unboundCloudLinkedAssetIDs(for transport: any DriveTransport) async throws -> Set<UUID> {
+    private func unboundCloudLinkedAssetIDs(
+        for transport: any DriveTransport,
+        inventoryFiles: [String: RemoteDriveFile],
+        layoutRoot: String
+    ) async throws -> Set<UUID> {
         let linkedActive = try await database.linkedActiveAssets()
         var result = Set<UUID>()
         for asset in linkedActive where asset.isLinkedOriginal {
-            let needsUpload = asset.driveFileID == nil
-                || !Self.isRemoteIDCompatible(asset.driveFileID!, with: transport)
+            let needsUpload: Bool
+            if let driveID = asset.driveFileID, !driveID.isEmpty {
+                let withinRoot = Self.isRemoteIDWithinTargetRoot(driveID, layoutRoot: layoutRoot, transport: transport)
+                let presentInInventory = inventoryFiles[driveID] != nil
+                needsUpload = !withinRoot || !presentInInventory
+            } else {
+                needsUpload = true
+            }
             if needsUpload, media.cachedOriginal(for: asset) != nil {
                 result.insert(asset.id)
             }
@@ -3710,16 +4348,23 @@ extension DriveSyncEngine {
         removedFiles: Set<String>,
         removedFolders: Set<String>,
         renamedPrefixes: [(old: String, new: String)],
-        movedFiles: [(oldID: String, file: RemoteDriveFile)]
+        movedFiles: [(oldID: String, file: RemoteDriveFile)],
+        unprojectedContentAssetIDs: Set<UUID>
     ) {
         var changedFolders = Set<UUID>()
         var movedAssets = Set<UUID>()
         var changedContent = Set<UUID>()
         var visitedAssets = extraAssetIDs
         var removedFiles = Set<String>()
+        var pathDeletes: [(stateKey: String?, assetID: UUID, remoteID: String, explicitSHA256: String?)] = []
         var removedFolders = Set<String>()
         var renamedPrefixes: [(old: String, new: String)] = []
         var movedFiles: [(oldID: String, file: RemoteDriveFile)] = []
+        var unprojectedContentAssetIDs = Set<UUID>()
+        var projectedContentAssetIDs = Set<UUID>()
+        var intentionallyLocalOnlyContentAssetIDs = Set<UUID>()
+        let isPathTransport = Self.isPathBasedTransport(transport)
+        var seenPathDeletePairs = Set<String>()
         for operation in operations where operation.projectLocation != false {
             switch operation.change {
             case .folder(let value): changedFolders.insert(value.id)
@@ -3728,10 +4373,21 @@ extension DriveSyncEngine {
                 if delta.touchesLocation { movedAssets.insert(delta.id) }
                 if delta.touchesContent { changedContent.insert(delta.id) }
             case .deleteAsset(let id, let driveID):
-                if let driveID { removedFiles.insert(driveID) }
-                else if transport is MountedVolumeTransport,
-                        let local = try await database.state("local.delete.asset." + id.uuidString, as: String.self) {
-                    removedFiles.insert(local)
+                if isPathTransport {
+                    if transport is MountedVolumeTransport {
+                        let stateKey = "local.delete.asset." + id.uuidString
+                        if let target = try await database.state(stateKey, as: LocalMountedDeleteTarget.self),
+                           seenPathDeletePairs.insert("\(id.uuidString):\(target.remoteID)").inserted {
+                            pathDeletes.append((stateKey, id, target.remoteID, target.sha256))
+                        }
+                    }
+                    if let driveID, !driveID.isEmpty,
+                       Self.isRemoteIDCompatible(driveID, with: transport),
+                       seenPathDeletePairs.insert("\(id.uuidString):\(driveID)").inserted {
+                        pathDeletes.append((nil, id, driveID, nil))
+                    }
+                } else if let driveID {
+                    removedFiles.insert(driveID)
                 }
             case .deleteFolder(let id, let driveID):
                 if let driveID { removedFolders.insert(driveID) }
@@ -3742,14 +4398,22 @@ extension DriveSyncEngine {
             default: break
             }
         }
+        let inventory: SavedInventory? = try await database.state(scope + ".inventory")
+        var currentInventoryFiles = inventory?.files ?? [:]
         var parents: [UUID: String] = [:]
         for id in changedFolders.sorted(by: { $0.uuidString < $1.uuidString }) {
             if try await database.folder(id: id) != nil {
-                _ = try await resolveFolder(id, layout: layout, transport: transport, path: [], resolved: &parents, renamedPrefixes: &renamedPrefixes)
+                _ = try await resolveFolder(
+                    id,
+                    layout: layout,
+                    transport: transport,
+                    inventoryFiles: &currentInventoryFiles,
+                    path: [],
+                    resolved: &parents,
+                    renamedPrefixes: &renamedPrefixes
+                )
             }
         }
-        let inventory: SavedInventory? = try await database.state(scope + ".inventory")
-        let effectiveInventoryFiles = Self.applyingRenamedPrefixes(renamedPrefixes, to: inventory?.files ?? [:])
         let orderedAssets = visitedAssets.sorted(by: { $0.uuidString < $1.uuidString })
 
         struct MoveJob: Sendable {
@@ -3768,35 +4432,101 @@ extension DriveSyncEngine {
         var moveJobs: [MoveJob] = []
         var pendingUploads: [PendingUploadAsset] = []
         var parentsToList = Set<String>()
+        var uploadSnapshotDir: URL?
+        defer {
+            if let uploadSnapshotDir {
+                try? FileManager.default.removeItem(at: uploadSnapshotDir)
+            }
+        }
+        func ensureUploadSnapshotDir() throws -> URL {
+            if let existing = uploadSnapshotDir { return existing }
+            let dir = media.staging.appending(
+                path: "upload-batch-\(UUID().uuidString)",
+                directoryHint: .isDirectory
+            )
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            uploadSnapshotDir = dir
+            return dir
+        }
 
         for id in orderedAssets {
             guard let asset = try await database.asset(id: id) else { continue }
             // Linked-only originals stay strictly in their own original directory until cloud sync runs.
             if !isCloudBacked, asset.isLinkedOriginal, !media.hasStoredOriginal(for: asset) {
+                intentionallyLocalOnlyContentAssetIDs.insert(id)
                 continue
             }
-            let remote = asset.driveFileID.flatMap { effectiveInventoryFiles[$0] }
-            var replacementURL: URL?
+            let remote = asset.driveFileID.flatMap { currentInventoryFiles[$0] }
+            var replacementSnapshot: MediaPipeline.DigestedSnapshot?
             if remote != nil, changedContent.contains(id) {
                 // Upload only the exact bytes the content op describes. A missing original or one that
-                // changed again is skipped instead of failing the whole push: there is nothing valid to
-                // upload, and a later refresh records a newer content op for the new bytes.
-                if let url = media.cachedOriginal(for: asset),
-                   (try? MediaPipeline.digests(url).sha256) == asset.contentHash {
-                    replacementURL = url
+                // changed again is skipped (and its content op is NOT published/acknowledged); any real
+                // snapshot I/O error MUST throw so the content op is never acknowledged unuploaded.
+                if let url = media.cachedOriginal(for: asset) {
+                    let snapshotDir = try ensureUploadSnapshotDir()
+                    do {
+                        let snapshot = try MediaPipeline.createDigestedSnapshot(from: url, in: snapshotDir)
+                        if snapshot.sha256 == asset.contentHash {
+                            if remote?.md5Checksum?.caseInsensitiveCompare(snapshot.md5) == .orderedSame {
+                                // Remote already holds the exact bytes (e.g., bound during reconcile); skip redundant replace.
+                                projectedContentAssetIDs.insert(id)
+                                snapshot.cleanup()
+                            } else {
+                                replacementSnapshot = snapshot
+                            }
+                        } else {
+                            snapshot.cleanup()
+                            unprojectedContentAssetIDs.insert(id)
+                        }
+                    } catch let error as CocoaError where error.code == .fileNoSuchFile || error.code == .fileReadNoSuchFile {
+                        unprojectedContentAssetIDs.insert(id)
+                    } catch let error as POSIXError where error.code == .ENOENT {
+                        unprojectedContentAssetIDs.insert(id)
+                    }
+                } else {
+                    unprojectedContentAssetIDs.insert(id)
                 }
             }
-            let replacesOriginal = replacementURL != nil
+            let replacesOriginal = replacementSnapshot != nil
             if remote != nil, !movedAssets.contains(id), !replacesOriginal { continue }
             let parent = if let folder = asset.folderID {
-                try await resolveFolder(folder, layout: layout, transport: transport, path: [], resolved: &parents, renamedPrefixes: &renamedPrefixes)
+                try await resolveFolder(
+                    folder,
+                    layout: layout,
+                    transport: transport,
+                    inventoryFiles: &currentInventoryFiles,
+                    path: [],
+                    resolved: &parents,
+                    renamedPrefixes: &renamedPrefixes
+                )
             } else { layout.inbox }
-            if let remote, let url = replacementURL {
-                // The transport cannot condition the write on the inventory snapshot. A remote edit
-                // arriving between that snapshot and this upload can still be overwritten.
-                let uploaded = try await replaceOriginal(asset, at: url, replacing: remote, parent: parent, transport: transport)
-                let deleted = try await bindUploadedAsset(asset: asset, uploaded: uploaded, transport: transport)
-                if !deleted { movedFiles.append((remote.id, uploaded)) }
+            if let remote, let snapshot = replacementSnapshot {
+                defer { snapshot.cleanup() }
+                let replaced = try await replaceOriginal(
+                    asset,
+                    snapshot: snapshot,
+                    replacing: remote,
+                    parent: parent,
+                    transport: transport
+                )
+                let deleted = try await bindUploadedAsset(
+                    asset: asset,
+                    uploaded: replaced.uploaded,
+                    transport: transport,
+                    uploadedDigest: (snapshot.sha256, snapshot.bytes),
+                    pendingReplaceTrash: replaced.deferredTrashRemoteID.map {
+                        (scope: scope, replacedRemoteID: $0, expectedSHA256: replaced.deferredTrashExpectedSHA256)
+                    }
+                )
+                projectedContentAssetIDs.insert(id)
+                if !deleted {
+                    if replaced.deferredTrashRemoteID != nil {
+                        // Keep the old remote ID in `savedFiles` until it is trashed after `pushOps`.
+                        movedFiles.append((replaced.uploaded.id, replaced.uploaded))
+                    } else {
+                        movedFiles.append((remote.id, replaced.uploaded))
+                    }
+                }
                 continue
             }
             if let remote {
@@ -3824,7 +4554,9 @@ extension DriveSyncEngine {
                 ))
                 continue
             }
-            guard asset.driveFileID == nil
+            let isUnboundLinkedReupload = extraAssetIDs.contains(id) && asset.isLinkedOriginal && remote == nil
+            guard isUnboundLinkedReupload
+                    || asset.driveFileID == nil
                     || asset.driveFileID?.hasPrefix("mounted-") == true
                     || asset.driveFileID?.hasPrefix(ICloudDriveTransport.pathIDPrefix) == true,
                   let url = media.cachedOriginal(for: asset) else { continue }
@@ -3902,7 +4634,8 @@ extension DriveSyncEngine {
             if let moveError { throw moveError }
         }
 
-        // 2. Fetch distinct parent listings + hash local files in parallel, then upload concurrently
+        // 2. Fetch distinct parent listings, then stream snapshot + dedup + upload with bounded concurrency
+        // so at most `uploadConcurrency` snapshots exist on disk at once and each is released immediately.
         if !pendingUploads.isEmpty {
             let listingPairs = try await Self.runBounded(items: Array(parentsToList), maxConcurrent: apiConcurrency) { parentID -> (String, [RemoteDriveFile]) in
                 (parentID, try await transport.listFiles(inFolderID: parentID))
@@ -3910,174 +4643,505 @@ extension DriveSyncEngine {
             var listings = Dictionary(uniqueKeysWithValues: listingPairs)
             var takenNamesByParent: [String: Set<String>] = listings.mapValues { Set($0.map { $0.name.lowercased() }) }
 
-            struct UploadWork: Sendable {
-                let asset: AssetRecord
-                let parent: String
-                let localURL: URL
-                let shortID: String
-                let reservedName: String
-                let initialTaken: Set<String>
-            }
-
-            let hashedItems = try await Self.runBounded(items: pendingUploads, maxConcurrent: 6) { item -> (PendingUploadAsset, (sha256: String, md5: String, bytes: Int64)) in
-                (item, try MediaPipeline.digests(item.localURL))
-            }
-            let digestsByAssetID = Dictionary(uniqueKeysWithValues: hashedItems.map { ($0.0.asset.id, $0.1) })
-
-            var uploadQueue: [UploadWork] = []
-            uploadQueue.reserveCapacity(pendingUploads.count)
-            var alreadyBoundCount = 0
+            let snapshotDir = try ensureUploadSnapshotDir()
+            let uploadConcurrency = Self.concurrencyLimit(for: transport, directDefault: 5)
             let totalWork = pendingUploads.count
+            var completed = 0
+            let claimedCandidateIDs = Mutex(Set<String>())
+            let pendingReplaceEntries: [(String, PendingReplacedRemoteCleanup)] = (try? await database.states(
+                withPrefix: scope + ".pendingReplaceTrash.",
+                as: PendingReplacedRemoteCleanup.self
+            )) ?? []
+            let pendingReplacedIDs = Set(pendingReplaceEntries.map(\.1.replacedRemoteID))
+            let database = self.database
+            let staging = self.media.staging
 
-            for item in pendingUploads {
-                let asset = item.asset
-                let parent = item.parent
-                let choices = listings[parent] ?? []
-                guard let hash = digestsByAssetID[asset.id] else { continue }
-                let short = String(asset.id.uuidString.prefix(8)).lowercased()
-                let name = asset.fileName
-                let ext = (name as NSString).pathExtension
-                let suffix = ext.isEmpty ? "" : "." + ext
-                let alternative = (name as NSString).deletingPathExtension + "-" + short + suffix
-                var candidate = choices.first {
-                    ($0.name.caseInsensitiveCompare(name) == .orderedSame
-                        || $0.name.caseInsensitiveCompare(alternative) == .orderedSame)
-                        && $0.md5Checksum == hash.md5
-                }
-                var unbound = try await candidate.mapAsync { try await database.asset(driveID: $0.id) == nil } ?? false
-                if candidate == nil || !unbound {
-                    for entry in choices where !entry.isFolder && entry.md5Checksum == nil && entry.size == hash.bytes && hash.bytes > 0 {
-                        guard entry.name.caseInsensitiveCompare(name) == .orderedSame
-                            || entry.name.caseInsensitiveCompare(alternative) == .orderedSame else { continue }
-                        guard try await database.asset(driveID: entry.id) == nil else { continue }
-                        if try await remoteFileMatchesHash(fileID: entry.id, expectedSHA256: hash.sha256, transport: transport) {
-                            candidate = entry
-                            unbound = true
-                            break
-                        }
-                    }
-                }
-                if let candidate, unbound {
-                    let deleted = try await bindUploadedAsset(
-                        asset: asset,
-                        uploaded: candidate,
-                        transport: transport,
-                        uploadedDigest: (hash.sha256, hash.bytes)
-                    )
-                    if !deleted { movedFiles.append((candidate.id, candidate)) }
-                    alreadyBoundCount += 1
-                    continue
-                }
-
-                // Pre-reserve unique filename per parent folder so parallel uploads never collide
-                var taken = takenNamesByParent[parent] ?? []
-                let reservedName = Self.nextAvailableFileName(
-                    preferred: name,
-                    shortID: short,
-                    takenLowercasedNames: taken,
-                    startIndex: 0
-                )
-                taken.insert(reservedName.lowercased())
-                takenNamesByParent[parent] = taken
-                uploadQueue.append(UploadWork(
-                    asset: asset,
-                    parent: parent,
-                    localURL: item.localURL,
-                    shortID: short,
-                    reservedName: reservedName,
-                    initialTaken: taken
-                ))
+            struct UploadSlotResult: Sendable {
+                let asset: AssetRecord
+                let uploaded: RemoteDriveFile
+                let sha256: String
+                let bytes: Int64
+                let matchedExisting: Bool
             }
 
-            if !uploadQueue.isEmpty {
-                let uploadConcurrency = Self.concurrencyLimit(for: transport, directDefault: 5)
-                var completed = alreadyBoundCount
-                try await withThrowingTaskGroup(of: (AssetRecord, RemoteDriveFile).self) { group in
-                    var nextIndex = 0
-                    let enqueue: (inout ThrowingTaskGroup<(AssetRecord, RemoteDriveFile), Error>) -> Void = { grp in
-                        guard nextIndex < uploadQueue.count else { return }
-                        let work = uploadQueue[nextIndex]
-                        nextIndex += 1
-                        grp.addTask {
-                            let uploaded = try await Self.uploadWithConflictRetry(
-                                localURL: work.localURL,
-                                preferredName: work.asset.fileName,
-                                reservedName: work.reservedName,
-                                shortID: work.shortID,
-                                mimeType: work.asset.mimeType,
-                                parentID: work.parent,
-                                initialTaken: work.initialTaken,
-                                transport: transport
+            try await withThrowingTaskGroup(of: UploadSlotResult.self) { group in
+                var nextIndex = 0
+                let enqueue: (inout ThrowingTaskGroup<UploadSlotResult, Error>) -> Void = { grp in
+                    guard nextIndex < pendingUploads.count else { return }
+                    let item = pendingUploads[nextIndex]
+                    nextIndex += 1
+                    let parentChoices = listings[item.parent] ?? []
+                    let short = String(item.asset.id.uuidString.prefix(8)).lowercased()
+                    var taken = takenNamesByParent[item.parent] ?? []
+                    let reservedName = Self.nextAvailableFileName(
+                        preferred: item.asset.fileName,
+                        shortID: short,
+                        takenLowercasedNames: taken,
+                        startIndex: 0
+                    )
+                    taken.insert(reservedName.lowercased())
+                    takenNamesByParent[item.parent] = taken
+                    let initialTaken = taken
+
+                    grp.addTask {
+                        let snapshot = try MediaPipeline.createDigestedSnapshot(from: item.localURL, in: snapshotDir)
+                        defer { snapshot.cleanup() }
+                        let name = item.asset.fileName
+                        let ext = (name as NSString).pathExtension
+                        let suffix = ext.isEmpty ? "" : "." + ext
+                        let alternative = (name as NSString).deletingPathExtension + "-" + short + suffix
+
+                        var matchedCandidate: RemoteDriveFile?
+                        for choice in parentChoices where !choice.isFolder && !pendingReplacedIDs.contains(choice.id) {
+                            guard choice.name.caseInsensitiveCompare(name) == .orderedSame
+                                || choice.name.caseInsensitiveCompare(alternative) == .orderedSame else { continue }
+                            if let remoteMD5 = choice.md5Checksum, !remoteMD5.isEmpty {
+                                guard remoteMD5.caseInsensitiveCompare(snapshot.md5) == .orderedSame else { continue }
+                            } else {
+                                guard choice.size == snapshot.bytes && snapshot.bytes > 0 else { continue }
+                                let remoteHash = try await Self.remoteFileHashStatic(
+                                    fileID: choice.id,
+                                    transport: transport,
+                                    staging: staging
+                                )
+                                guard remoteHash == snapshot.sha256 else { continue }
+                            }
+                            guard try await database.asset(driveID: choice.id) == nil else { continue }
+                            if claimedCandidateIDs.withLock({ $0.insert(choice.id).inserted }) {
+                                matchedCandidate = choice
+                                break
+                            }
+                        }
+
+                        if let candidate = matchedCandidate {
+                            return UploadSlotResult(
+                                asset: item.asset,
+                                uploaded: candidate,
+                                sha256: snapshot.sha256,
+                                bytes: snapshot.bytes,
+                                matchedExisting: true
                             )
-                            return (work.asset, uploaded)
                         }
-                    }
 
-                    for _ in 0..<min(uploadConcurrency, uploadQueue.count) {
-                        enqueue(&group)
-                    }
-
-                    while let (asset, uploaded) = try await group.next() {
-                        enqueue(&group)
-                        let digest = digestsByAssetID[asset.id].map { ($0.sha256, $0.bytes) }
-                        let deletedInFlight = try await bindUploadedAsset(
-                            asset: asset,
+                        let uploaded = try await Self.uploadWithConflictRetry(
+                            localURL: snapshot.url,
+                            preferredName: item.asset.fileName,
+                            reservedName: reservedName,
+                            shortID: short,
+                            mimeType: item.asset.mimeType,
+                            parentID: item.parent,
+                            initialTaken: initialTaken,
+                            transport: transport
+                        )
+                        do {
+                            try Self.verifyUploadedChecksum(
+                                uploaded,
+                                expectedMD5: snapshot.md5,
+                                fileName: item.asset.fileName
+                            )
+                        } catch {
+                            if Self.isRemoteIDCompatible(uploaded.id, with: transport) {
+                                try? await Self.trashIfPresentStatic(uploaded.id, transport: transport)
+                            }
+                            throw error
+                        }
+                        return UploadSlotResult(
+                            asset: item.asset,
                             uploaded: uploaded,
-                            transport: transport,
-                            uploadedDigest: digest
-                        )
-                        if !deletedInFlight {
-                            listings[uploaded.parents.first ?? layout.inbox, default: []].append(uploaded)
-                            movedFiles.append((uploaded.id, uploaded))
-                        }
-                        completed += 1
-                        let uploadRatio = 0.62 + 0.19 * (Double(completed) / Double(max(1, totalWork)))
-                        updateProgress(
-                            phase: .uploading(completed: completed, total: totalWork),
-                            detail: "上传：\(asset.fileName)",
-                            progress: uploadRatio
+                            sha256: snapshot.sha256,
+                            bytes: snapshot.bytes,
+                            matchedExisting: false
                         )
                     }
+                }
+
+                for _ in 0..<min(uploadConcurrency, pendingUploads.count) {
+                    enqueue(&group)
+                }
+
+                while let slot = try await group.next() {
+                    enqueue(&group)
+                    let deletedInFlight = try await bindUploadedAsset(
+                        asset: slot.asset,
+                        uploaded: slot.uploaded,
+                        transport: transport,
+                        uploadedDigest: (slot.sha256, slot.bytes)
+                    )
+                    projectedContentAssetIDs.insert(slot.asset.id)
+                    if !deletedInFlight {
+                        if !slot.matchedExisting {
+                            listings[slot.uploaded.parents.first ?? layout.inbox, default: []].append(slot.uploaded)
+                        }
+                        movedFiles.append((slot.uploaded.id, slot.uploaded))
+                    }
+                    completed += 1
+                    let uploadRatio = 0.62 + 0.19 * (Double(completed) / Double(max(1, totalWork)))
+                    updateProgress(
+                        phase: .uploading(completed: completed, total: totalWork),
+                        detail: "上传：\(slot.asset.fileName)",
+                        progress: uploadRatio
+                    )
                 }
             }
         }
 
-        let compatibleRemovedFiles = removedFiles.filter { Self.isRemoteIDCompatible($0, with: transport) }
+        // Enforce strict content-projection invariant: any live `changedContent` asset that was neither
+        // replaced nor uploaded (e.g. `remote == nil` with missing original, 404 moveJob, or stale ID)
+        // must be withheld from `pushOps` so `touchesContent` ops are never acknowledged with 0 bytes uploaded.
+        for id in changedContent
+        where !projectedContentAssetIDs.contains(id) && !intentionallyLocalOnlyContentAssetIDs.contains(id) {
+            if (try await database.asset(id: id)) != nil {
+                unprojectedContentAssetIDs.insert(id)
+            }
+        }
+
+        var compatibleRemovedFiles = removedFiles.filter { Self.isRemoteIDCompatible($0, with: transport) }
         if !compatibleRemovedFiles.isEmpty {
             _ = try await Self.runBounded(items: Array(compatibleRemovedFiles), maxConcurrent: apiConcurrency) { id -> String in
                 try await Self.trashIfPresentStatic(id, transport: transport)
                 return id
             }
         }
+        if !pathDeletes.isEmpty {
+            let deletedContentEntries: [(String, DeletedAssetFingerprint)] = (try? await database.states(
+                withPrefix: "deleted.content.",
+                as: DeletedAssetFingerprint.self
+            )) ?? []
+            let fallbackHashesByAssetID: [UUID: Set<String>] = Dictionary(
+                grouping: deletedContentEntries.map(\.1),
+                by: \.assetID
+            ).mapValues { Set($0.map(\.sha256).filter { !$0.isEmpty }) }
+            var keysToClear: [String] = []
+            for item in pathDeletes {
+                let remoteID = item.remoteID
+                guard Self.isRemoteIDCompatible(remoteID, with: transport) else { continue }
+                var expectedHashes = Set<String>()
+                if let sha = item.explicitSHA256, !sha.isEmpty {
+                    expectedHashes.insert(sha)
+                }
+                if let driveMarker = try? await database.state("deleted.drive." + remoteID, as: DeletedDriveMarker.self),
+                   driveMarker.isActive,
+                   let sha = driveMarker.sha256, !sha.isEmpty {
+                    expectedHashes.insert(sha)
+                }
+                if let fallback = fallbackHashesByAssetID[item.assetID] {
+                    expectedHashes.formUnion(fallback)
+                }
+                let liveBound = try await database.asset(driveID: remoteID)
+                let occupiedByDifferentLiveAsset = liveBound.map { !expectedHashes.contains($0.contentHash) } ?? false
+                if !occupiedByDifferentLiveAsset, !expectedHashes.isEmpty {
+                    let trashedOrAbsent = try await Self.trashPathBoundRemoteFile(
+                        remoteID: remoteID,
+                        expectedSHA256s: expectedHashes,
+                        transport: transport,
+                        staging: media.staging
+                    )
+                    if trashedOrAbsent {
+                        compatibleRemovedFiles.insert(remoteID)
+                    }
+                }
+                if let stateKey = item.stateKey {
+                    keysToClear.append(stateKey)
+                }
+                keysToClear.append("deleted.drive." + remoteID)
+            }
+            if !keysToClear.isEmpty {
+                let toClear = keysToClear
+                try? await database.transaction { store in
+                    for key in toClear {
+                        try store.setState(key, Optional<DeletedDriveMarker>.none)
+                    }
+                }
+            }
+        }
         let trashedFolders = try await Self.trashEmptyFoldersDeepestFirst(
             Array(removedFolders),
-            inventoryFiles: effectiveInventoryFiles,
+            inventoryFiles: currentInventoryFiles,
             transport: transport
         )
-        return (compatibleRemovedFiles, trashedFolders, renamedPrefixes, movedFiles)
+        return (compatibleRemovedFiles, trashedFolders, renamedPrefixes, movedFiles, unprojectedContentAssetIDs)
     }
 
+    private struct ReplaceOriginalResult: Sendable {
+        let uploaded: RemoteDriveFile
+        /// Superseded remote ID to trash ONLY AFTER `pushOps` (primary) or `remoteAssets` persistence
+        /// (secondary) has durably published `uploaded.id`. Always `nil` for in-place atomic path swaps.
+        let deferredTrashRemoteID: String?
+        /// Content SHA-256 of the superseded path at the moment of replacement, used by path-based
+        /// transports to verify the old path still holds the superseded bytes before deferred deletion.
+        let deferredTrashExpectedSHA256: String?
+    }
+
+    /// Replaces a remote original non-destructively:
+    /// - Path-based transports (`MountedVolume`, `ICloudDrive`, `WebDAV`): stage `.charkle-replace-<uuid>.tmp`,
+    ///   verify checksum/size, verify the target path was not concurrently overwritten by an unknown third version,
+    ///   and atomically swap onto `remote.id` (zero disappearance window, preserving `driveFileID`).
+    /// - ID-based transports (Google Drive, `InMemory`): upload a new object `id2` with a clean target name,
+    ///   verify MD5 (on failure trash ONLY `id2` leaving `id1` intact), and return `id1` as `deferredTrashRemoteID`
+    ///   so `id1` is trashed ONLY AFTER `pushOps` / secondary persistence publishes `id2`.
     private func replaceOriginal(
         _ asset: AssetRecord,
-        at localURL: URL,
+        snapshot: MediaPipeline.DigestedSnapshot,
         replacing remote: RemoteDriveFile,
         parent: String,
-        transport: any DriveTransport
-    ) async throws -> RemoteDriveFile {
-        let oldParent = remote.parents.first ?? parent
-        let uploaded = try await transport.uploadFile(
-            from: localURL, name: remote.name, mimeType: asset.mimeType,
-            parentID: oldParent, existingFileID: remote.id
-        )
-        guard uploaded.name != asset.fileName || oldParent != parent else { return uploaded }
+        transport: any DriveTransport,
+        expectedOldSHA256: String? = nil
+    ) async throws -> ReplaceOriginalResult {
+        let shortID = String(asset.id.uuidString.lowercased().prefix(8))
+        let safePreferred = DriveFiles.sanitizedFileName(asset.fileName)
+
+        if Self.isPathBasedTransport(transport), let atomicTransport = transport as? any AtomicStagedReplaceTransport {
+            let stagedName = ".charkle-replace-\(UUID().uuidString).tmp"
+            let staged = try await transport.uploadFile(
+                from: snapshot.url,
+                name: stagedName,
+                mimeType: asset.mimeType,
+                parentID: parent,
+                existingFileID: nil
+            )
+            do {
+                try Self.verifyUploadedChecksum(
+                    staged,
+                    expectedMD5: snapshot.md5,
+                    fileName: asset.fileName
+                )
+                if staged.md5Checksum == nil, let remoteSize = staged.size, remoteSize != snapshot.bytes {
+                    throw DriveTransportError.invalidResponse(
+                        "上传校验失败：「\(asset.fileName)」云端大小(\(remoteSize))与本地快照(\(snapshot.bytes))不一致，请重试同步。"
+                    )
+                }
+            } catch {
+                if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                    try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                }
+                throw error
+            }
+
+            let parentSiblings: [RemoteDriveFile]
+            let remoteParent = remote.parents.first ?? parent
+            let remoteSiblings: [RemoteDriveFile]
+            do {
+                parentSiblings = try await transport.listFiles(inFolderID: parent)
+                remoteSiblings = (remoteParent == parent)
+                    ? parentSiblings
+                    : (try await transport.listFiles(inFolderID: remoteParent))
+            } catch {
+                if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                    try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                }
+                throw error
+            }
+
+            // Guard against overwriting an unknown concurrent third version written to `remote.id`.
+            if let freshRemote = remoteSiblings.first(where: { $0.id == remote.id }) {
+                let sizeChanged = remote.size != nil && freshRemote.size != nil && freshRemote.size != remote.size
+                let md5Changed = remote.md5Checksum != nil && freshRemote.md5Checksum != nil
+                    && freshRemote.md5Checksum?.caseInsensitiveCompare(remote.md5Checksum ?? "") != .orderedSame
+                let mtimeChanged: Bool = if let oldM = remote.modifiedTime, let newM = freshRemote.modifiedTime {
+                    abs(newM.timeIntervalSince(oldM)) > 0.001
+                } else {
+                    false
+                }
+                if sizeChanged || md5Changed || mtimeChanged {
+                    let liveHash = try? await remoteFileHash(fileID: remote.id, transport: transport)
+                    if liveHash == snapshot.sha256 {
+                        if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                            try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                        }
+                        return ReplaceOriginalResult(
+                            uploaded: freshRemote,
+                            deferredTrashRemoteID: nil,
+                            deferredTrashExpectedSHA256: nil
+                        )
+                    }
+                    if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                        try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                    }
+                    throw DriveTransportError.invalidResponse(
+                        "远端文件「\(asset.fileName)」在替换期间已被修改，已中止覆盖以保护远端内容，请重试同步。"
+                    )
+                } else if let expectedOldSHA256, !expectedOldSHA256.isEmpty {
+                    let liveHash: String
+                    do {
+                        liveHash = try await remoteFileHash(fileID: remote.id, transport: transport)
+                    } catch {
+                        if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                            try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                        }
+                        throw error
+                    }
+                    if liveHash == snapshot.sha256 {
+                        if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                            try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                        }
+                        return ReplaceOriginalResult(
+                            uploaded: freshRemote,
+                            deferredTrashRemoteID: nil,
+                            deferredTrashExpectedSHA256: nil
+                        )
+                    }
+                    if liveHash != expectedOldSHA256 {
+                        if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                            try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                        }
+                        throw DriveTransportError.invalidResponse(
+                            "远端文件「\(asset.fileName)」在替换期间已被修改，已中止覆盖以保护远端内容，请重试同步。"
+                        )
+                    }
+                }
+            }
+
+            let takenExcludingOldAndStaged = Set(
+                parentSiblings
+                    .filter { $0.id != remote.id && $0.id != staged.id }
+                    .map { $0.name.lowercased() }
+            )
+            let desiredName = Self.nextAvailableFileName(
+                preferred: safePreferred,
+                shortID: shortID,
+                takenLowercasedNames: takenExcludingOldAndStaged,
+                startIndex: 0
+            )
+            func normalizedSize(_ file: RemoteDriveFile) -> RemoteDriveFile {
+                guard file.size == nil else { return file }
+                return RemoteDriveFile(
+                    id: file.id,
+                    name: file.name,
+                    mimeType: file.mimeType,
+                    size: snapshot.bytes,
+                    modifiedTime: file.modifiedTime,
+                    md5Checksum: file.md5Checksum,
+                    parents: file.parents,
+                    trashed: file.trashed,
+                    webViewLink: file.webViewLink,
+                    thumbnailLink: file.thumbnailLink
+                )
+            }
+            if remote.parents.first == parent && desiredName.caseInsensitiveCompare(remote.name) == .orderedSame {
+                do {
+                    var replaced = try await atomicTransport.replaceFileAtomically(
+                        stagedFileID: staged.id,
+                        toParentID: parent,
+                        targetName: remote.name
+                    )
+                    if desiredName != remote.name {
+                        // Case-only rename in the same directory (e.g. `foo.txt` -> `Foo.txt` on
+                        // case-insensitive APFS): atomically overwrite `remote.name` first, then
+                        // apply the case-only rename via `moveFile`.
+                        replaced = try await transport.moveFile(
+                            fileID: replaced.id,
+                            fromParentID: parent,
+                            toParentID: parent,
+                            newName: desiredName
+                        )
+                    }
+                    return ReplaceOriginalResult(
+                        uploaded: normalizedSize(replaced),
+                        deferredTrashRemoteID: nil,
+                        deferredTrashExpectedSHA256: nil
+                    )
+                } catch {
+                    if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                        try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                    }
+                    throw error
+                }
+            } else {
+                // Cross-directory or different-filename replacement: capture the superseded path's
+                // exact SHA-256 before swapping so deferred cleanup verifies the old path still holds
+                // that superseded version and never deletes a new file C placed at the old path.
+                let oldPathExpectedSHA256: String?
+                if let expectedOldSHA256, !expectedOldSHA256.isEmpty {
+                    oldPathExpectedSHA256 = expectedOldSHA256
+                } else {
+                    oldPathExpectedSHA256 = try? await remoteFileHash(fileID: remote.id, transport: transport)
+                }
+                do {
+                    let moved = try await transport.moveFile(
+                        fileID: staged.id,
+                        fromParentID: parent,
+                        toParentID: parent,
+                        newName: desiredName
+                    )
+                    let oldToTrash = (moved.id != remote.id && Self.isRemoteIDCompatible(remote.id, with: transport))
+                        ? remote.id : nil
+                    return ReplaceOriginalResult(
+                        uploaded: normalizedSize(moved),
+                        deferredTrashRemoteID: oldToTrash,
+                        deferredTrashExpectedSHA256: oldToTrash != nil ? oldPathExpectedSHA256 : nil
+                    )
+                } catch {
+                    if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                        try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+                    }
+                    throw error
+                }
+            }
+        }
+
+        // ID-based transport (Google Drive / InMemory): upload a new object with the clean target name
+        // (same-directory duplicate names are permitted on ID-based drives), verify checksum, and defer
+        // trashing `remote.id` until AFTER `pushOps` / secondary persistence publishes the new ID.
         let siblings = try await transport.listFiles(inFolderID: parent)
-        let taken = Set(siblings.filter { $0.id != uploaded.id }.map { $0.name.lowercased() })
-        let name = Self.nextAvailableFileName(
-            preferred: asset.fileName, shortID: String(asset.id.uuidString.lowercased().prefix(8)),
-            takenLowercasedNames: taken, startIndex: 0
+        let takenExcludingOld = Set(
+            siblings
+                .filter { $0.id != remote.id }
+                .map { $0.name.lowercased() }
         )
-        return try await transport.moveFile(
-            fileID: uploaded.id, fromParentID: oldParent, toParentID: parent, newName: name
+        let desiredName = Self.nextAvailableFileName(
+            preferred: safePreferred,
+            shortID: shortID,
+            takenLowercasedNames: takenExcludingOld,
+            startIndex: 0
+        )
+        var initialTaken = takenExcludingOld
+        initialTaken.insert(desiredName.lowercased())
+
+        let staged = try await Self.uploadWithConflictRetry(
+            localURL: snapshot.url,
+            preferredName: safePreferred,
+            reservedName: desiredName,
+            shortID: shortID,
+            mimeType: asset.mimeType,
+            parentID: parent,
+            initialTaken: initialTaken,
+            transport: transport
+        )
+        do {
+            try Self.verifyUploadedChecksum(
+                staged,
+                expectedMD5: snapshot.md5,
+                fileName: asset.fileName
+            )
+        } catch {
+            if Self.isRemoteIDCompatible(staged.id, with: transport) {
+                try? await Self.trashIfPresentStatic(staged.id, transport: transport)
+            }
+            throw error
+        }
+
+        let finalFile: RemoteDriveFile
+        if staged.name != desiredName {
+            do {
+                finalFile = try await transport.moveFile(
+                    fileID: staged.id,
+                    fromParentID: parent,
+                    toParentID: parent,
+                    newName: desiredName
+                )
+            } catch DriveTransportError.fileAlreadyExists {
+                finalFile = staged
+            }
+        } else {
+            finalFile = staged
+        }
+
+        let deferredOldID = (finalFile.id != remote.id && Self.isRemoteIDCompatible(remote.id, with: transport))
+            ? remote.id : nil
+        return ReplaceOriginalResult(
+            uploaded: finalFile,
+            deferredTrashRemoteID: deferredOldID,
+            deferredTrashExpectedSHA256: nil
         )
     }
 
@@ -4087,12 +5151,19 @@ extension DriveSyncEngine {
         uploaded: RemoteDriveFile,
         transport: any DriveTransport,
         renameCachedOriginal: Bool = false,
-        uploadedDigest: (sha256: String, bytes: Int64)? = nil
+        uploadedDigest: (sha256: String, bytes: Int64)? = nil,
+        pendingReplaceTrash: (scope: String, replacedRemoteID: String, expectedSHA256: String?)? = nil
     ) async throws -> Bool {
         let (deletedInFlight, cacheRenameError): (Bool, (any Error)?) = try await database.transaction { [media] store in
             guard var current = try store.asset(id: asset.id) else {
                 // An in-flight deletion must trash the uploaded original and prevent resurrection.
-                try store.setState("deleted.drive." + uploaded.id, true)
+                try store.setState(
+                    "deleted.drive." + uploaded.id,
+                    DeletedDriveMarker(
+                        sha256: uploadedDigest?.sha256 ?? asset.contentHash,
+                        fileSizeBytes: uploadedDigest?.bytes ?? asset.fileSizeBytes
+                    )
+                )
                 try store.record(.deleteAsset(asset.id, driveID: uploaded.id))
                 return (true, nil)
             }
@@ -4104,6 +5175,17 @@ extension DriveSyncEngine {
             }
             if current.fileName == asset.fileName {
                 current.fileName = renameCachedOriginal ? Self.originalName(uploaded) : uploaded.name
+            }
+            if let pendingReplaceTrash, pendingReplaceTrash.replacedRemoteID != uploaded.id {
+                try store.setState(
+                    pendingReplaceTrash.scope + ".pendingReplaceTrash." + pendingReplaceTrash.replacedRemoteID,
+                    PendingReplacedRemoteCleanup(
+                        assetID: asset.id,
+                        replacedRemoteID: pendingReplaceTrash.replacedRemoteID,
+                        replacementRemoteID: uploaded.id,
+                        expectedSHA256: pendingReplaceTrash.expectedSHA256
+                    )
+                )
             }
             guard current != before else { return (false, nil) }
             var cacheRenameError: (any Error)?
@@ -4124,6 +5206,19 @@ extension DriveSyncEngine {
         }
         if let cacheRenameError { throw cacheRenameError }
         return deletedInFlight
+    }
+
+    private nonisolated static func verifyUploadedChecksum(
+        _ uploaded: RemoteDriveFile,
+        expectedMD5: String,
+        fileName: String
+    ) throws {
+        if let remoteMD5 = uploaded.md5Checksum, !remoteMD5.isEmpty,
+           remoteMD5.caseInsensitiveCompare(expectedMD5) != .orderedSame {
+            throw DriveTransportError.invalidResponse(
+                "上传校验失败：「\(fileName)」云端校验值与本地快照不一致，请重试同步。"
+            )
+        }
     }
 
     private nonisolated static func uploadWithConflictRetry(
@@ -4167,19 +5262,33 @@ extension DriveSyncEngine {
         _ id: UUID,
         layout: Layout,
         transport: any DriveTransport,
+        inventoryFiles: inout [String: RemoteDriveFile],
         path: Set<UUID>,
         resolved: inout [UUID: String],
         renamedPrefixes: inout [(old: String, new: String)]
     ) async throws -> String {
         if let result = resolved[id] { return result }
         guard !path.contains(id) else { throw DriveTransportError.invalidResponse("Folder hierarchy contains a cycle.") }
-        guard let folder = try await database.folder(id: id) else { return layout.inbox }
-        let parent = if let parentID = folder.parentID {
-            try await resolveFolder(parentID, layout: layout, transport: transport, path: path.union([id]), resolved: &resolved, renamedPrefixes: &renamedPrefixes)
+        guard let initialFolder = try await database.folder(id: id) else { return layout.inbox }
+        let parent = if let parentID = initialFolder.parentID {
+            try await resolveFolder(
+                parentID,
+                layout: layout,
+                transport: transport,
+                inventoryFiles: &inventoryFiles,
+                path: path.union([id]),
+                resolved: &resolved,
+                renamedPrefixes: &renamedPrefixes
+            )
         } else { layout.root }
+        // Re-fetch after resolving parent because a path-based ancestor rename cascades `driveFolderID`
+        // in SQLite and updates `inventoryFiles` in place.
+        guard let folder = try await database.folder(id: id) else { return layout.inbox }
         let result: RemoteDriveFile
         var movedFromKnown: String?
-        if let known = folder.driveFolderID {
+        if let known = folder.driveFolderID,
+           Self.isRemoteIDWithinTargetRoot(known, layoutRoot: layout.root, transport: transport),
+           inventoryFiles[known] != nil {
             do {
                 result = try await transport.moveFile(fileID: known, fromParentID: nil, toParentID: parent, newName: folder.name)
                 if result.id != known {
@@ -4227,6 +5336,7 @@ extension DriveSyncEngine {
         }
         if let renamedPrefix {
             renamedPrefixes.append(renamedPrefix)
+            inventoryFiles = Self.applyingRenamedPrefixes([renamedPrefix], to: inventoryFiles)
         }
         resolved[id] = result.id
         return result.id
@@ -4241,10 +5351,96 @@ extension DriveSyncEngine {
     }
 
     private func remoteFileHash(fileID: String, transport: any DriveTransport) async throws -> String {
-        let probe = media.staging.appending(path: "verify-\(UUID().uuidString)")
+        try await Self.remoteFileHashStatic(fileID: fileID, transport: transport, staging: media.staging)
+    }
+
+    private nonisolated static func remoteFileHashStatic(
+        fileID: String,
+        transport: any DriveTransport,
+        staging: URL
+    ) async throws -> String {
+        let probe = staging.appending(path: "verify-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: probe) }
         try await transport.downloadFile(fileID: fileID, to: probe)
         return try MediaPipeline.digests(probe).sha256
+    }
+
+    /// Re-verifies fresh remote metadata (and live SHA-256 on transports without `md5Checksum`)
+    /// immediately before trashing a content-tombstone candidate so a concurrent overwrite between
+    /// initial verification and trash never destroys new bytes. Returns `true` if trashed/absent,
+    /// `false` if the remote object changed concurrently and must be preserved.
+    private nonisolated static func trashContentVerifiedRemoteFile(
+        _ candidate: ContentVerifiedTrashCandidate,
+        transport: any DriveTransport,
+        staging: URL
+    ) async throws -> Bool {
+        let file = candidate.file
+        var verifiedFreshMD5 = false
+        if let parentID = file.parents.first, !parentID.isEmpty {
+            let siblings: [RemoteDriveFile]
+            do {
+                siblings = try await transport.listFiles(inFolderID: parentID)
+            } catch DriveTransportError.fileNotFound {
+                return true
+            } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+                return true
+            }
+            guard let fresh = siblings.first(where: { $0.id == file.id }) else {
+                // Either already gone or moved concurrently; never blindly trash by ID.
+                return false
+            }
+            if let expectedMD5 = candidate.expectedMD5, !expectedMD5.isEmpty {
+                if let freshMD5 = fresh.md5Checksum, !freshMD5.isEmpty {
+                    guard freshMD5.caseInsensitiveCompare(expectedMD5) == .orderedSame else { return false }
+                    verifiedFreshMD5 = true
+                }
+            } else if let priorMD5 = file.md5Checksum, !priorMD5.isEmpty,
+                      let freshMD5 = fresh.md5Checksum, !freshMD5.isEmpty {
+                guard freshMD5.caseInsensitiveCompare(priorMD5) == .orderedSame else { return false }
+                verifiedFreshMD5 = true
+            }
+            if let priorSize = file.size, let freshSize = fresh.size, priorSize != freshSize {
+                return false
+            }
+            if let priorMod = file.modifiedTime, let freshMod = fresh.modifiedTime, priorMod != freshMod {
+                return false
+            }
+        }
+        if !verifiedFreshMD5 {
+            let liveHash: String
+            do {
+                liveHash = try await remoteFileHashStatic(fileID: file.id, transport: transport, staging: staging)
+            } catch DriveTransportError.fileNotFound {
+                return true
+            } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+                return true
+            }
+            guard liveHash == candidate.expectedSHA256 else { return false }
+        }
+        try await trashIfPresentStatic(file.id, transport: transport)
+        return true
+    }
+
+    /// Verifies that a path-addressed remote entry (`mounted-path:`, etc.) still matches one of the
+    /// deleted content SHA-256 digests immediately before trashing it. Returns `true` if trashed or
+    /// already absent, `false` if a brand-new file now occupies that path.
+    private nonisolated static func trashPathBoundRemoteFile(
+        remoteID: String,
+        expectedSHA256s: Set<String>,
+        transport: any DriveTransport,
+        staging: URL
+    ) async throws -> Bool {
+        let liveHash: String
+        do {
+            liveHash = try await remoteFileHashStatic(fileID: remoteID, transport: transport, staging: staging)
+        } catch DriveTransportError.fileNotFound {
+            return true
+        } catch DriveTransportError.httpError(statusCode: 404, message: _) {
+            return true
+        }
+        guard expectedSHA256s.contains(liveHash) else { return false }
+        try await trashIfPresentStatic(remoteID, transport: transport)
+        return true
     }
 
     private static func nextAvailableFileName(

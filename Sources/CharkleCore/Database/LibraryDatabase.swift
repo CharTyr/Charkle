@@ -1,4 +1,5 @@
 import Accelerate
+import Darwin
 import Foundation
 import Vision
 
@@ -68,8 +69,29 @@ public final actor LibraryDatabase {
     private var transactionDepth = 0
 
     public init(path: String = ":memory:") throws {
-        let connection = try SQLiteConnection(path: path)
         let isMemory = (path == ":memory:")
+        // Validate schema version purely read-only BEFORE opening a read-write SQLite connection
+        // (which could trigger a passive WAL checkpoint on close or write `journal_mode = WAL`):
+        // 1. When no non-empty `-wal` exists, read the 100-byte SQLite header via POSIX O_RDONLY
+        //    (safe for both `DELETE` mode and single-file `WAL` backups without `-wal`/`-shm`,
+        //    which `SQLITE_OPEN_READONLY` rejects).
+        // 2. When a non-empty `-wal` exists alongside `-shm`, probe `PRAGMA user_version` via
+        //    `SQLITE_OPEN_READONLY` (reads uncheckpointed WAL frames without checkpointing on close).
+        // 3. When a non-empty `-wal` exists WITHOUT `-shm`, parse committed WAL page-1 frames
+        //    purely read-only via POSIX O_RDONLY without creating `-shm` or checkpointing `-wal`.
+        if !isMemory && !path.isEmpty {
+            if let precheckedVersion = Self.probeUserVersionReadOnly(atPath: path),
+               precheckedVersion > Self.schemaVersion {
+                throw LibraryDatabaseError("Library schema \(precheckedVersion) requires a newer version of Charkle.")
+            }
+        }
+        let connection = try SQLiteConnection(path: path)
+        // Always validate `PRAGMA user_version` BEFORE executing `PRAGMA journal_mode = WAL` or any
+        // other write-side PRAGMA so rejecting a newer-schema database never alters journal mode.
+        let initialVersion = try connection.query("PRAGMA user_version") { $0.integer(0) }.first ?? 0
+        guard initialVersion <= Self.schemaVersion else {
+            throw LibraryDatabaseError("Library schema \(initialVersion) requires a newer version of Charkle.")
+        }
         try connection.script("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA journal_size_limit = 16777216;")
         if !isMemory {
             let journalMode = (try? connection.query("PRAGMA journal_mode") { $0.text(0) }.first)?.lowercased()
@@ -77,10 +99,6 @@ public final actor LibraryDatabase {
                 try connection.script("PRAGMA journal_mode = WAL;")
             }
             try? connection.script("PRAGMA mmap_size = 134217728; PRAGMA cache_size = -32000;")
-        }
-        let initialVersion = try connection.query("PRAGMA user_version") { $0.integer(0) }.first ?? 0
-        guard initialVersion <= Self.schemaVersion else {
-            throw LibraryDatabaseError("Library schema \(initialVersion) requires a newer version of Charkle.")
         }
         if initialVersion < Self.schemaVersion {
             try connection.script("BEGIN IMMEDIATE")
@@ -179,6 +197,157 @@ public final actor LibraryDatabase {
     }
 
     public init(url: URL) throws { try self.init(path: url.path) }
+
+    /// Determines the authoritative `user_version` of an on-disk SQLite database without performing
+    /// any write, creating `-shm`/`-wal`, or triggering a WAL checkpoint on close.
+    private static func probeUserVersionReadOnly(atPath path: String) -> Int64? {
+        let walPath = path + "-wal"
+        var walStat = stat()
+        let hasNonEmptyWAL = (stat(walPath, &walStat) == 0 && walStat.st_size > 0)
+        if !hasNonEmptyWAL {
+            return readMainHeaderUserVersion(atPath: path)
+        }
+        let shmPath = path + "-shm"
+        var shmStat = stat()
+        if stat(shmPath, &shmStat) == 0,
+           let ro = try? SQLiteConnection(path: path, readOnly: true),
+           let version = try? ro.query("PRAGMA user_version", read: { $0.integer(0) }).first {
+            return version
+        }
+        if let walVersion = readCommittedWALPage1UserVersion(walPath: walPath) {
+            return walVersion
+        }
+        return readMainHeaderUserVersion(atPath: path)
+    }
+
+    private static func readMainHeaderUserVersion(atPath path: String) -> Int64? {
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+
+        var header = [UInt8](repeating: 0, count: 100)
+        var totalRead = 0
+        let targetCount = header.count
+        while totalRead < targetCount {
+            let count = header.withUnsafeMutableBytes { buf -> Int in
+                guard let base = buf.baseAddress else { return -1 }
+                return read(fd, base.advanced(by: totalRead), buf.count - totalRead)
+            }
+            if count < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if count == 0 { break }
+            totalRead += count
+        }
+        guard totalRead == 100 else { return nil }
+        let magic: [UInt8] = Array("SQLite format 3\0".utf8)
+        guard header.starts(with: magic) else { return nil }
+        return header.withUnsafeBytes { decodeBEInt32($0, offset: 60) }
+    }
+
+    /// Reads committed Page 1 frames from a SQLite `-wal` file purely read-only (verifying magic,
+    /// format version, header checksum, per-frame salts, and cumulative frame checksums per SQLite
+    /// WAL format specification) so uncheckpointed `user_version` bumps without `-shm` are detected
+    /// without opening a read-write handle or triggering a close-time checkpoint.
+    private static func readCommittedWALPage1UserVersion(walPath: String) -> Int64? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: walPath), options: [.mappedIfSafe]),
+              data.count >= 32 else {
+            return nil
+        }
+        return data.withUnsafeBytes { bytes -> Int64? in
+            let magic = decodeBEUInt32(bytes, offset: 0)
+            let bigEndianChecksum: Bool
+            switch magic {
+            case 0x377F_0682: bigEndianChecksum = false
+            case 0x377F_0683: bigEndianChecksum = true
+            default: return nil
+            }
+            guard decodeBEUInt32(bytes, offset: 4) == 3_007_000 else { return nil }
+            let pageSize = Int(decodeBEUInt32(bytes, offset: 8))
+            guard pageSize >= 512, pageSize <= 65_536, (pageSize & (pageSize - 1)) == 0 else { return nil }
+
+            let salt1 = decodeBEUInt32(bytes, offset: 16)
+            let salt2 = decodeBEUInt32(bytes, offset: 20)
+            let expectedHeaderS0 = decodeBEUInt32(bytes, offset: 24)
+            let expectedHeaderS1 = decodeBEUInt32(bytes, offset: 28)
+
+            var s0: UInt32 = 0
+            var s1: UInt32 = 0
+            updateWALChecksum(bytes, range: 0..<24, bigEndian: bigEndianChecksum, s0: &s0, s1: &s1)
+            guard s0 == expectedHeaderS0 && s1 == expectedHeaderS1 else { return nil }
+
+            let sqliteMagic: [UInt8] = Array("SQLite format 3\0".utf8)
+            let frameSize = 24 + pageSize
+            var offset = 32
+            var pendingPage1Version: Int64?
+            var committedPage1Version: Int64?
+
+            while offset + frameSize <= bytes.count {
+                let pageNumber = decodeBEUInt32(bytes, offset: offset)
+                let dbSizeAfterCommit = decodeBEUInt32(bytes, offset: offset + 4)
+                let frameSalt1 = decodeBEUInt32(bytes, offset: offset + 8)
+                let frameSalt2 = decodeBEUInt32(bytes, offset: offset + 12)
+                guard frameSalt1 == salt1 && frameSalt2 == salt2 else { break }
+
+                let expectedFrameS0 = decodeBEUInt32(bytes, offset: offset + 16)
+                let expectedFrameS1 = decodeBEUInt32(bytes, offset: offset + 20)
+                updateWALChecksum(bytes, range: offset..<(offset + 8), bigEndian: bigEndianChecksum, s0: &s0, s1: &s1)
+                updateWALChecksum(bytes, range: (offset + 24)..<(offset + frameSize), bigEndian: bigEndianChecksum, s0: &s0, s1: &s1)
+                guard s0 == expectedFrameS0 && s1 == expectedFrameS1 else { break }
+
+                if pageNumber == 1 {
+                    let pageStart = offset + 24
+                    if bytes[pageStart..<(pageStart + 16)].elementsEqual(sqliteMagic) {
+                        pendingPage1Version = decodeBEInt32(bytes, offset: pageStart + 60)
+                    }
+                }
+                if dbSizeAfterCommit > 0 {
+                    if let pending = pendingPage1Version {
+                        committedPage1Version = pending
+                        pendingPage1Version = nil
+                    }
+                }
+                offset += frameSize
+            }
+            return committedPage1Version
+        }
+    }
+
+    private static func decodeBEUInt32(_ bytes: UnsafeRawBufferPointer, offset: Int) -> UInt32 {
+        (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+    }
+
+    private static func decodeLEUInt32(_ bytes: UnsafeRawBufferPointer, offset: Int) -> UInt32 {
+        UInt32(bytes[offset])
+            | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16)
+            | (UInt32(bytes[offset + 3]) << 24)
+    }
+
+    private static func decodeBEInt32(_ bytes: UnsafeRawBufferPointer, offset: Int) -> Int64 {
+        Int64(Int32(bitPattern: decodeBEUInt32(bytes, offset: offset)))
+    }
+
+    private static func updateWALChecksum(
+        _ bytes: UnsafeRawBufferPointer,
+        range: Range<Int>,
+        bigEndian: Bool,
+        s0: inout UInt32,
+        s1: inout UInt32
+    ) {
+        var idx = range.lowerBound
+        while idx + 8 <= range.upperBound {
+            let x0 = bigEndian ? decodeBEUInt32(bytes, offset: idx) : decodeLEUInt32(bytes, offset: idx)
+            let x1 = bigEndian ? decodeBEUInt32(bytes, offset: idx + 4) : decodeLEUInt32(bytes, offset: idx + 4)
+            s0 = s0 &+ x0 &+ s1
+            s1 = s1 &+ x1 &+ s0
+            idx += 8
+        }
+    }
 
     private static let schemaVersion = 5
 

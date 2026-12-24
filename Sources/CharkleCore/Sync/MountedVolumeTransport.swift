@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-public final actor MountedVolumeTransport: DriveTransport {
+public final actor MountedVolumeTransport: DriveTransport, AtomicStagedReplaceTransport {
     public nonisolated let displayName: String
     private let mount: URL
     private let rootSegments: [String]
@@ -113,7 +113,37 @@ public final actor MountedVolumeTransport: DriveTransport {
         try DriveFiles.validateName(name)
         let target = folder.appending(path: name)
         try verifyMount()
-        if source.path != target.path { try FileManager.default.moveItem(at: source, to: target) }
+        if source.standardizedFileURL.path != target.standardizedFileURL.path {
+            let isCaseOnlyRename = source.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path
+                && source.lastPathComponent.caseInsensitiveCompare(name) == .orderedSame
+            if !isCaseOnlyRename && GDirectIntegration.statInfo(target, followLinks: false) != nil {
+                throw DriveTransportError.fileAlreadyExists(name)
+            }
+            do {
+                try FileManager.default.moveItem(at: source, to: target)
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                throw DriveTransportError.fileAlreadyExists(name)
+            } catch let error as POSIXError where error.code == .EEXIST {
+                throw DriveTransportError.fileAlreadyExists(name)
+            }
+        }
+        return try metadata(target, parentID: toParentID)
+    }
+
+    func replaceFileAtomically(
+        stagedFileID: String,
+        toParentID: String,
+        targetName: String
+    ) throws -> RemoteDriveFile {
+        let source = try locate(stagedFileID)
+        let folder = try locate(toParentID)
+        try DriveFiles.validateName(targetName)
+        let target = folder.appending(path: targetName)
+        try verifyMount()
+        if source.standardizedFileURL.path != target.standardizedFileURL.path {
+            try DriveFiles.installStagedFile(source, at: target, removeStaging: true)
+        }
+        locations.removeValue(forKey: stagedFileID)
         return try metadata(target, parentID: toParentID)
     }
 

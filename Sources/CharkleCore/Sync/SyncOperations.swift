@@ -101,6 +101,142 @@ struct DeletedAssetFingerprint: Codable, Hashable, Sendable {
     let deletedAt: Date
 }
 
+/// Content-bound tombstone for `deleted.drive.<remoteID>` entries. Decodes legacy boolean `true`/`false`
+/// values seamlessly so existing databases remain compatible (without failing prefix scans on `false`)
+/// while path-based transports can verify that a remote path still holds the deleted content before removing it.
+struct DeletedDriveMarker: Codable, Hashable, Sendable {
+    let sha256: String?
+    let fileSizeBytes: Int64?
+    let deletedAt: Date?
+    let isActive: Bool
+
+    init(
+        sha256: String? = nil,
+        fileSizeBytes: Int64? = nil,
+        deletedAt: Date? = Date(),
+        isActive: Bool = true
+    ) {
+        self.sha256 = sha256?.isEmpty == false ? sha256 : nil
+        self.fileSizeBytes = fileSizeBytes.flatMap { $0 > 0 ? $0 : nil }
+        self.deletedAt = deletedAt
+        self.isActive = isActive
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case sha256
+        case fileSizeBytes
+        case deletedAt
+        case isActive
+    }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let flag = try? single.decode(Bool.self) {
+            self.sha256 = nil
+            self.fileSizeBytes = nil
+            self.deletedAt = nil
+            self.isActive = flag
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawSHA = try c.decodeIfPresent(String.self, forKey: .sha256)
+        self.sha256 = rawSHA?.isEmpty == false ? rawSHA : nil
+        let rawSize = try c.decodeIfPresent(Int64.self, forKey: .fileSizeBytes)
+        self.fileSizeBytes = rawSize.flatMap { $0 > 0 ? $0 : nil }
+        self.deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
+        self.isActive = try c.decodeIfPresent(Bool.self, forKey: .isActive) ?? true
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(sha256, forKey: .sha256)
+        try c.encodeIfPresent(fileSizeBytes, forKey: .fileSizeBytes)
+        try c.encodeIfPresent(deletedAt, forKey: .deletedAt)
+        if !isActive {
+            try c.encode(false, forKey: .isActive)
+        }
+    }
+}
+
+/// Durable tracker for a superseded remote file ID during non-destructive ID-based replacement.
+/// Kept in SQLite from the moment the new `replacementRemoteID` is bound until AFTER `pushOps`
+/// (or secondary replica persistence) publishes it, so peers never see the old ID vanish first and
+/// an interrupted sync never re-discovers the superseded file as a duplicate.
+struct PendingReplacedRemoteCleanup: Codable, Hashable, Sendable {
+    let assetID: UUID
+    let replacedRemoteID: String
+    let replacementRemoteID: String
+    let expectedSHA256: String?
+
+    init(
+        assetID: UUID,
+        replacedRemoteID: String,
+        replacementRemoteID: String,
+        expectedSHA256: String? = nil
+    ) {
+        self.assetID = assetID
+        self.replacedRemoteID = replacedRemoteID
+        self.replacementRemoteID = replacementRemoteID
+        self.expectedSHA256 = expectedSHA256?.isEmpty == false ? expectedSHA256 : nil
+    }
+}
+
+/// Durable tracker for a superseded remote file ID on a secondary backend replica.
+/// Decodes legacy plain-string IDs seamlessly while carrying optional `expectedSHA256`
+/// so path-based secondary backends verify content before trashing superseded paths.
+struct PendingSecondaryReplacedRemoteCleanup: Codable, Hashable, Sendable {
+    let remoteID: String
+    let expectedSHA256: String?
+
+    init(remoteID: String, expectedSHA256: String? = nil) {
+        self.remoteID = remoteID
+        self.expectedSHA256 = expectedSHA256?.isEmpty == false ? expectedSHA256 : nil
+    }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let legacyID = try? single.decode(String.self) {
+            self.remoteID = legacyID
+            self.expectedSHA256 = nil
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.remoteID = try c.decode(String.self, forKey: .remoteID)
+        let rawSHA = try c.decodeIfPresent(String.self, forKey: .expectedSHA256)
+        self.expectedSHA256 = rawSHA?.isEmpty == false ? rawSHA : nil
+    }
+}
+
+/// Content-bound local delete target for `local.delete.asset.<uuid>` entries on `MountedVolumeTransport`.
+/// Decodes legacy plain-string path values for backwards compatibility.
+struct LocalMountedDeleteTarget: Codable, Hashable, Sendable {
+    let remoteID: String
+    let sha256: String?
+    let fileSizeBytes: Int64?
+
+    init(remoteID: String, sha256: String? = nil, fileSizeBytes: Int64? = nil) {
+        self.remoteID = remoteID
+        self.sha256 = sha256?.isEmpty == false ? sha256 : nil
+        self.fileSizeBytes = fileSizeBytes.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let legacyPath = try? single.decode(String.self) {
+            self.remoteID = legacyPath
+            self.sha256 = nil
+            self.fileSizeBytes = nil
+            return
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.remoteID = try c.decode(String.self, forKey: .remoteID)
+        let rawSHA = try c.decodeIfPresent(String.self, forKey: .sha256)
+        self.sha256 = rawSHA?.isEmpty == false ? rawSHA : nil
+        let rawSize = try c.decodeIfPresent(Int64.self, forKey: .fileSizeBytes)
+        self.fileSizeBytes = rawSize.flatMap { $0 > 0 ? $0 : nil }
+    }
+}
+
 struct DeletedFolderFingerprint: Codable, Hashable, Sendable {
     let folderID: UUID
     let normalizedPath: String
@@ -221,7 +357,15 @@ extension LibraryDatabase {
         }
         let existing = try asset(id: value.id)
         var asset = value
-        var prior = existing
+        let pendingConflictOpKey = "pending.conflictOp." + value.id.uuidString
+        let isDeferredConflictCreation = (try state(pendingConflictOpKey, as: Bool.self)) == true
+        if isDeferredConflictCreation && !projectLocation {
+            // Preserve `pending.conflictOp.<id>` when background metadata/EXIF enrichment updates
+            // the local row before the initial `projectLocation: true` creation op is emitted.
+            try put(value)
+            return value
+        }
+        var prior = isDeferredConflictCreation ? nil : existing
         // Inodes identify files within one mounted filesystem view.
         if asset.driveFileID?.hasPrefix("mounted-") == true { asset.driveFileID = prior?.driveFileID }
         if prior?.driveFileID?.hasPrefix("mounted-") == true {
@@ -236,6 +380,9 @@ extension LibraryDatabase {
         )
         if !delta.isEmpty {
             try record(.asset(delta), projectLocation: projectLocation, localAssetOverrides: overrides)
+        }
+        if isDeferredConflictCreation {
+            try setState(pendingConflictOpKey, Optional<Bool>.none)
         }
         var saved = try self.asset(id: value.id) ?? value
         let needsLocalMetadataWrite = (delta.isEmpty && existing == nil)
@@ -353,10 +500,17 @@ extension LibraryDatabase {
             if clocks.deleted {
                 // Even when a delete op arrived before an older create/bind op from another device,
                 // harvest its driveFileID and contentHash so reconciliation never resurrects a deleted file.
-                if let driveID = Self.decodeNonEmptyStringField(delta.fields["driveFileID"]) {
-                    try setState("deleted.drive." + driveID, true)
+                let harvestedHash = Self.decodeNonEmptyStringField(delta.fields["contentHash"])
+                let harvestedSize: Int64? = delta.fields["fileSizeBytes"].flatMap {
+                    try? JSONDecoder().decode(Int64.self, from: $0)
                 }
-                if let hash = Self.decodeNonEmptyStringField(delta.fields["contentHash"]),
+                if let driveID = Self.decodeNonEmptyStringField(delta.fields["driveFileID"]) {
+                    try setState(
+                        "deleted.drive." + driveID,
+                        DeletedDriveMarker(sha256: harvestedHash, fileSizeBytes: harvestedSize, deletedAt: date)
+                    )
+                }
+                if let hash = harvestedHash,
                    try state("deleted.content." + hash, as: DeletedAssetFingerprint.self) == nil {
                     let deletedName = Self.decodeNonEmptyStringField(delta.fields["fileName"]) ?? ""
                     let fp = DeletedAssetFingerprint(
@@ -480,17 +634,27 @@ extension LibraryDatabase {
             }
         case .deleteAsset(let id, let driveID):
             let existingAsset = try asset(id: id)
+            let marker = DeletedDriveMarker(
+                sha256: existingAsset?.contentHash,
+                fileSizeBytes: existingAsset?.fileSizeBytes,
+                deletedAt: date
+            )
             if let existingRemote = existingAsset?.driveFileID, !existingRemote.isEmpty {
-                try setState("deleted.drive." + existingRemote, true)
+                try setState("deleted.drive." + existingRemote, marker)
             }
             if let driveID, !driveID.isEmpty {
-                try setState("deleted.drive." + driveID, true)
+                try setState("deleted.drive." + driveID, marker)
             }
             if let existingAsset, !existingAsset.contentHash.isEmpty {
+                let existingFP = try state(
+                    "deleted.content." + existingAsset.contentHash,
+                    as: DeletedAssetFingerprint.self
+                )
+                let preservedMD5 = (existingFP?.sha256 == existingAsset.contentHash) ? existingFP?.md5 : nil
                 let fp = DeletedAssetFingerprint(
                     assetID: id,
                     sha256: existingAsset.contentHash,
-                    md5: nil,
+                    md5: preservedMD5,
                     fileName: existingAsset.fileName,
                     deletedAt: date
                 )
@@ -498,6 +662,7 @@ extension LibraryDatabase {
             }
             try tombstone("asset", id: id, stamp: stamp)
             try removeAsset(id)
+            try setState("pending.conflictOp." + id.uuidString, Optional<Bool>.none)
             try setState("media.cleanup." + id.uuidString, existingAsset.map { JSONValue.string($0.fileName) } ?? .bool(true))
             try setState("deferred.vector." + id.uuidString, Optional<[SyncOperation]>.none)
             try markProjection("thumbnails", id: id)

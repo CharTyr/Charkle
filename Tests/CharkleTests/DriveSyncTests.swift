@@ -451,11 +451,11 @@ struct DriveSyncTests {
         #expect(try Data(contentsOf: original) == edit)
         let report = try await pair.a.syncNow()
         #expect(report.contentConflicts.isEmpty)
-        #expect(try await pair.transport.downloadData(fileID: driveID) == edit)
-        #expect(try await pair.transport.listFiles(inFolderID: inbox.id).map(\.id) == [driveID])
         let saved = try #require(try await pair.a.database.asset(id: asset.id))
+        let updatedDriveID = try #require(saved.driveFileID)
+        #expect(try await pair.transport.downloadData(fileID: updatedDriveID) == edit)
+        #expect(try await pair.transport.listFiles(inFolderID: inbox.id).map(\.id) == [updatedDriveID])
         #expect(try await pair.a.database.pendingContentAssetIDs().isEmpty)
-        #expect(saved.driveFileID == driveID)
         #expect(saved.fileName == asset.fileName)
         #expect(saved.contentHash == pending.contentHash)
         #expect(!FileManager.default.fileExists(atPath: original.path))
@@ -497,7 +497,7 @@ struct DriveSyncTests {
         defer { pair.cleanup() }
         let folder = try await pair.a.createFolder(name: "Drafts", parentID: nil)
         let asset = try await syncedDocument(on: pair.a, folderID: folder.id)
-        let driveID = try #require(asset.driveFileID)
+        _ = try #require(asset.driveFileID)
         _ = try await pair.b.syncNow()
         let original = try await pair.a.originalURL(for: asset.id)
         let peerOriginal = try await pair.b.originalURL(for: asset.id)
@@ -507,11 +507,12 @@ struct DriveSyncTests {
         try await pair.b.database.setState("hlc", pending.updatedHLC + 1_024)
         _ = try await writeContent(remoteBytes, at: peerOriginal, assetID: asset.id, on: pair.b)
         _ = try await pair.b.syncNow()
+        let peerDriveID = try #require(try await pair.b.database.asset(id: asset.id)?.driveFileID)
         let root = try await pair.folders().root
         let folders = try await pair.transport.listFiles(inFolderID: root.id)
         let remoteFolder = try #require(folders.first { $0.name == "Drafts" })
         let remoteFiles = try await pair.transport.listFiles(inFolderID: remoteFolder.id)
-        let remoteFile = try #require(remoteFiles.first { $0.id == driveID })
+        let remoteFile = try #require(remoteFiles.first { $0.id == peerDriveID })
         let remoteDate = try #require(remoteFile.modifiedTime)
         let localDate = remoteDate.addingTimeInterval(localIsNewer ? 120 : -120)
         try FileManager.default.setAttributes([.modificationDate: localDate], ofItemAtPath: original.path)
@@ -536,8 +537,10 @@ struct DriveSyncTests {
         #expect(try Data(contentsOf: copyURL) == remoteBytes)
         #expect(media.thumbnailURL(for: copy.id, tier: .grid520) != nil)
         #expect(try Data(contentsOf: original) == localBytes)
-        #expect(try await pair.a.database.asset(id: asset.id)?.contentHash == pending.contentHash)
-        #expect(try await pair.transport.downloadData(fileID: driveID) == localBytes)
+        let updatedOriginal = try #require(try await pair.a.database.asset(id: asset.id))
+        let updatedDriveID = try #require(updatedOriginal.driveFileID)
+        #expect(updatedOriginal.contentHash == pending.contentHash)
+        #expect(try await pair.transport.downloadData(fileID: updatedDriveID) == localBytes)
         #expect(try await pair.transport.listFiles(inFolderID: remoteFolder.id).count == 1)
 
         // The drain triggered by syncNow also handles conflicts left by a prior low-level sync.
@@ -560,9 +563,9 @@ struct DriveSyncTests {
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
         #expect(primary.versionStack?.changeNote == nil)
         #expect(older.versionStack?.changeNote == "同步冲突 · \(source)于 \(formatter.string(from: savedAt)) 保存")
-        #expect(savedOriginal.driveFileID == driveID)
+        #expect(savedOriginal.driveFileID == updatedDriveID)
         let copyDriveID = try #require(savedCopy.driveFileID)
-        #expect(copyDriveID != driveID)
+        #expect(copyDriveID != updatedDriveID)
         #expect(try await pair.transport.downloadData(fileID: copyDriveID) == remoteBytes)
         let uploaded = try await pair.transport.listFiles(inFolderID: remoteFolder.id)
         #expect(uploaded.count == 2)
@@ -655,7 +658,8 @@ struct DriveSyncTests {
 
         _ = try await writeContent(secondEdit, at: original, assetID: asset.id, on: pair.a)
         #expect(try await pair.a.syncNow().contentConflicts.isEmpty)
-        #expect(try await pair.transport.downloadData(fileID: driveID) == secondEdit)
+        let updatedDriveID = try #require(try await pair.a.database.asset(id: asset.id)?.driveFileID)
+        #expect(try await pair.transport.downloadData(fileID: updatedDriveID) == secondEdit)
     }
 
     private func syncedDocument(on engine: LiveCharkleEngine, folderID: UUID? = nil) async throws -> AssetRecord {
