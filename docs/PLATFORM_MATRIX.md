@@ -48,12 +48,12 @@
 | **原件内容替换与同步冲突入历史版本** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 📋 | 📋 | — |
 | **原位外部编辑检测与自动刷新** | ✅（`v1.6.1`） | —（系统打开交接） | 📋 | —（私有原件只读交接） | — |
 | **系统打开原件、标题联动改名与本地导入复制/移动** | ✅（`v1.6.1`） | ✅（`v1.6.1`，系统打开方式与「文件」导入） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
-| **连接（索引）式本地素材导入与仅云同步携带原件** | ✅（`v1.6.1`） | —（移动端沙盒不适用） | 📋（见 `12-03-windows-linked-original-import-cloud-sync`） | —（移动端沙盒不适用） | — |
-| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | ✅（`v1.6.1`） | ✅（Core 租约与单飞进度） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
-| **核心层废纸篓永久删除守卫（R4：非废纸篓原子跳过 + 结构化回执 + 去重豁免）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，接入 `PermanentDeleteResult` 与 C5 文案） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
-| **素材库打开失败阻断恢复页与零写入隔离（R2：移除生产占位回退）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，`MobileLibraryRecoveryView` D5/C6） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
-| **情绪板保存失败保稿、退避自动重试与全路径离开拦截（R1）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，全离开路径 C1–C3 / D2 + 后台刷盘 + R3 分享按项保留重试） | 📋（见 `12-03-windows-data-safety`） | 📋（见 `12-03-android-data-safety`） | — |
-| **首次启动轻量上手引导与移除预置示例种子（两屏向导 / 空库上手卡片 / 一次性情境提示）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，含移除 Swift Core 种子） | 📋（见 `12-03-windows-first-run-quickstart`） | 📋（见 `12-03-android-first-run-quickstart`） | —（暂缓） |
+| **连接（索引）式本地素材导入与仅云同步携带原件** | ✅（`v1.6.1`，`c1ecdbf` 同步加固） | —（移动端沙盒不适用） | 已实现（dev，`e244448` / `53b7f22`） | —（移动端沙盒不适用） | — |
+| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | ✅（`v1.6.1`） | ✅（Core 租约与单飞进度） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | 已实现（dev，`c1add8e` / `e244448`） | — |
+| **核心层废纸篓永久删除守卫（R4：非废纸篓原子跳过 + 结构化回执 + 去重豁免）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，接入 `PermanentDeleteResult` 与 C5 文案） | 已实现（dev，`e244448` / `53b7f22`） | 已实现（dev，`e244448` / `53b7f22`） | — |
+| **素材库打开失败阻断恢复页与零写入隔离（R2：移除生产占位回退）** | ✅（`v1.6.1`，`c1ecdbf` WAL 只读探测） | ✅（`v1.6.1`，`MobileLibraryRecoveryView` D5/C6） | 已实现（dev，`e244448` / `53b7f22`） | 已实现（dev，`e244448` / `53b7f22`） | — |
+| **情绪板保存失败保稿、退避自动重试与全路径离开拦截（R1）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，全离开路径 C1–C3 / D2 + 后台刷盘 + R3 分享按项保留重试） | 已实现（dev，`e244448` / `53b7f22`） | 已实现（dev，`e244448` / `53b7f22` 基线三方合并） | — |
+| **首次启动轻量上手引导与移除预置示例种子（两屏向导 / 空库上手卡片 / 一次性情境提示）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，含移除 Swift Core 种子） | 已实现（dev，`e244448` / `53b7f22`） | 已实现（dev，`e244448`） | —（暂缓） |
 | **平台原生零摩擦采集** | ✅（3 档刘海浮窗 + 全局截图/剪贴板） | ✅（Share Extension + 相册/相机） | ✅（顶边抽屉 + OLE 拖出 + 全局截图） | 🚧（ShareActivity + 磁贴 + 微件） | ✅（浏览器扩展 / 拖拽） |
 | **同机免密浏览器扩展桥接（7 平台社媒批量采集，含抖音 `v1.4.0`）** | ✅（Safari + Chromium） | — | ✅（Chromium / Edge） | — | ✅（REST Token 连接） |
 | **Pure MCP v2（10 工具双通道 `stdio` + Streamable HTTP + `rollback_run`）** | ✅（`charkle-cli`） | — | ✅（`charkle-cli.exe`） | — | 🚧（见 Pure MCP v2 任务单） |
@@ -82,13 +82,13 @@
 ### 当前待推进 / 进行中重点任务（共 23 项）
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
-| [`12-03-windows-first-run-quickstart`](../.trellis/tasks/12-03-windows-first-run-quickstart/prd.md) | Windows / Rust Core | **需求已就绪待认领**（父任务 [`12-03-first-run-quickstart-remove-sample-seed`](../.trellis/tasks/12-03-first-run-quickstart-remove-sample-seed/prd.md)，macOS 参照 `9abf9bd` 已落地） | 停止预置示例内容（与 Android 协同移除 `charkle-core` 种子）、首启向导收拢为两屏（存储 + 悬浮托盘单次示意）、空库上手卡片与 H1–H3 一次性情境小提示 |
-| [`12-03-android-first-run-quickstart`](../.trellis/tasks/12-03-android-first-run-quickstart/prd.md) | Android / Rust Core | **需求已就绪待认领**（父任务 [`12-03-first-run-quickstart-remove-sample-seed`](../.trellis/tasks/12-03-first-run-quickstart-remove-sample-seed/prd.md)，iOS 参照 `d3077b2` 已落地） | 停止预置示例内容（与 Windows 协同移除 `charkle-core` 种子）、空库上手卡片（相册/链接/云同步/系统分享说明）与首次入库长按一次性小提示 |
-| [`12-03-cross-platform-data-safety-failure-states`](../.trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md) | 全原生端（父任务） | **进行中（macOS + iOS 已合入 `dev`，Windows / Android 待认领）** | P0 数据安全与故障态统一契约（C1–C6 / D1–D6）：R4 废纸篓永久删除守卫、R2 阻断式恢复页与零写入隔离、R3 iOS 分享失败保留重试、R1 情绪板保稿/退避自动重试/离开拦截 |
-| [`12-03-windows-data-safety`](../.trellis/tasks/12-03-windows-data-safety/prd.md) | Windows / Rust Core | **规划待认领** | Rust Core 废纸篓永久删除守卫、Tauri 启动失败阻断恢复页与零写入隔离、情绪板保稿/退避自动重试与离开拦截 |
-| [`12-03-android-data-safety`](../.trellis/tasks/12-03-android-data-safety/prd.md) | Android | **规划待认领** | 接入 Rust Core R4 守卫、M3 阻断式恢复页与零写入隔离、情绪板保稿与离开拦截 |
-| [`12-03-windows-batch-export-delivery-and-hash-fixes`](../.trellis/tasks/12-03-windows-batch-export-delivery-and-hash-fixes/prd.md) | Windows / Rust Core | **规划待认领** | 同步 macOS `82d85c2` 审查修复：主后端按需下载强校验 `content_hash`、STA 重入 `GetData(CF_HDROP)` 深度计数不漏交付、下载/交付双阶段面板分离（区分写入失败与交付超时）及单次拖放幂等汇总提示 |
-| [`12-03-windows-linked-original-import-cloud-sync`](../.trellis/tasks/12-03-windows-linked-original-import-cloud-sync/prd.md) | Windows | **规划待认领** | 连接（索引）式本地素材导入：不移动、不复制源文件，NTFS File ID 移位自愈，`LocalOnly` 零外拷、仅云同步时从源目录携带上传原件（见 [`LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md`](LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md)） |
+| [`12-03-windows-first-run-quickstart`](../.trellis/tasks/12-03-windows-first-run-quickstart/prd.md) | Windows / Rust Core | **已随 `e244448` / `53b7f22` 合入 `dev`（待 Windows 真机验收归档）** | 停止预置示例内容（移除 `charkle-core` 种子）、首启向导收拢为两屏、空库上手卡片与 H1–H3 一次性情境小提示 |
+| [`12-03-android-first-run-quickstart`](../.trellis/tasks/12-03-android-first-run-quickstart/prd.md) | Android / Rust Core | **已随 `e244448` 合入 `dev`（待 Android 真机验收归档）** | 停止预置示例内容（移除 `charkle-core` 种子）、空库上手卡片（相册/链接/云同步/系统分享说明）与首次入库长按一次性小提示 |
+| [`12-03-cross-platform-data-safety-failure-states`](../.trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md) | 全原生端（父任务） | **四端代码均已合入 `dev`（macOS + iOS 含 `c1ecdbf` WAL 只读加固，Windows + Android 随 `e244448` / `53b7f22` 落地；待 Win/Android 真机验收收口）** | P0 数据安全与故障态统一契约（C1–C6 / D1–D6）：R4 废纸篓永久删除守卫、R2 阻断式恢复页与零写入隔离、R3 iOS 分享失败保留重试、R1 情绪板保稿/退避自动重试/离开拦截 |
+| [`12-03-windows-data-safety`](../.trellis/tasks/12-03-windows-data-safety/prd.md) | Windows / Rust Core | **已随 `e244448` / `53b7f22` 合入 `dev`（待 Windows 真机验收归档）** | Rust Core 废纸篓永久删除守卫与前端回收站竞态过滤、Tauri 零回退阻断恢复页与 WAL 零改盘拒开、情绪板保稿/退避自动重试与离开拦截 |
+| [`12-03-android-data-safety`](../.trellis/tasks/12-03-android-data-safety/prd.md) | Android | **已随 `e244448` / `53b7f22` 合入 `dev`（待重生 UniFFI 绑定与 Android 真机验收归档）** | 接入 Rust Core R4 守卫、M3 阻断式恢复页与零写入隔离、情绪板基线三方合并保稿与离开拦截、SAF 原地备份交换 |
+| [`12-03-windows-batch-export-delivery-and-hash-fixes`](../.trellis/tasks/12-03-windows-batch-export-delivery-and-hash-fixes/prd.md) | Windows / Rust Core | **已随 `e244448` / `53b7f22` 合入 `dev`（待 Windows 真机验收归档）** | 同步 macOS `82d85c2` 审查修复：主后端按需下载强校验 `content_hash`、STA 重入 `GetData(CF_HDROP)` 深度计数、虚拟流截止时间与失败批次租约释放、双阶段交付面板与单次幂等汇总 |
+| [`12-03-windows-linked-original-import-cloud-sync`](../.trellis/tasks/12-03-windows-linked-original-import-cloud-sync/prd.md) | Windows | **已随 `e244448` / `53b7f22` 合入 `dev`（Apple 同源同步安全随 `c1ecdbf` 同步加固；待 Windows 真机验收归档）** | 连接（索引）式本地素材导入：不移动、不复制源文件，NTFS `OpenFileById` 移位自愈回写 SQLite，`LocalOnly` 零外拷、仅云同步快照上传与墓碑/切账号安全（见 [`LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md`](LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md)） |
 | [`12-01-windows-batch-export-drag-copy-originals`](../.trellis/tasks/12-01-windows-batch-export-drag-copy-originals/prd.md) | Windows | **已随 `3e26817` 落地（待负责人验收归档）** | 无上限原件拖出与 `Ctrl+C` 并发准备、OLE 虚拟文件 + 悬停零阻塞延迟 `CF_HDROP` 云端单次交付、缓存租约与 Fluent 2 下载活动面板 |
 | [`12-01-android-batch-export-share-and-download-activity`](../.trellis/tasks/12-01-android-batch-export-share-and-download-activity/prd.md) | Android | **规划待认领** | 移除分享/外开缩略图回退、画廊多选无上限批量原件分享（`ClipData` 读授权 + 5 分钟缓存租约）与 M3 下载活动浮层 |
 | [`12-01-windows-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-windows-readable-originals-edit-sync-import-mode/prd.md) | Windows | **规划待认领** | 可读原件、外改监听、冲突版本、系统打开、联动改名与回收导入 |

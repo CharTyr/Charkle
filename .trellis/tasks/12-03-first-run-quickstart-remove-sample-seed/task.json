@@ -3,7 +3,7 @@
   "name": "first-run-quickstart-remove-sample-seed",
   "title": "首次启动轻量上手引导与移除内置示例内容",
   "description": "首次打开 Charkle 时以不打扰的方式教会从没用过素材库的用户上手，同时不再预置示例素材、情绪板与文件夹",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": "macos",
@@ -15,7 +15,7 @@
   "branch": null,
   "base_branch": "main",
   "worktree_path": null,
-  "commit": null,
+  "commit": "53b7f22",
   "pr_url": null,
   "subtasks": [],
   "children": [
@@ -26,6 +26,6 @@
   ],
   "parent": null,
   "relatedFiles": [],
-  "notes": "",
+  "notes": "四端均已移除预置示例种子并合入轻量首启引导到 dev（Windows/Android 随 e244448 + 53b7f22），待 Win/Android 真机验收后归档。",
   "meta": {}
 }

@@ -3,7 +3,7 @@
   "name": "android-first-run-quickstart",
   "title": "Android 首次使用轻量上手引导与移除示例内容",
   "description": "Android：停止写入示例内容并移除 FFI 种子导出，空库上手卡片与一次性小提示（派发给 Android 开发者）",
-  "status": "open",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": "android",
@@ -15,12 +15,12 @@
   "branch": null,
   "base_branch": "main",
   "worktree_path": null,
-  "commit": null,
+  "commit": "e244448",
   "pr_url": null,
   "subtasks": [],
   "children": [],
   "parent": "12-03-first-run-quickstart-remove-sample-seed",
   "relatedFiles": [],
-  "notes": "",
+  "notes": "已随 e244448 合入 dev（移除示例种子、空库上手卡片与首次入库长按提示齐备），待 Android 真机/模拟器验收后归档。",
   "meta": {}
 }

@@ -3,7 +3,7 @@
   "name": "cross-platform-data-safety-failure-states",
   "title": "跨端数据安全与失败状态打磨",
   "description": "收口 macOS / iOS / Windows / Android 四端 2026-12-03 打磨审查发现的丢数据（P0）与失败伪装成空/成功（P1）问题；父任务持有需求全集、子任务映射与跨端验收",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": "macos",
@@ -15,7 +15,7 @@
   "branch": null,
   "base_branch": "main",
   "worktree_path": null,
-  "commit": null,
+  "commit": "53b7f22",
   "pr_url": null,
   "subtasks": [],
   "children": [
@@ -26,6 +26,6 @@
   ],
   "parent": null,
   "relatedFiles": [],
-  "notes": "",
+  "notes": "四端代码均已合入 dev（Windows/Android 随 e244448 + 53b7f22，Apple WAL/同步安全随 c1ecdbf 加固），待 Win/Android 真机验收后归档。",
   "meta": {}
 }

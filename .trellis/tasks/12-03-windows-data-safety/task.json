@@ -3,7 +3,7 @@
   "name": "windows-data-safety",
   "title": "Windows 数据安全：情绪板保存、库打不开恢复页与回收站删除竞态",
   "description": "Windows 端 R1/R2 与 Rust 核心 R4 守卫：情绪板保存失败保留草稿与离开确认、启动失败不再无声闪退、清空回收站竞态与核心回收站校验",
-  "status": "open",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": "windows",
@@ -15,12 +15,12 @@
   "branch": null,
   "base_branch": "main",
   "worktree_path": null,
-  "commit": null,
+  "commit": "53b7f22",
   "pr_url": null,
   "subtasks": [],
   "children": [],
   "parent": "12-03-cross-platform-data-safety-failure-states",
   "relatedFiles": [],
-  "notes": "",
+  "notes": "已随 e244448 + 53b7f22 合入 dev（含 R1 保稿拦截、R2 零回退恢复页、WAL 零改盘拒开、R4 核心守卫与前端回收站竞态过滤），待 Windows 真机验收后归档。",
   "meta": {}
 }

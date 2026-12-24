@@ -3,7 +3,7 @@
   "name": "windows-linked-original-import-cloud-sync",
   "title": "Windows 连接（索引）式本地素材导入与仅云同步上传对齐",
   "description": "对齐 macOS 连接（索引）式本地导入（bd03982）：不移动、不复制源文件，平时原件保留在源目录，仅在启用云同步时上传携带原件。",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": null,
   "scope": "windows",
   "package": "windows",
@@ -15,12 +15,12 @@
   "branch": null,
   "base_branch": "main",
   "worktree_path": null,
-  "commit": null,
+  "commit": "53b7f22",
   "pr_url": null,
   "subtasks": [],
   "children": [],
   "parent": null,
   "relatedFiles": [],
-  "notes": "",
+  "notes": "已随 e244448 + 53b7f22 合入 dev（含 OpenFileById 自愈回写 SQLite、\\?\\ 剥离、resolve_mode 回退及跨端墓碑/快照/切账号同步安全；Apple 同源同步加固见 c1ecdbf），待 Windows 真机验收后归档。",
   "meta": {}
 }

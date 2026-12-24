@@ -3,7 +3,7 @@
   "name": "windows-first-run-quickstart",
   "title": "Windows 首次启动轻量上手引导与移除示例内容",
   "description": "Windows：停止写入示例内容，精简首启向导为素材库+悬浮托盘介绍，空库上手卡片与一次性小提示（派发给 Windows 开发者）",
-  "status": "open",
+  "status": "in_progress",
   "dev_type": null,
   "scope": null,
   "package": "windows",
@@ -15,12 +15,12 @@
   "branch": null,
   "base_branch": "main",
   "worktree_path": null,
-  "commit": null,
+  "commit": "53b7f22",
   "pr_url": null,
   "subtasks": [],
   "children": [],
   "parent": "12-03-first-run-quickstart-remove-sample-seed",
   "relatedFiles": [],
-  "notes": "",
+  "notes": "已随 e244448 + 53b7f22 合入 dev（含移除示例种子、两屏向导、去中圆点空库引导与 H1-H3 提示；余托盘演示动画与拖放悬停态可在真机打磨时按需细化）。",
   "meta": {}
 }
