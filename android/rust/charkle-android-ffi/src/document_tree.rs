@@ -12,6 +12,7 @@ use charkle_core::sync::{
     MOUNTED_PATH_ID_PREFIX,
 };
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
 use crate::CharkleFfiError;
 
@@ -332,7 +333,12 @@ impl DriveTransport for DocumentTreeTransport {
         .await?;
         Ok(docs
             .iter()
-            .filter(|doc| doc.name != ".DS_Store" && !doc.name.starts_with(".charkle-write-"))
+            .filter(|doc| {
+                doc.name != ".DS_Store"
+                    && !doc.name.starts_with(".charkle-write-")
+                    && !doc.name.starts_with(".charkle-replace-")
+                    && !doc.name.starts_with(".charkle-backup-")
+            })
             .map(|doc| self.remote_file(folder_id, &doc.name, doc))
             .collect())
     }
@@ -421,6 +427,93 @@ impl DriveTransport for DocumentTreeTransport {
         })
         .await
     }
+
+    async fn commit_staged_replacement(
+        &self,
+        staged_file_id: &str,
+        target_parent_id: &str,
+        final_name: &str,
+        old_remote_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        validate_drive_name(final_name)?;
+        let disk_name = sanitize_windows_filename(final_name);
+        let target_dir = self.relative_path(target_parent_id)?;
+        let expected_target = if target_dir.is_empty() {
+            disk_name.clone()
+        } else {
+            format!("{target_dir}/{disk_name}")
+        };
+
+        // On real Android SAF, `move_document` rejects an existing destination with
+        // `CharkleFfiError::Core` -> `CoreError::Io`, never `CoreError::AlreadyExists`.
+        // When replacing `old_remote_id` at the same path, proactively move `old_id` to a
+        // hidden backup first, promote the verified staged file, then delete the backup (or
+        // roll back the backup if promotion fails).
+        let old_rel = old_remote_id.and_then(|id| self.file_path(id).ok());
+        let replacing_old_in_place = old_rel
+            .as_deref()
+            .is_some_and(|rel| rel.eq_ignore_ascii_case(&expected_target));
+
+        if replacing_old_in_place {
+            if let Some(old_id) = old_remote_id {
+                let rollback_name = old_rel
+                    .as_deref()
+                    .and_then(|rel| rel.rsplit('/').next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(final_name);
+                let backup_name = format!(".charkle-backup-{}.tmp", Uuid::new_v4().simple());
+                match self
+                    .move_file(
+                        old_id,
+                        Some(target_parent_id),
+                        target_parent_id,
+                        Some(&backup_name),
+                    )
+                    .await
+                {
+                    Ok(backup) => {
+                        match self
+                            .move_file(
+                                staged_file_id,
+                                Some(target_parent_id),
+                                target_parent_id,
+                                Some(final_name),
+                            )
+                            .await
+                        {
+                            Ok(committed) => {
+                                let _ = self.trash_file(&backup.id).await;
+                                return Ok(committed);
+                            }
+                            Err(err) => {
+                                let _ = self
+                                    .move_file(
+                                        &backup.id,
+                                        Some(target_parent_id),
+                                        target_parent_id,
+                                        Some(rollback_name),
+                                    )
+                                    .await;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Err(CoreError::NotFound(_)) => {
+                        // Old remote entry disappeared concurrently; promote staged directly below.
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        self.move_file(
+            staged_file_id,
+            Some(target_parent_id),
+            target_parent_id,
+            Some(final_name),
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -448,6 +541,7 @@ mod tests {
         gate: Mutex<Option<TransferGate>>,
         adjusted_rename: Option<String>,
         reject_rename: bool,
+        fail_move_source_prefix: Option<String>,
     }
 
     impl TestDocumentTree {
@@ -457,6 +551,7 @@ mod tests {
                 gate: Mutex::new(gate),
                 adjusted_rename: None,
                 reject_rename: false,
+                fail_move_source_prefix: None,
             }
         }
     }
@@ -567,6 +662,17 @@ mod tests {
                     detail: "此目录提供方不支持重命名文件".into(),
                 });
             }
+            let source_name = Path::new(&source)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if let Some(ref prefix) = self.fail_move_source_prefix {
+                if source_name.starts_with(prefix) {
+                    return Err(CharkleFfiError::Core {
+                        detail: format!("injected SAF move failure for {source_name}"),
+                    });
+                }
+            }
             let source = self.path.join(source);
             let name = self
                 .adjusted_rename
@@ -574,6 +680,13 @@ mod tests {
                 .or(new_name)
                 .unwrap_or_else(|| source.file_name().unwrap().to_string_lossy().into_owned());
             let target = self.path.join(target_folder).join(name);
+            // Mirror real Android `SafMoveRenameCoordinator.moveOrRename`: refuse to overwrite
+            // an existing destination with `CharkleFfiError::Core` (never `AlreadyExists`).
+            if source != target && target.exists() {
+                return Err(CharkleFfiError::Core {
+                    detail: format!("目标路径已存在同名文件：{}", target.display()),
+                });
+            }
             fs::rename(source, &target).map_err(ffi_io)?;
             describe(&target)
         }
@@ -677,8 +790,10 @@ mod tests {
     #[tokio::test]
     async fn document_tree_factory_defers_plain_filesystem_paths() {
         let directory = tempfile::tempdir().unwrap();
-        let factory =
-            DocumentTreeTransportFactory(Arc::new(TestDocumentTree::new(directory.path().to_owned(), None)));
+        let factory = DocumentTreeTransportFactory(Arc::new(TestDocumentTree::new(
+            directory.path().to_owned(),
+            None,
+        )));
         assert!(factory
             .open(directory.path().to_str().unwrap())
             .await
@@ -718,12 +833,11 @@ mod tests {
             .ingest_text_note_json("Original content".into(), None, None)
             .await
             .unwrap();
-        let created = serde_json::from_str::<Vec<charkle_core::models::core::AssetRecord>>(
-            &created_json,
-        )
-        .unwrap()
-        .pop()
-        .unwrap();
+        let created =
+            serde_json::from_str::<Vec<charkle_core::models::core::AssetRecord>>(&created_json)
+                .unwrap()
+                .pop()
+                .unwrap();
         let ext = Path::new(&created.file_name)
             .extension()
             .and_then(|e| e.to_str())
@@ -789,12 +903,11 @@ mod tests {
             .ingest_text_note_json("Keep old binding".into(), None, None)
             .await
             .unwrap();
-        let created = serde_json::from_str::<Vec<charkle_core::models::core::AssetRecord>>(
-            &created_json,
-        )
-        .unwrap()
-        .pop()
-        .unwrap();
+        let created =
+            serde_json::from_str::<Vec<charkle_core::models::core::AssetRecord>>(&created_json)
+                .unwrap()
+                .pop()
+                .unwrap();
         handle.sync_now_json().await.unwrap();
         let before = handle.engine.fetch_asset(created.id).unwrap().unwrap();
         let old_drive_id = before.drive_file_id.clone().unwrap();
@@ -807,5 +920,121 @@ mod tests {
         assert_eq!(after.id, created.id);
         assert_eq!(after.drive_file_id.as_deref(), Some(old_drive_id.as_str()));
         assert!(handle.engine.cached_original_path(&after).is_some());
+    }
+
+    #[tokio::test]
+    async fn saf_staged_replacement_swaps_in_place_and_rolls_back_on_failure() {
+        // 1. Successful in-place replacement when SAF bridge rejects overwriting existing target
+        // with `CharkleFfiError::Core` (real `SafMoveRenameCoordinator` behavior).
+        let temp = tempfile::tempdir().unwrap();
+        let tree_path = temp.path().join("Selected Library");
+        fs::create_dir(&tree_path).unwrap();
+        let data_dir = temp
+            .path()
+            .join("App Library")
+            .to_string_lossy()
+            .into_owned();
+        let tree = TestDocumentTree::new(tree_path.clone(), None);
+        let handle = AndroidEngineHandle::open_with_platform_bridges(
+            data_dir,
+            Box::new(TestVault::default()),
+            None,
+            None,
+            Some(Box::new(tree)),
+        )
+        .unwrap();
+        let config = DriveSyncConfig {
+            mode: DriveTransportMode::LocalOnly,
+            local_library_path: TREE.into(),
+            ..DriveSyncConfig::default()
+        };
+        handle
+            .save_sync_config_json(serde_json::to_string(&config).unwrap())
+            .unwrap();
+        let created_json = handle
+            .ingest_text_note_json("Version A".into(), None, None)
+            .await
+            .unwrap();
+        let created =
+            serde_json::from_str::<Vec<charkle_core::models::core::AssetRecord>>(&created_json)
+                .unwrap()
+                .pop()
+                .unwrap();
+        handle.sync_now_json().await.unwrap();
+
+        let original_path = handle
+            .engine
+            .cached_original_path(&handle.engine.fetch_asset(created.id).unwrap().unwrap())
+            .unwrap();
+        fs::write(&original_path, b"Version B replaced via SAF backup swap").unwrap();
+        let digests = charkle_core::media::MediaPipeline::digests(&original_path).unwrap();
+        let mut updated = handle.engine.fetch_asset(created.id).unwrap().unwrap();
+        updated.content_hash = digests.sha256;
+        updated.file_size_bytes = digests.bytes;
+        handle
+            .engine
+            .database()
+            .save_asset_locally(&updated, true)
+            .unwrap();
+
+        handle.sync_now_json().await.unwrap();
+        let inbox_dir = tree_path.join("Inbox");
+        let target_file = inbox_dir.join(&updated.file_name);
+        assert_eq!(
+            fs::read(&target_file).unwrap(),
+            b"Version B replaced via SAF backup swap"
+        );
+        let leftover: Vec<String> = fs::read_dir(&inbox_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".charkle-"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "leftover staging/backup files: {leftover:?}"
+        );
+
+        // 2. When promoting the staged file fails after moving `old_id` to backup, backup MUST be
+        // restored back to the original filename with zero data loss and staged file cleaned up.
+        let temp_rb = tempfile::tempdir().unwrap();
+        let rb_tree_path = temp_rb.path().join("Selected Library");
+        fs::create_dir(&rb_tree_path).unwrap();
+        fs::create_dir_all(rb_tree_path.join("Inbox")).unwrap();
+        let old_disk = rb_tree_path.join("Inbox").join("note.txt");
+        let staged_disk = rb_tree_path.join("Inbox").join(".charkle-replace-test.tmp");
+        fs::write(&old_disk, b"Original Safe Bytes").unwrap();
+        fs::write(&staged_disk, b"New Staged Bytes").unwrap();
+
+        let mut fail_tree = TestDocumentTree::new(rb_tree_path.clone(), None);
+        fail_tree.fail_move_source_prefix = Some(".charkle-replace-".to_string());
+        let factory = DocumentTreeTransportFactory(Arc::new(fail_tree));
+        let transport = factory.open(TREE).await.unwrap().unwrap();
+
+        let err = transport
+            .commit_staged_replacement(
+                "mounted-path:Selected Library/Inbox/.charkle-replace-test.tmp",
+                "mounted-path:Selected Library/Inbox",
+                "note.txt",
+                Some("mounted-path:Selected Library/Inbox/note.txt"),
+            )
+            .await
+            .expect_err("injected staged promotion failure must error");
+        assert!(err.to_string().contains("injected SAF move failure"));
+        assert!(
+            old_disk.is_file(),
+            "rollback must restore original file after failed promotion"
+        );
+        assert_eq!(fs::read(&old_disk).unwrap(), b"Original Safe Bytes");
+        let backups: Vec<String> = fs::read_dir(rb_tree_path.join("Inbox"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".charkle-backup-"))
+            .collect();
+        assert!(
+            backups.is_empty(),
+            "backup must be restored, not orphaned: {backups:?}"
+        );
     }
 }

@@ -806,7 +806,12 @@ async fn sync_pending_content_replaces_primary_and_secondary_and_guards_download
 
     let report = engine.sync_now().await.unwrap();
     assert!(report.content_conflicts.is_empty());
-    assert_eq!(transport.download_data(&drive_id).await.unwrap(), edit);
+    let saved = engine.fetch_asset(asset.id).unwrap().unwrap();
+    let updated_drive_id = saved.drive_file_id.clone().expect("bound after replace");
+    assert_eq!(
+        transport.download_data(&updated_drive_id).await.unwrap(),
+        edit
+    );
     assert_eq!(
         transport
             .list_files(&inbox.id)
@@ -815,15 +820,13 @@ async fn sync_pending_content_replaces_primary_and_secondary_and_guards_download
             .into_iter()
             .map(|f| f.id)
             .collect::<Vec<_>>(),
-        vec![drive_id.clone()]
+        vec![updated_drive_id.clone()]
     );
-    let saved = engine.fetch_asset(asset.id).unwrap().unwrap();
     assert!(engine
         .database()
         .pending_content_asset_ids(0, None)
         .unwrap()
         .is_empty());
-    assert_eq!(saved.drive_file_id.as_deref(), Some(drive_id.as_str()));
     assert_eq!(saved.content_hash, pending.content_hash);
 
     // Secondary backend replaces edited document in place
@@ -932,6 +935,9 @@ async fn sync_concurrent_content_versions_both_orders_launch_recovery_and_retry(
         write_content_and_record(remote_bytes, &orig_b, asset.id, &engine_b).await;
         engine_b.sync_now().await.unwrap();
 
+        let synced_b_after = engine_b.fetch_asset(asset.id).unwrap().unwrap();
+        let peer_drive_id = synced_b_after.drive_file_id.clone().unwrap();
+
         let root = transport
             .find_or_create_folder("Charkle", "root")
             .await
@@ -948,7 +954,7 @@ async fn sync_concurrent_content_versions_both_orders_launch_recovery_and_retry(
             .await
             .unwrap()
             .into_iter()
-            .find(|f| f.id == drive_id)
+            .find(|f| f.id == peer_drive_id)
             .unwrap();
         let remote_date = remote_file.modified_time.unwrap();
         let local_date = if local_is_newer {
@@ -976,8 +982,17 @@ async fn sync_concurrent_content_versions_both_orders_launch_recovery_and_retry(
                 .unwrap(),
             Some(vec![conflict.clone()])
         );
+        let post_conflict_drive_id = engine_a
+            .fetch_asset(asset.id)
+            .unwrap()
+            .unwrap()
+            .drive_file_id
+            .unwrap();
         assert_eq!(
-            transport.download_data(&drive_id).await.unwrap(),
+            transport
+                .download_data(&post_conflict_drive_id)
+                .await
+                .unwrap(),
             local_bytes
         );
 
@@ -1030,6 +1045,7 @@ async fn sync_concurrent_content_versions_both_orders_launch_recovery_and_retry(
         );
 
         let copy_drive_id = saved_copy.drive_file_id.clone().unwrap();
+        assert_ne!(copy_drive_id, post_conflict_drive_id);
         assert_ne!(copy_drive_id, drive_id);
         assert_eq!(
             transport.download_data(&copy_drive_id).await.unwrap(),
@@ -1123,22 +1139,28 @@ async fn sync_concurrent_content_versions_both_orders_launch_recovery_and_retry(
         .unwrap()
         .drive_file_id
         .unwrap();
+    let active_binding = engine
+        .fetch_asset(asset.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
     assert_eq!(
         inner_drive.download_data(&copy_drive).await.unwrap(),
         remote_bytes
     );
     assert_eq!(
-        inner_drive.download_data(&binding).await.unwrap(),
+        inner_drive.download_data(&active_binding).await.unwrap(),
         local_bytes
     );
 
     // changedAgainPendingContent + missingPendingContent
-    let remote_before = inner_drive.download_data(&binding).await.unwrap();
+    let remote_before = inner_drive.download_data(&active_binding).await.unwrap();
     write_content_and_record(b"first edit", &orig, asset.id, &engine).await;
     fs::write(&orig, b"second edit before refresh").unwrap();
     engine.sync_now().await.unwrap();
     assert_eq!(
-        inner_drive.download_data(&binding).await.unwrap(),
+        inner_drive.download_data(&active_binding).await.unwrap(),
         remote_before,
         "drifted bytes must wait for newer content op"
     );
@@ -1149,7 +1171,7 @@ async fn sync_concurrent_content_versions_both_orders_launch_recovery_and_retry(
     let missing_report = engine.sync_now().await.unwrap();
     assert!(missing_report.content_conflicts.is_empty());
     assert_eq!(
-        inner_drive.download_data(&binding).await.unwrap(),
+        inner_drive.download_data(&active_binding).await.unwrap(),
         remote_before
     );
 }
@@ -1665,7 +1687,8 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
             LocalImportMode::Ask,
             LocalImportSurface::Background,
             None,
-            true
+            true,
+            true,
         ),
         Some(LocalImportMode::Copy)
     );
@@ -1674,7 +1697,8 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
             LocalImportMode::Ask,
             LocalImportSurface::Background,
             Some(LocalImportMode::Move),
-            true
+            true,
+            false,
         ),
         Some(LocalImportMode::Move)
     );
@@ -1683,9 +1707,40 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
             LocalImportMode::Ask,
             LocalImportSurface::MainWindow,
             None,
-            true
+            true,
+            false,
         ),
         None
+    );
+    assert_eq!(
+        LocalImportTransfer::resolve_mode(
+            LocalImportMode::Ask,
+            LocalImportSurface::MainWindow,
+            None,
+            false,
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        LocalImportTransfer::resolve_mode(
+            LocalImportMode::Link,
+            LocalImportSurface::MainWindow,
+            None,
+            false,
+            false,
+        ),
+        Some(LocalImportMode::Copy)
+    );
+    assert_eq!(
+        LocalImportTransfer::resolve_mode(
+            LocalImportMode::Link,
+            LocalImportSurface::Background,
+            None,
+            false,
+            true,
+        ),
+        Some(LocalImportMode::Link)
     );
 }
 
@@ -1814,4 +1869,2224 @@ async fn primary_download_rejects_wrong_bytes_before_installing() {
     fs::remove_file(&path).unwrap();
     assert!(engine.original_path_or_download(id).await.is_err());
     assert!(!path.exists());
+}
+
+// =========================================================================
+// Fault-injection & PRD safety hardening regression tests
+// =========================================================================
+
+#[tokio::test]
+async fn deleting_externally_modified_linked_asset_does_not_trash_unrelated_remote_file() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let lib = dir.path().join("lib");
+    let src = dir.path().join("linked.txt");
+    fs::write(&src, b"content-A-at-import").unwrap();
+
+    let cloud = Arc::new(InMemoryDriveTransport::new("example", 50));
+    let engine = make_engine_with_transport(&lib, Some(cloud.clone()));
+    engine.save_sync_config(cloud_sync_config()).unwrap();
+
+    // Seed an unrelated remote file containing bytes B on Drive.
+    let root = cloud
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let inbox = cloud
+        .find_or_create_folder("Inbox", &root.id)
+        .await
+        .unwrap();
+    let unrelated = cloud
+        .upload_data(
+            b"content-B-unrelated-remote",
+            "unrelated.txt",
+            "text/plain",
+            &inbox.id,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Import linked asset with bytes A (DB records SHA256(A)), then externally overwrite it with B.
+    let linked_asset = engine
+        .ingest_linked_local_paths(vec![src.clone()], None, None)
+        .await
+        .unwrap()
+        .assets
+        .remove(0);
+    let sha_a = linked_asset.content_hash.clone();
+    fs::write(&src, b"content-B-unrelated-remote").unwrap();
+    let digests_b = MediaPipeline::digests(&src).unwrap();
+
+    // Trash & permanently delete the linked asset while its on-disk file has changed to B.
+    engine
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![linked_asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        engine
+            .permanently_delete_assets(&[linked_asset.id])
+            .unwrap()
+            .deleted_count,
+        1
+    );
+
+    // Must NOT write a poisoned `deleted.md5.<MD5(B)>` tombstone!
+    let md5_tombstone: Option<charkle_core::models::sync::DeletedAssetFingerprint> = engine
+        .database()
+        .state(&format!("deleted.md5.{}", digests_b.md5))
+        .unwrap();
+    assert!(
+        md5_tombstone.is_none(),
+        "externally modified linked source must not poison deleted.md5.*"
+    );
+    let sha_tombstone: Option<charkle_core::models::sync::DeletedAssetFingerprint> = engine
+        .database()
+        .state(&format!("deleted.content.{sha_a}"))
+        .unwrap();
+    assert!(sha_tombstone.as_ref().is_some_and(|fp| fp.md5.is_none()));
+
+    // Even if a poisoned legacy tombstone `deleted.md5.<MD5(B)>` pointing to SHA256(A) already
+    // existed in SQLite, sync reconcile must verify remote SHA-256 and spare `unrelated`.
+    let poisoned = charkle_core::models::sync::DeletedAssetFingerprint {
+        asset_id: linked_asset.id,
+        sha256: sha_a,
+        md5: Some(digests_b.md5.clone()),
+        file_name: linked_asset.file_name.clone(),
+        deleted_at: Utc::now(),
+    };
+    engine
+        .database()
+        .set_state(&format!("deleted.md5.{}", digests_b.md5), Some(&poisoned))
+        .unwrap();
+
+    engine.sync_now().await.unwrap();
+    let remaining = cloud.list_files(&inbox.id).await.unwrap();
+    assert!(
+        remaining.iter().any(|f| f.id == unrelated.id && !f.trashed),
+        "unrelated remote file must not be trashed by mismatched deleted.md5 tombstone"
+    );
+}
+
+struct ToctouMutatingTransport {
+    inner: Arc<InMemoryDriveTransport>,
+    mutate_on_upload: Mutex<Option<(std::path::PathBuf, Vec<u8>)>>,
+    corrupt_returned_md5: std::sync::atomic::AtomicBool,
+    list_files_calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl DriveTransport for ToctouMutatingTransport {
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+    fn supports_global_change_feed_fast_path(&self) -> bool {
+        self.inner.supports_global_change_feed_fast_path()
+    }
+    fn accepts_remote_id(&self, id: &str) -> bool {
+        self.inner.accepts_remote_id(id)
+    }
+    async fn account_info(&self) -> CoreResult<DriveAccountInfo> {
+        self.inner.account_info().await
+    }
+    async fn fetch_start_page_token(&self) -> CoreResult<String> {
+        self.inner.fetch_start_page_token().await
+    }
+    async fn list_changes(&self, page_token: &str) -> CoreResult<DriveChangePage> {
+        self.inner.list_changes(page_token).await
+    }
+    async fn find_or_create_folder(
+        &self,
+        name: &str,
+        parent_id: &str,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner.find_or_create_folder(name, parent_id).await
+    }
+    async fn list_files(&self, folder_id: &str) -> CoreResult<Vec<RemoteDriveFile>> {
+        self.list_files_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list_files(folder_id).await
+    }
+    async fn download_data(&self, file_id: &str) -> CoreResult<Vec<u8>> {
+        self.inner.download_data(file_id).await
+    }
+    async fn download_file(&self, file_id: &str, destination: &Path) -> CoreResult<()> {
+        self.inner.download_file(file_id, destination).await
+    }
+    async fn upload_data(
+        &self,
+        data: &[u8],
+        name: &str,
+        mime_type: &str,
+        parent_id: &str,
+        existing_file_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner
+            .upload_data(data, name, mime_type, parent_id, existing_file_id)
+            .await
+    }
+    async fn upload_file(
+        &self,
+        local_path: &Path,
+        name: &str,
+        mime_type: &str,
+        parent_id: &str,
+        existing_file_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        // Simulate external save occurring right before the transport reads the file to upload.
+        if let Some((target, new_bytes)) = self.mutate_on_upload.lock().unwrap().take() {
+            fs::write(&target, &new_bytes).unwrap();
+        }
+        let mut uploaded = self
+            .inner
+            .upload_file(local_path, name, mime_type, parent_id, existing_file_id)
+            .await?;
+        if self
+            .corrupt_returned_md5
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            uploaded.md5_checksum = Some("00000000000000000000000000000000".to_string());
+        }
+        Ok(uploaded)
+    }
+    async fn move_file(
+        &self,
+        file_id: &str,
+        from_parent_id: Option<&str>,
+        to_parent_id: &str,
+        new_name: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner
+            .move_file(file_id, from_parent_id, to_parent_id, new_name)
+            .await
+    }
+    async fn trash_file(&self, file_id: &str) -> CoreResult<()> {
+        self.inner.trash_file(file_id).await
+    }
+}
+
+#[tokio::test]
+async fn linked_upload_snapshot_prevents_toctou_hash_mismatch_and_rejects_bad_remote_md5() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let src = dir.path().join("artwork.txt");
+    fs::write(&src, b"version-1-bytes").unwrap();
+
+    let cloud_inner = Arc::new(InMemoryDriveTransport::new("example", 50));
+    let transport_a = Arc::new(ToctouMutatingTransport {
+        inner: cloud_inner.clone(),
+        mutate_on_upload: Mutex::new(Some((src.clone(), b"version-2-saved-mid-upload".to_vec()))),
+        corrupt_returned_md5: std::sync::atomic::AtomicBool::new(false),
+        list_files_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let engine_a = make_engine_with_transport(&dir.path().join("dev_a"), Some(transport_a.clone()));
+    engine_a.save_sync_config(cloud_sync_config()).unwrap();
+    let asset = engine_a
+        .ingest_linked_local_paths(vec![src.clone()], None, None)
+        .await
+        .unwrap()
+        .assets
+        .remove(0);
+
+    // Sync uploads from immutable snapshot of version-1 even though `src` is overwritten to
+    // version-2 inside `upload_file`!
+    engine_a.sync_now().await.unwrap();
+    assert_eq!(fs::read(&src).unwrap(), b"version-2-saved-mid-upload");
+    let bound = engine_a.fetch_asset(asset.id).unwrap().unwrap();
+    let remote_id = bound.drive_file_id.clone().expect("bound on cloud");
+    assert_eq!(
+        cloud_inner.download_data(&remote_id).await.unwrap(),
+        b"version-1-bytes"
+    );
+
+    // Second device downloads the uploaded original without SHA-256 mismatch rejection!
+    let engine_b = make_engine_with_transport(&dir.path().join("dev_b"), Some(cloud_inner.clone()));
+    engine_b.save_sync_config(cloud_sync_config()).unwrap();
+    engine_b.sync_now().await.unwrap();
+    let downloaded_b = engine_b.original_path_or_download(asset.id).await.unwrap();
+    assert_eq!(fs::read(&downloaded_b).unwrap(), b"version-1-bytes");
+
+    // Corrupt remote md5_checksum must fail before binding and trash the corrupt remote upload.
+    let src2 = dir.path().join("bad_md5.txt");
+    fs::write(&src2, b"clean-bytes").unwrap();
+    transport_a
+        .corrupt_returned_md5
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let asset2 = engine_a
+        .ingest_linked_local_paths(vec![src2], None, None)
+        .await
+        .unwrap()
+        .assets
+        .remove(0);
+    assert!(engine_a.sync_now().await.is_err());
+    let still_unbound = engine_a.fetch_asset(asset2.id).unwrap().unwrap();
+    assert!(
+        still_unbound.drive_file_id.is_none(),
+        "must not bind remote ID when returned MD5 mismatches snapshot"
+    );
+}
+
+#[tokio::test]
+async fn backend_switch_uploads_incompatible_linked_bindings_and_disconnected_source_keeps_fast_path(
+) {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let mounted_src = dir.path().join("legacy_mounted.txt");
+    let icloud_src = dir.path().join("legacy_icloud.txt");
+    let unplugged_src = dir.path().join("unplugged_drive.txt");
+    fs::write(&mounted_src, b"mounted-bytes").unwrap();
+    fs::write(&icloud_src, b"icloud-bytes").unwrap();
+    fs::write(&unplugged_src, b"external-drive-bytes").unwrap();
+
+    let cloud_inner = Arc::new(InMemoryDriveTransport::new("example", 50));
+    let probe = Arc::new(ToctouMutatingTransport {
+        inner: cloud_inner.clone(),
+        mutate_on_upload: Mutex::new(None),
+        corrupt_returned_md5: std::sync::atomic::AtomicBool::new(false),
+        list_files_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let engine = make_engine_with_transport(&dir.path().join("lib"), Some(probe.clone()));
+    engine.save_sync_config(cloud_sync_config()).unwrap();
+
+    let imported = engine
+        .ingest_linked_local_paths(
+            vec![
+                mounted_src.clone(),
+                icloud_src.clone(),
+                unplugged_src.clone(),
+            ],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .assets;
+    assert_eq!(imported.len(), 3);
+
+    // Simulate legacy incompatible remote bindings from Mounted / iCloud backends and clear
+    // pending ops so only `unbound_cloud_linked_asset_ids` can discover them!
+    let mut a_mounted = engine.fetch_asset(imported[0].id).unwrap().unwrap();
+    a_mounted.drive_file_id = Some("mounted-path:Charkle/Inbox/legacy_mounted.txt".to_string());
+    engine.database().put_asset(&a_mounted).unwrap();
+
+    let mut a_icloud = engine.fetch_asset(imported[1].id).unwrap().unwrap();
+    a_icloud.drive_file_id = Some("icloud:Charkle/Inbox/legacy_icloud.txt".to_string());
+    engine.database().put_asset(&a_icloud).unwrap();
+
+    let pending = engine
+        .database()
+        .pending_ops::<charkle_core::models::sync::SyncOperation>(1000)
+        .unwrap();
+    if let Some((last_seq, _)) = pending.last() {
+        engine.database().acknowledge_ops(*last_seq).unwrap();
+    }
+
+    // Unplug the third linked source BEFORE switching to cloud sync.
+    fs::remove_file(&unplugged_src).unwrap();
+
+    // Sync #1: uploads both readable legacy-bound linked assets onto the new cloud transport.
+    engine.sync_now().await.unwrap();
+    let updated_mounted = engine.fetch_asset(a_mounted.id).unwrap().unwrap();
+    let updated_icloud = engine.fetch_asset(a_icloud.id).unwrap().unwrap();
+    let updated_unplugged = engine.fetch_asset(imported[2].id).unwrap().unwrap();
+    assert!(
+        updated_mounted
+            .drive_file_id
+            .as_deref()
+            .is_some_and(|id| probe.accepts_remote_id(id)),
+        "mounted-path linked asset must re-upload on cloud switch"
+    );
+    assert!(
+        updated_icloud
+            .drive_file_id
+            .as_deref()
+            .is_some_and(|id| probe.accepts_remote_id(id)),
+        "icloud: linked asset must re-upload on cloud switch"
+    );
+    assert!(
+        updated_unplugged.drive_file_id.is_none(),
+        "disconnected linked asset remains unbound without failing sync"
+    );
+
+    // Advance start_page_token past Sync #1's own uploads so the session is warm and clean.
+    assert!(engine.sync_quietly_if_ready(false).await.unwrap().is_some());
+
+    // Steady-state background sync with `unplugged_src` STILL missing MUST hit zero-change
+    // fast path (`list_files_calls` stays identical)!
+    let list_calls_before_fast = probe
+        .list_files_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert!(engine.sync_quietly_if_ready(false).await.unwrap().is_some());
+    let list_calls_after_fast = probe
+        .list_files_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        list_calls_before_fast, list_calls_after_fast,
+        "disconnected linked source must not defeat zero-change fast path"
+    );
+
+    // Reconnect external drive -> next quiet sync automatically bypasses fast path and uploads!
+    fs::write(&unplugged_src, b"external-drive-bytes").unwrap();
+    assert!(engine.sync_quietly_if_ready(false).await.unwrap().is_some());
+    assert!(
+        probe
+            .list_files_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > list_calls_after_fast,
+        "reconnected linked source must bypass fast path to upload"
+    );
+    let reconnected = engine.fetch_asset(imported[2].id).unwrap().unwrap();
+    let reconnected_id = reconnected
+        .drive_file_id
+        .expect("reconnected linked source must upload automatically");
+    assert_eq!(
+        cloud_inner.download_data(&reconnected_id).await.unwrap(),
+        b"external-drive-bytes"
+    );
+}
+
+struct MockRelocationResolver {
+    identity: String,
+    resolved: Mutex<std::path::PathBuf>,
+}
+
+impl charkle_core::media::LinkedOriginalResolver for MockRelocationResolver {
+    fn identity(&self, path: &Path) -> Option<String> {
+        let target = self.resolved.lock().unwrap();
+        let norm = |p: &Path| {
+            fs::canonicalize(p)
+                .map(|c| MediaPipeline::strip_windows_verbatim_prefix(&c))
+                .unwrap_or_else(|_| MediaPipeline::strip_windows_verbatim_prefix(p))
+        };
+        (norm(path) == norm(&target)).then(|| self.identity.clone())
+    }
+
+    fn resolve(&self, identity: &str) -> Option<std::path::PathBuf> {
+        (identity == self.identity).then(|| self.resolved.lock().unwrap().clone())
+    }
+}
+
+#[tokio::test]
+async fn linked_relocation_heals_sqlite_trash_guards_originals_boundary_and_unavailable_message() {
+    // 1. Verbatim prefix stripping for both drive and UNC paths
+    assert_eq!(
+        MediaPipeline::strip_windows_verbatim_prefix(Path::new(
+            r"\\?\C:\Workspace\Fixtures\shot.png"
+        )),
+        std::path::PathBuf::from(r"C:\Workspace\Fixtures\shot.png")
+    );
+    assert_eq!(
+        MediaPipeline::strip_windows_verbatim_prefix(Path::new(r"\\?\UNC\nas\share\shot.png")),
+        std::path::PathBuf::from(r"\\nas\share\shot.png")
+    );
+
+    // 2. Same-volume relocation healing writes back SQLite `linked_original_path` silently
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let lib = dir.path().join("lib");
+    let orig_src = dir.path().join("before_move.txt");
+    let moved_src = dir.path().join("after_move.txt");
+    fs::write(&orig_src, b"relocatable").unwrap();
+
+    let resolver = Arc::new(MockRelocationResolver {
+        identity: "vol:1:file:99".to_string(),
+        resolved: Mutex::new(orig_src.clone()),
+    });
+    fs::create_dir_all(&lib).unwrap();
+    let db = Arc::new(LibraryDatabase::open(&lib.join("Library.sqlite3")).unwrap());
+    let media = MediaPipeline::new(&lib)
+        .unwrap()
+        .with_linked_original_resolver(resolver.clone());
+    let engine = LiveCharkleEngine::new(
+        db,
+        media,
+        Arc::new(InMemorySecretVault::default()),
+        Arc::new(NoopOcrProvider),
+        Arc::new(BasicVolumeMountInspector),
+        None,
+    );
+
+    let asset = engine
+        .ingest_linked_local_paths(vec![orig_src.clone()], None, None)
+        .await
+        .unwrap()
+        .assets
+        .remove(0);
+    let pending_before = engine
+        .database()
+        .pending_ops::<charkle_core::models::sync::SyncOperation>(1000)
+        .unwrap()
+        .len();
+
+    // Move the external file on the same volume and point the mock file-ID resolver at it.
+    fs::rename(&orig_src, &moved_src).unwrap();
+    *resolver.resolved.lock().unwrap() = moved_src.clone();
+
+    let resolved = engine.original_path_or_download(asset.id).await.unwrap();
+    assert_eq!(
+        fs::canonicalize(&resolved).unwrap(),
+        fs::canonicalize(&moved_src).unwrap()
+    );
+    let healed = engine.fetch_asset(asset.id).unwrap().unwrap();
+    assert_eq!(
+        healed.linked_original_path.as_deref(),
+        Some(moved_src.to_string_lossy().as_ref()),
+        "relocation healing must silently persist new linked_original_path to SQLite"
+    );
+    let pending_after = engine
+        .database()
+        .pending_ops::<charkle_core::models::sync::SyncOperation>(1000)
+        .unwrap()
+        .len();
+    assert_eq!(
+        pending_before, pending_after,
+        "silent linked_original_path writeback must not enqueue a sync op"
+    );
+
+    // 3. `remove_original_entry` must refuse to delete any file outside `Originals/`!
+    assert!(engine.media().remove_original_entry(&moved_src).is_err());
+    assert!(
+        moved_src.is_file(),
+        "external linked file must remain intact"
+    );
+
+    // 4. Trash-path rejection covers `$Recycle.Bin`, `RECYCLER`, `.Trash`, `.Trashes`
+    for trash_dir_name in ["$Recycle.Bin", "RECYCLER", ".Trash", ".Trashes"] {
+        let trash_dir = dir.path().join(trash_dir_name);
+        fs::create_dir_all(&trash_dir).unwrap();
+        let trashed_file = trash_dir.join("moved.txt");
+        fs::write(&trashed_file, b"in-trash").unwrap();
+        *resolver.resolved.lock().unwrap() = trashed_file.clone();
+        let mut probe_asset = healed.clone();
+        probe_asset.linked_original_path = Some(trashed_file.to_string_lossy().into_owned());
+        assert!(
+            engine.media().linked_original(&probe_asset).is_none(),
+            "linked_original must reject files inside {trash_dir_name}"
+        );
+    }
+
+    // 5. Missing linked original with no cloud copy returns explicit Chinese availability error
+    fs::remove_file(&moved_src).unwrap();
+    let err = engine
+        .original_path_or_download(asset.id)
+        .await
+        .expect_err("missing unbacked linked original must error");
+    assert!(
+        err.to_string()
+            .contains("连接的原文件不可用，请确认原存放目录或外置磁盘已就绪。"),
+        "unexpected error message: {err}"
+    );
+}
+
+struct Round2FaultTransport {
+    inner: Arc<InMemoryDriveTransport>,
+    change_after_verify: Mutex<Option<RemoteDriveFile>>,
+    corrupt_uploads: std::sync::atomic::AtomicBool,
+    list_files_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Round2FaultTransport {
+    fn new(email: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(InMemoryDriveTransport::new(email, 50)),
+            change_after_verify: Mutex::new(None),
+            corrupt_uploads: std::sync::atomic::AtomicBool::new(false),
+            list_files_calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl DriveTransport for Round2FaultTransport {
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+    fn supports_global_change_feed_fast_path(&self) -> bool {
+        self.inner.supports_global_change_feed_fast_path()
+    }
+    fn fast_path_account_key(&self) -> Option<String> {
+        self.inner.fast_path_account_key()
+    }
+    fn accepts_remote_id(&self, id: &str) -> bool {
+        self.inner.accepts_remote_id(id)
+    }
+    async fn account_info(&self) -> CoreResult<DriveAccountInfo> {
+        self.inner.account_info().await
+    }
+    async fn fetch_start_page_token(&self) -> CoreResult<String> {
+        self.inner.fetch_start_page_token().await
+    }
+    async fn list_changes(&self, page_token: &str) -> CoreResult<DriveChangePage> {
+        self.inner.list_changes(page_token).await
+    }
+    async fn find_or_create_folder(
+        &self,
+        name: &str,
+        parent_id: &str,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner.find_or_create_folder(name, parent_id).await
+    }
+    async fn list_files(&self, folder_id: &str) -> CoreResult<Vec<RemoteDriveFile>> {
+        self.list_files_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list_files(folder_id).await
+    }
+    async fn download_data(&self, file_id: &str) -> CoreResult<Vec<u8>> {
+        self.inner.download_data(file_id).await
+    }
+    async fn download_file(&self, file_id: &str, destination: &Path) -> CoreResult<()> {
+        self.inner.download_file(file_id, destination).await?;
+        if destination
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("verify-"))
+        {
+            let change = self.change_after_verify.lock().unwrap().take();
+            if let Some(old) = change {
+                assert_eq!(file_id, old.id);
+                self.inner
+                    .upload_data(
+                        b"new remote B",
+                        &old.name,
+                        &old.mime_type,
+                        &old.parents[0],
+                        Some(file_id),
+                    )
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+    async fn upload_data(
+        &self,
+        data: &[u8],
+        name: &str,
+        mime_type: &str,
+        parent_id: &str,
+        existing_file_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner
+            .upload_data(data, name, mime_type, parent_id, existing_file_id)
+            .await
+    }
+    async fn upload_file(
+        &self,
+        local_path: &Path,
+        name: &str,
+        mime_type: &str,
+        parent_id: &str,
+        existing_file_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        if self
+            .corrupt_uploads
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return self
+                .inner
+                .upload_data(
+                    b"corrupt replacement",
+                    name,
+                    mime_type,
+                    parent_id,
+                    existing_file_id,
+                )
+                .await;
+        }
+        self.inner
+            .upload_file(local_path, name, mime_type, parent_id, existing_file_id)
+            .await
+    }
+    async fn move_file(
+        &self,
+        file_id: &str,
+        from_parent_id: Option<&str>,
+        to_parent_id: &str,
+        new_name: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner
+            .move_file(file_id, from_parent_id, to_parent_id, new_name)
+            .await
+    }
+    async fn trash_file(&self, file_id: &str) -> CoreResult<()> {
+        self.inner.trash_file(file_id).await
+    }
+}
+
+#[tokio::test]
+async fn path_tombstone_preserves_new_content_before_and_after_delete_sync() {
+    use charkle_core::sync::{DriveSyncEngine, LocalFolderTransport};
+
+    let dir = tempdir().unwrap();
+    let remote_root = dir.path().join("remote");
+    fs::create_dir(&remote_root).unwrap();
+    let engine = make_engine_with_transport(&dir.path().join("lib"), None);
+    let cfg = DriveSyncConfig {
+        mode: DriveTransportMode::LocalOnly,
+        ..cloud_sync_config()
+    };
+    engine.save_sync_config(cfg.clone()).unwrap();
+    let db = Arc::new(LibraryDatabase::open(&dir.path().join("lib/Library.sqlite3")).unwrap());
+    let sync = DriveSyncEngine::new(
+        db.clone(),
+        MediaPipeline::new(dir.path().join("lib")).unwrap(),
+    );
+    let transport = LocalFolderTransport::new(&remote_root);
+
+    // Case 1: New file B placed at same path BEFORE delete sync runs must survive!
+    let asset_a = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "Draft".into(),
+                text: "Initial A".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    sync.sync(&transport, &cfg, true).await.unwrap();
+    let drive_id = db
+        .asset(asset_a.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    let rel = drive_id
+        .strip_prefix("mounted-path:")
+        .expect("canonical local folder ID");
+    let file = remote_root.join(rel);
+    assert!(file.exists());
+
+    engine
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![asset_a.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        engine
+            .permanently_delete_assets(&[asset_a.id])
+            .unwrap()
+            .deleted_count,
+        1
+    );
+
+    fs::write(&file, b"new owner B").unwrap();
+    sync.sync(&transport, &cfg, true).await.unwrap();
+    assert!(
+        file.exists(),
+        "new owner B must not be deleted by path tombstone"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"new owner B");
+
+    // Case 2: Delete A normally (A actually deleted on disk), then put new owner C at same path
+    // BEFORE next sync sees the path absent — C must survive and never be killed by stale marker!
+    let asset_a2 = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "Second".into(),
+                text: "Original A2".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    sync.sync(&transport, &cfg, true).await.unwrap();
+    let drive_id2 = db
+        .asset(asset_a2.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    let file2 = remote_root.join(drive_id2.strip_prefix("mounted-path:").unwrap());
+    assert!(file2.exists());
+
+    engine
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![asset_a2.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        engine
+            .permanently_delete_assets(&[asset_a2.id])
+            .unwrap()
+            .deleted_count,
+        1
+    );
+    sync.sync(&transport, &cfg, true).await.unwrap();
+    assert!(!file2.exists(), "matching original A2 must be removed");
+
+    fs::write(&file2, b"new owner C after delete sync").unwrap();
+    sync.sync(&transport, &cfg, true).await.unwrap();
+    assert!(
+        file2.exists(),
+        "new owner C must survive persisted path marker"
+    );
+    assert_eq!(fs::read(&file2).unwrap(), b"new owner C after delete sync");
+}
+
+#[tokio::test]
+async fn content_tombstone_preserves_same_id_updated_after_verify_primary_and_secondary() {
+    use charkle_core::sync::{DriveSyncEngine, SyncExecutionOptions};
+
+    // 1. Primary backend (`deleted.md5.*`): remote file changes A -> B right after `verify-*`.
+    let dir = tempdir().unwrap();
+    let transport = Round2FaultTransport::new("primary@example.com");
+    let engine = make_engine_with_transport(dir.path(), Some(transport.clone()));
+    engine.save_sync_config(cloud_sync_config()).unwrap();
+    let asset = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "Draft".into(),
+                text: "Initial A".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let orig_path = MediaPipeline::new(dir.path())
+        .unwrap()
+        .stored_original(&asset)
+        .unwrap();
+    let bytes_a = fs::read(orig_path).unwrap();
+    engine
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        engine
+            .permanently_delete_assets(&[asset.id])
+            .unwrap()
+            .deleted_count,
+        1
+    );
+
+    let root = transport
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let inbox = transport
+        .find_or_create_folder("Inbox", &root.id)
+        .await
+        .unwrap();
+    let same = transport
+        .upload_data(&bytes_a, "other-name.md", "text/markdown", &inbox.id, None)
+        .await
+        .unwrap();
+    *transport.change_after_verify.lock().unwrap() = Some(same.clone());
+
+    engine.sync_now().await.unwrap();
+    assert!(
+        transport.change_after_verify.lock().unwrap().is_none(),
+        "SHA-256 verification must have executed"
+    );
+    assert!(
+        transport
+            .list_files(&inbox.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.id == same.id),
+        "concurrently updated remote B at same ID must NOT be trashed"
+    );
+    assert_eq!(
+        transport.download_data(&same.id).await.unwrap(),
+        b"new remote B"
+    );
+    assert_eq!(
+        engine
+            .database()
+            .state::<bool>(&format!("deleted.drive.{}", same.id))
+            .unwrap(),
+        None,
+        "must never write unconditional deleted.drive.<id> for content tombstone"
+    );
+
+    // 2. Secondary backend (`2a`): same-ID remote file changes A -> B right after `verify-*`.
+    let sec_dir = tempdir().unwrap();
+    let sec_transport = Round2FaultTransport::new("secondary@example.com");
+    let sec_engine = make_engine_with_transport(sec_dir.path(), None);
+    let cfg = cloud_sync_config();
+    let sec_asset = sec_engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "SecDraft".into(),
+                text: "Secondary A".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let sec_db = Arc::new(LibraryDatabase::open(&sec_dir.path().join("Library.sqlite3")).unwrap());
+    let sec_sync =
+        DriveSyncEngine::new(sec_db.clone(), MediaPipeline::new(sec_dir.path()).unwrap());
+    let opts = SyncExecutionOptions {
+        backend_id: Some(Uuid::new_v4()),
+        is_primary_backend: false,
+        defer_op_pruning: true,
+        ..Default::default()
+    };
+    sec_sync
+        .sync_with_options(sec_transport.as_ref(), &cfg, false, opts.clone())
+        .await
+        .unwrap();
+    let sec_root = sec_transport
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let sec_inbox = sec_transport
+        .find_or_create_folder("Inbox", &sec_root.id)
+        .await
+        .unwrap();
+    let sec_remote = sec_transport
+        .list_files(&sec_inbox.id)
+        .await
+        .unwrap()
+        .remove(0);
+
+    sec_engine
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![sec_asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        sec_engine
+            .permanently_delete_assets(&[sec_asset.id])
+            .unwrap()
+            .deleted_count,
+        1
+    );
+    *sec_transport.change_after_verify.lock().unwrap() = Some(sec_remote.clone());
+    sec_sync
+        .sync_with_options(sec_transport.as_ref(), &cfg, false, opts)
+        .await
+        .unwrap();
+    assert!(sec_transport.change_after_verify.lock().unwrap().is_none());
+    assert!(
+        sec_transport
+            .list_files(&sec_inbox.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.id == sec_remote.id),
+        "secondary conditional delete must preserve concurrently updated remote B"
+    );
+    assert_eq!(
+        sec_transport.download_data(&sec_remote.id).await.unwrap(),
+        b"new remote B"
+    );
+}
+
+#[tokio::test]
+async fn unprojected_replacement_never_publishes_content_ops_or_advances_cursor_primary_and_secondary(
+) {
+    use charkle_core::models::sync::{SyncLogLine, SyncOperationChange};
+    use charkle_core::sync::{DriveSyncEngine, SyncExecutionOptions};
+
+    // 1. Primary backend: Staging failure must return Err and never publish/acknowledge B;
+    // drifted local bytes must return Ok while keeping content op unpublished/unacknowledged!
+    let lib = tempdir().unwrap();
+    let cloud = Round2FaultTransport::new("primary-unproj@example.com");
+    let engine = make_engine_with_transport(lib.path(), Some(cloud.clone()));
+    engine.save_sync_config(cloud_sync_config()).unwrap();
+    let asset = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "Draft".into(),
+                text: "Initial A".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    engine.sync_now().await.unwrap();
+    let id = engine
+        .fetch_asset(asset.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    let original = engine.original_path_or_download(asset.id).await.unwrap();
+    let old = cloud.download_data(&id).await.unwrap();
+    let edit_b = write_content_and_record(b"version B", &original, asset.id, &engine).await;
+
+    let staging = lib.path().join("Staging");
+    fs::remove_dir_all(&staging).unwrap();
+    fs::write(&staging, "injected staging failure").unwrap();
+    assert!(
+        engine.sync_now().await.is_err(),
+        "staging write failure must fail sync instead of swallowing error"
+    );
+    assert!(
+        engine
+            .database()
+            .pending_content_asset_ids(0, None)
+            .unwrap()
+            .contains(&asset.id),
+        "unprojected content op must stay queued after staging error"
+    );
+    assert_eq!(cloud.download_data(&id).await.unwrap(), old);
+
+    // Restore Staging, then drift local file to unrecorded C before sync:
+    // sync succeeds cleanly without touching remote AND without publishing B's contentHash!
+    fs::remove_file(&staging).unwrap();
+    fs::create_dir(&staging).unwrap();
+    fs::write(&original, b"version C unrecorded").unwrap();
+    let drifted_report = engine.sync_now().await.unwrap();
+    assert_eq!(drifted_report.uploaded_ops, 0);
+    assert!(
+        engine
+            .database()
+            .pending_content_asset_ids(0, None)
+            .unwrap()
+            .contains(&asset.id),
+        "drifted content op must remain unacknowledged until projected"
+    );
+    assert_eq!(cloud.download_data(&id).await.unwrap(), old);
+
+    let root = cloud
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let system = cloud
+        .find_or_create_folder(".charkle", &root.id)
+        .await
+        .unwrap();
+    let ops = cloud
+        .find_or_create_folder("ops", &system.id)
+        .await
+        .unwrap();
+    let mut published = String::new();
+    for file in cloud.list_files(&ops.id).await.unwrap() {
+        published
+            .push_str(&String::from_utf8(cloud.download_data(&file.id).await.unwrap()).unwrap());
+    }
+    let published_b = published.lines().any(|line| {
+        let log: SyncLogLine = serde_json::from_str(line).unwrap();
+        match log.operation.change {
+            SyncOperationChange::Asset(delta) if delta.id == asset.id => {
+                delta
+                    .fields
+                    .get("contentHash")
+                    .and_then(|bytes| serde_json::from_slice::<String>(bytes).ok())
+                    .as_deref()
+                    == Some(edit_b.content_hash.as_str())
+            }
+            _ => false,
+        }
+    });
+    assert!(
+        !published_b,
+        "remote ops log must NEVER contain unprojected contentHash B"
+    );
+
+    // 2. Secondary backend: Staging failure errors keeping cursor; drifted bytes holds cursor
+    // and publishes 0 ops; refreshing C then projects C and advances cursor cleanly!
+    let sec_lib = tempdir().unwrap();
+    let sec_transport = Round2FaultTransport::new("secondary-unproj@example.com");
+    let sec_engine = make_engine_with_transport(sec_lib.path(), None);
+    let cfg = cloud_sync_config();
+    let sec_asset = sec_engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "SecDraft".into(),
+                text: "Initial A".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    let sec_db = Arc::new(LibraryDatabase::open(&sec_lib.path().join("Library.sqlite3")).unwrap());
+    let sec_sync =
+        DriveSyncEngine::new(sec_db.clone(), MediaPipeline::new(sec_lib.path()).unwrap());
+    let backend_id = Uuid::new_v4();
+    let opts = SyncExecutionOptions {
+        backend_id: Some(backend_id),
+        is_primary_backend: false,
+        defer_op_pruning: true,
+        ..Default::default()
+    };
+    sec_sync
+        .sync_with_options(sec_transport.as_ref(), &cfg, false, opts.clone())
+        .await
+        .unwrap();
+    let sec_orig = MediaPipeline::new(sec_lib.path())
+        .unwrap()
+        .stored_original(&sec_asset)
+        .unwrap();
+    write_content_and_record(b"version B", &sec_orig, sec_asset.id, &sec_engine).await;
+    let scope: String = sec_db
+        .state(&DriveSyncEngine::active_scope_state_key(backend_id))
+        .unwrap()
+        .unwrap();
+    let cursor_key = DriveSyncEngine::scoped_op_cursor_key(&scope);
+    let cursor_before = sec_db.state::<i64>(&cursor_key).unwrap().unwrap();
+
+    // Inject Staging failure
+    let sec_staging = sec_lib.path().join("Staging");
+    fs::remove_dir_all(&sec_staging).unwrap();
+    fs::write(&sec_staging, "injected staging failure").unwrap();
+    assert!(sec_sync
+        .sync_with_options(sec_transport.as_ref(), &cfg, false, opts.clone())
+        .await
+        .is_err());
+    assert_eq!(
+        sec_db.state::<i64>(&cursor_key).unwrap(),
+        Some(cursor_before)
+    );
+
+    // Restore Staging & drift bytes to unrecorded C -> 0 ops uploaded, cursor NOT advanced!
+    fs::remove_file(&sec_staging).unwrap();
+    fs::create_dir(&sec_staging).unwrap();
+    fs::write(&sec_orig, b"version C unrecorded").unwrap();
+    let sec_drift_report = sec_sync
+        .sync_with_options(sec_transport.as_ref(), &cfg, false, opts.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        sec_drift_report.uploaded_ops, 0,
+        "secondary must not publish unprojected content op when digest drifted"
+    );
+    assert_eq!(
+        sec_db.state::<i64>(&cursor_key).unwrap(),
+        Some(cursor_before),
+        "secondary cursor must NOT advance past unprojected content op"
+    );
+
+    // Record C cleanly -> next secondary sync projects C and advances cursor!
+    write_content_and_record(b"version C recorded", &sec_orig, sec_asset.id, &sec_engine).await;
+    let sec_recovered = sec_sync
+        .sync_with_options(sec_transport.as_ref(), &cfg, false, opts)
+        .await
+        .unwrap();
+    assert!(sec_recovered.uploaded_ops > 0);
+    assert!(sec_db.state::<i64>(&cursor_key).unwrap().unwrap() > cursor_before);
+    let sec_root = sec_transport
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let sec_inbox = sec_transport
+        .find_or_create_folder("Inbox", &sec_root.id)
+        .await
+        .unwrap();
+    let sec_files = sec_transport.list_files(&sec_inbox.id).await.unwrap();
+    assert_eq!(sec_files.len(), 1);
+    assert_eq!(
+        sec_transport.download_data(&sec_files[0].id).await.unwrap(),
+        b"version C recorded"
+    );
+}
+
+#[tokio::test]
+async fn staged_replacement_preserves_old_remote_object_on_corrupt_upload_primary_and_secondary() {
+    use charkle_core::sync::{DriveSyncEngine, SyncExecutionOptions};
+
+    for secondary in [false, true] {
+        let lib = tempdir().unwrap();
+        let transport = Round2FaultTransport::new("corrupt-replace@example.com");
+        let engine = make_engine_with_transport(lib.path(), Some(transport.clone()));
+        let cfg = cloud_sync_config();
+        engine.save_sync_config(cfg.clone()).unwrap();
+        let asset = engine
+            .ingest(
+                vec![CaptureInput::TextSnippet {
+                    title: "Draft".into(),
+                    text: "Good original A".into(),
+                    source_url: None,
+                }],
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .remove(0);
+        let db = Arc::new(LibraryDatabase::open(&lib.path().join("Library.sqlite3")).unwrap());
+        let sync = DriveSyncEngine::new(db, MediaPipeline::new(lib.path()).unwrap());
+        let opts = SyncExecutionOptions {
+            backend_id: Some(Uuid::new_v4()),
+            is_primary_backend: !secondary,
+            defer_op_pruning: secondary,
+            ..Default::default()
+        };
+        sync.sync_with_options(transport.as_ref(), &cfg, false, opts.clone())
+            .await
+            .unwrap();
+
+        let root = transport
+            .find_or_create_folder("Charkle", "root")
+            .await
+            .unwrap();
+        let inbox = transport
+            .find_or_create_folder("Inbox", &root.id)
+            .await
+            .unwrap();
+        let remote = transport.list_files(&inbox.id).await.unwrap().remove(0);
+        let original_good_bytes = transport.download_data(&remote.id).await.unwrap();
+        let original_path = MediaPipeline::new(lib.path())
+            .unwrap()
+            .stored_original(&asset)
+            .unwrap();
+
+        write_content_and_record(b"version B", &original_path, asset.id, &engine).await;
+        transport
+            .corrupt_uploads
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let err = sync
+            .sync_with_options(transport.as_ref(), &cfg, false, opts)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("MD5"),
+            "secondary={secondary}: expected MD5 verification failure, got {err}"
+        );
+
+        let inbox_files = transport.list_files(&inbox.id).await.unwrap();
+        assert_eq!(
+            inbox_files.len(),
+            1,
+            "secondary={secondary}: bad staged upload must be cleaned up leaving only the old object"
+        );
+        assert_eq!(inbox_files[0].id, remote.id);
+        assert_eq!(
+            transport.download_data(&remote.id).await.unwrap(),
+            original_good_bytes,
+            "secondary={secondary}: old remote object bytes must remain 100% intact"
+        );
+    }
+}
+
+#[tokio::test]
+async fn same_protocol_account_and_root_switch_uploads_readable_linked_assets() {
+    use charkle_core::sync::{DriveSyncEngine, SyncExecutionOptions};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let lib = dir.path().join("lib");
+    let source = dir.path().join("linked.txt");
+    fs::write(&source, b"readable linked source").unwrap();
+
+    let old_account = Round2FaultTransport::new("old@example.com");
+    let new_account = Round2FaultTransport::new("new@example.com");
+    // Offset ID allocation in new account so folder IDs differ while syntax stays identical.
+    new_account
+        .find_or_create_folder("unrelated root", "root")
+        .await
+        .unwrap();
+
+    let cfg = cloud_sync_config();
+    let engine = make_engine_with_transport(&lib, None);
+    let db = Arc::new(LibraryDatabase::open(&lib.join("Library.sqlite3")).unwrap());
+    let sync = DriveSyncEngine::new(db.clone(), MediaPipeline::new(&lib).unwrap());
+
+    let asset_id = engine
+        .ingest_linked_local_paths(vec![source], None, None)
+        .await
+        .unwrap()
+        .assets[0]
+        .id;
+
+    // 1. Sync to old account -> uploads & binds in old scope; follow-up warm sync catches up
+    // change token from that upload, then subsequent sync stays on zero-change fast path (0 `list_files`).
+    sync.sync(old_account.as_ref(), &cfg, false).await.unwrap();
+    let old_id = db.asset(asset_id).unwrap().unwrap().drive_file_id.unwrap();
+    assert!(new_account.accepts_remote_id(&old_id));
+    sync.sync_with_options(
+        old_account.as_ref(),
+        &cfg,
+        false,
+        SyncExecutionOptions {
+            allow_fast_path_no_op: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let calls_before_fast = old_account
+        .list_files_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    sync.sync_with_options(
+        old_account.as_ref(),
+        &cfg,
+        false,
+        SyncExecutionOptions {
+            allow_fast_path_no_op: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        old_account
+            .list_files_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_fast,
+        "same-account warm sync must stay on zero-change fast path"
+    );
+
+    // 2. Switch to a DIFFERENT account on the SAME protocol -> MUST upload readable linked asset!
+    sync.sync_with_options(
+        new_account.as_ref(),
+        &cfg,
+        false,
+        SyncExecutionOptions {
+            allow_fast_path_no_op: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let new_root = new_account
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let new_inbox = new_account
+        .find_or_create_folder("Inbox", &new_root.id)
+        .await
+        .unwrap();
+    let new_files = new_account.list_files(&new_inbox.id).await.unwrap();
+    assert_eq!(
+        new_files.len(),
+        1,
+        "switching to new account on same protocol must upload readable linked asset"
+    );
+    assert_eq!(
+        new_account.download_data(&new_files[0].id).await.unwrap(),
+        b"readable linked source"
+    );
+    assert_eq!(
+        db.asset(asset_id)
+            .unwrap()
+            .unwrap()
+            .drive_file_id
+            .as_deref(),
+        Some(new_files[0].id.as_str())
+    );
+
+    // 3. Switch ROOT FOLDER on the same new account -> MUST upload readable linked asset to new root!
+    let mut alt_root_cfg = cfg.clone();
+    alt_root_cfg.root_folder_name = "CharkleAltRoot".to_string();
+    sync.sync_with_options(
+        new_account.as_ref(),
+        &alt_root_cfg,
+        false,
+        SyncExecutionOptions {
+            allow_fast_path_no_op: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let alt_root = new_account
+        .find_or_create_folder("CharkleAltRoot", "root")
+        .await
+        .unwrap();
+    let alt_inbox = new_account
+        .find_or_create_folder("Inbox", &alt_root.id)
+        .await
+        .unwrap();
+    let alt_files = new_account.list_files(&alt_inbox.id).await.unwrap();
+    assert_eq!(
+        alt_files.len(),
+        1,
+        "switching root folder on same account must upload readable linked asset"
+    );
+    assert_eq!(
+        new_account.download_data(&alt_files[0].id).await.unwrap(),
+        b"readable linked source"
+    );
+}
+
+struct KeylessOpsControllableTransport {
+    inner: Arc<InMemoryDriveTransport>,
+    fail_ops_upload: std::sync::atomic::AtomicBool,
+    list_files_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl KeylessOpsControllableTransport {
+    fn new(email: &str) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(InMemoryDriveTransport::new(email, 50)),
+            fail_ops_upload: std::sync::atomic::AtomicBool::new(false),
+            list_files_calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait]
+impl DriveTransport for KeylessOpsControllableTransport {
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+    fn supports_global_change_feed_fast_path(&self) -> bool {
+        true
+    }
+    // Intentionally return `None` to verify `update_signed_in_account` clears fast-path cache.
+    fn fast_path_account_key(&self) -> Option<String> {
+        None
+    }
+    fn accepts_remote_id(&self, id: &str) -> bool {
+        self.inner.accepts_remote_id(id)
+    }
+    async fn account_info(&self) -> CoreResult<DriveAccountInfo> {
+        self.inner.account_info().await
+    }
+    async fn fetch_start_page_token(&self) -> CoreResult<String> {
+        self.inner.fetch_start_page_token().await
+    }
+    async fn list_changes(&self, page_token: &str) -> CoreResult<DriveChangePage> {
+        self.inner.list_changes(page_token).await
+    }
+    async fn find_or_create_folder(
+        &self,
+        name: &str,
+        parent_id: &str,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner.find_or_create_folder(name, parent_id).await
+    }
+    async fn list_files(&self, folder_id: &str) -> CoreResult<Vec<RemoteDriveFile>> {
+        self.list_files_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list_files(folder_id).await
+    }
+    async fn download_data(&self, file_id: &str) -> CoreResult<Vec<u8>> {
+        self.inner.download_data(file_id).await
+    }
+    async fn download_file(&self, file_id: &str, destination: &Path) -> CoreResult<()> {
+        self.inner.download_file(file_id, destination).await
+    }
+    async fn upload_data(
+        &self,
+        data: &[u8],
+        name: &str,
+        mime_type: &str,
+        parent_id: &str,
+        existing_file_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        if self
+            .fail_ops_upload
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && name.ends_with(".jsonl")
+        {
+            return Err(CoreError::Http {
+                status_code: 503,
+                message: "injected ops upload failure".to_string(),
+            });
+        }
+        self.inner
+            .upload_data(data, name, mime_type, parent_id, existing_file_id)
+            .await
+    }
+    async fn upload_file(
+        &self,
+        local_path: &Path,
+        name: &str,
+        mime_type: &str,
+        parent_id: &str,
+        existing_file_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner
+            .upload_file(local_path, name, mime_type, parent_id, existing_file_id)
+            .await
+    }
+    async fn move_file(
+        &self,
+        file_id: &str,
+        from_parent_id: Option<&str>,
+        to_parent_id: &str,
+        new_name: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.inner
+            .move_file(file_id, from_parent_id, to_parent_id, new_name)
+            .await
+    }
+    async fn trash_file(&self, file_id: &str) -> CoreResult<()> {
+        self.inner.trash_file(file_id).await
+    }
+}
+
+#[tokio::test]
+async fn update_signed_in_account_clears_fast_path_session_and_reuploads_linked_assets() {
+    use charkle_core::sync::{DriveSyncEngine, SyncExecutionOptions};
+
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let lib = dir.path().join("lib");
+    let source = dir.path().join("linked.txt");
+    fs::write(&source, b"linked payload across account switch").unwrap();
+
+    let account_1 = KeylessOpsControllableTransport::new("acct1@example.com");
+    let account_2 = KeylessOpsControllableTransport::new("acct2@example.com");
+    // Give account_2 enough history entries so account_1's numeric start_page_token would have
+    // returned an empty change page if stale fast-path session were not invalidated!
+    for i in 0..25 {
+        account_2
+            .find_or_create_folder(&format!("noise-{i}"), "root")
+            .await
+            .unwrap();
+    }
+
+    let cfg = cloud_sync_config();
+    let engine = make_engine_with_transport(&lib, None);
+    let db = Arc::new(LibraryDatabase::open(&lib.join("Library.sqlite3")).unwrap());
+    let sync = DriveSyncEngine::new(db.clone(), MediaPipeline::new(&lib).unwrap());
+
+    let asset_id = engine
+        .ingest_linked_local_paths(vec![source], None, None)
+        .await
+        .unwrap()
+        .assets[0]
+        .id;
+
+    // Warm up fast path on account_1.
+    sync.sync(account_1.as_ref(), &cfg, false).await.unwrap();
+    sync.sync_with_options(
+        account_1.as_ref(),
+        &cfg,
+        false,
+        SyncExecutionOptions {
+            allow_fast_path_no_op: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let calls_before = account_1
+        .list_files_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    sync.sync_with_options(
+        account_1.as_ref(),
+        &cfg,
+        false,
+        SyncExecutionOptions {
+            allow_fast_path_no_op: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        account_1
+            .list_files_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        calls_before
+    );
+
+    // Switch account via `update_signed_in_account`: must clear cached fast-path sessions even
+    // when transport's `fast_path_account_key()` is `None`.
+    let acct2_info = account_2.account_info().await.unwrap();
+    sync.update_signed_in_account(Some(acct2_info), cfg.mode)
+        .await;
+    sync.sync_with_options(
+        account_2.as_ref(),
+        &cfg,
+        false,
+        SyncExecutionOptions {
+            allow_fast_path_no_op: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    let root2 = account_2
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let inbox2 = account_2
+        .find_or_create_folder("Inbox", &root2.id)
+        .await
+        .unwrap();
+    let files2 = account_2.list_files(&inbox2.id).await.unwrap();
+    assert_eq!(
+        files2.len(),
+        1,
+        "account switch must bypass stale fast path and upload linked asset to new account"
+    );
+    assert_eq!(
+        account_2.download_data(&files2[0].id).await.unwrap(),
+        b"linked payload across account switch"
+    );
+    assert_eq!(
+        db.asset(asset_id)
+            .unwrap()
+            .unwrap()
+            .drive_file_id
+            .as_deref(),
+        Some(files2[0].id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn non_path_tombstone_mismatch_retires_markers_without_deferred_loop_and_remote_delete_persists_identity(
+) {
+    use charkle_core::db::library_db::DeletedRemoteIdentity;
+    use charkle_core::sync::SyncExecutionOptions;
+
+    let dir = tempdir().unwrap();
+    let cloud = Round2FaultTransport::new("tombstone-nonpath@example.com");
+    let dev_a = make_engine_with_transport(&dir.path().join("A"), Some(cloud.clone()));
+    let dev_b = make_engine_with_transport(&dir.path().join("B"), Some(cloud.clone()));
+    let cfg = cloud_sync_config();
+    dev_a.save_sync_config(cfg.clone()).unwrap();
+    dev_b.save_sync_config(cfg.clone()).unwrap();
+
+    let asset = dev_a
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "DocA".into(),
+                text: "Original version A".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    dev_a.sync_now().await.unwrap();
+    dev_b.sync_now().await.unwrap();
+    let synced = dev_a.fetch_asset(asset.id).unwrap().unwrap();
+    let drive_id = synced.drive_file_id.clone().unwrap();
+
+    // Device A deletes asset permanently and syncs -> Device B pulls remote DeleteAsset op
+    // and MUST record `deleted.identity.<drive_id>` with sha256 & bytes.
+    dev_a
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        dev_a
+            .permanently_delete_assets(&[asset.id])
+            .unwrap()
+            .deleted_count,
+        1
+    );
+    dev_a.sync_now().await.unwrap();
+    dev_b.sync_now().await.unwrap();
+
+    let b_ident = dev_b
+        .database()
+        .state::<DeletedRemoteIdentity>(&format!("deleted.identity.{drive_id}"))
+        .unwrap()
+        .expect("remote DeleteAsset op must persist deleted.identity.<id>");
+    assert_eq!(
+        b_ident.sha256.as_deref(),
+        Some(synced.content_hash.as_str())
+    );
+    assert_eq!(b_ident.bytes, Some(synced.file_size_bytes));
+
+    // Now test non-path tombstone mismatch: remote object at `other.id` is updated from A to B
+    // while local DB holds `deleted.drive.<other.id>` + `deleted.identity.<other.id>` for A.
+    let root = cloud
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let inbox = cloud
+        .find_or_create_folder("Inbox", &root.id)
+        .await
+        .unwrap();
+    let remote_b = cloud
+        .upload_data(
+            b"brand new content B at same id",
+            "reused.md",
+            "text/markdown",
+            &inbox.id,
+            None,
+        )
+        .await
+        .unwrap();
+    dev_b
+        .database()
+        .set_state(&format!("deleted.drive.{}", remote_b.id), Some(&true))
+        .unwrap();
+    dev_b
+        .database()
+        .set_state(
+            &format!("deleted.identity.{}", remote_b.id),
+            Some(&DeletedRemoteIdentity {
+                remote_id: remote_b.id.clone(),
+                sha256: Some(synced.content_hash.clone()),
+                bytes: Some(synced.file_size_bytes),
+                md5: None,
+            }),
+        )
+        .unwrap();
+
+    // Sync 1: sees mismatch, preserves remote B, AND retires stale `deleted.drive.*` markers!
+    dev_b.sync_now().await.unwrap();
+    assert!(
+        cloud
+            .list_files(&inbox.id)
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.id == remote_b.id),
+        "mismatched non-path tombstone must preserve new remote version B"
+    );
+    assert_eq!(
+        dev_b
+            .database()
+            .state::<bool>(&format!("deleted.drive.{}", remote_b.id))
+            .unwrap(),
+        None,
+        "mismatched non-path tombstone marker must be retired"
+    );
+    assert_eq!(
+        dev_b
+            .database()
+            .state::<DeletedRemoteIdentity>(&format!("deleted.identity.{}", remote_b.id))
+            .unwrap(),
+        None
+    );
+
+    // Sync 2: cleanly reconciles B into library and empties `deferred_file_ids`.
+    dev_b.sync_now().await.unwrap();
+    let discovered_b = dev_b
+        .database()
+        .asset_by_drive_id(&remote_b.id)
+        .unwrap()
+        .expect("reconciled B must be imported on next pass");
+    assert!(!discovered_b.is_trashed);
+
+    // Sync 3 (warm up token) + Sync 4 (fast path): zero `list_files` calls — NO infinite deferred loop!
+    dev_b
+        .sync_engine()
+        .sync_with_options(
+            cloud.as_ref(),
+            &cfg,
+            false,
+            SyncExecutionOptions {
+                allow_fast_path_no_op: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let calls_before_fast = cloud
+        .list_files_calls
+        .load(std::sync::atomic::Ordering::SeqCst);
+    dev_b
+        .sync_engine()
+        .sync_with_options(
+            cloud.as_ref(),
+            &cfg,
+            false,
+            SyncExecutionOptions {
+                allow_fast_path_no_op: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cloud
+            .list_files_calls
+            .load(std::sync::atomic::Ordering::SeqCst),
+        calls_before_fast,
+        "after reconciling B, zero-change fast path must succeed without deferred loop"
+    );
+}
+
+#[tokio::test]
+async fn id_rotation_defers_old_id_cleanup_until_after_push_ops_and_refreshes_equal_size_peer_cache_and_conflicts(
+) {
+    let dir = tempdir().unwrap();
+    let cloud = KeylessOpsControllableTransport::new("rotation@example.com");
+    let dev_a = make_engine_with_transport(&dir.path().join("A"), Some(cloud.clone()));
+    let dev_b = make_engine_with_transport(&dir.path().join("B"), Some(cloud.clone()));
+    let dev_c = make_engine_with_transport(&dir.path().join("C"), Some(cloud.clone()));
+    let cfg = cloud_sync_config();
+    dev_a.save_sync_config(cfg.clone()).unwrap();
+    dev_b.save_sync_config(cfg.clone()).unwrap();
+    dev_c.save_sync_config(cfg.clone()).unwrap();
+
+    // 1. All 3 devices sync the exact same 12-byte file ("Version AAAA") at id1.
+    let asset = dev_a
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "RotateDoc".into(),
+                text: "Version AAAA".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    dev_a.sync_now().await.unwrap();
+    dev_b.sync_now().await.unwrap();
+    dev_c.sync_now().await.unwrap();
+
+    let id1 = dev_a
+        .fetch_asset(asset.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    // Ensure Device B has old bytes A cached in Originals/, and Device C has a pending equal-size
+    // local edit ("Version CCCC", 12 bytes) queued before Device A's rotation arrives.
+    let orig_a = dev_a.original_path_or_download(asset.id).await.unwrap();
+    let orig_b = dev_b.original_path_or_download(asset.id).await.unwrap();
+    let orig_c = dev_c.original_path_or_download(asset.id).await.unwrap();
+    assert_eq!(fs::read(&orig_b).unwrap(), b"Version AAAA");
+    write_content_and_record(b"Version CCCC", &orig_c, asset.id, &dev_c).await;
+
+    // 2. Device A replaces with equal-size "Version BBBB" (12 bytes), while `push_ops` fails!
+    // Old `id1` MUST remain alive on remote until `push_ops` succeeds!
+    write_content_and_record(b"Version BBBB", &orig_a, asset.id, &dev_a).await;
+    cloud
+        .fail_ops_upload
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        dev_a.sync_now().await.is_err(),
+        "injected ops upload failure must fail sync"
+    );
+    let root = cloud
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let inbox = cloud
+        .find_or_create_folder("Inbox", &root.id)
+        .await
+        .unwrap();
+    let id2 = dev_a
+        .fetch_asset(asset.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    assert_ne!(id2, id1);
+    let inbox_during_failure = cloud.list_files(&inbox.id).await.unwrap();
+    assert!(
+        inbox_during_failure.iter().any(|f| f.id == id1),
+        "old id1 must NOT be trashed before push_ops publishes driveFileID=id2"
+    );
+    assert!(
+        inbox_during_failure.iter().any(|f| f.id == id2),
+        "new verified id2 must exist on remote"
+    );
+
+    // 3. Retry Device A with ops upload restored -> `push_ops` succeeds AND cleans up old `id1`!
+    cloud
+        .fail_ops_upload
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    dev_a.sync_now().await.unwrap();
+    let inbox_after_publish = cloud.list_files(&inbox.id).await.unwrap();
+    assert_eq!(
+        inbox_after_publish
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![id2.as_str()],
+        "old id1 must be cleaned up immediately once push_ops publishes id2"
+    );
+
+    // 4. Peer Device B (clean, holding cached old "Version AAAA" of identical 12-byte size) syncs:
+    // MUST refresh Originals/ to "Version BBBB" instead of staying stuck on stale A!
+    dev_b.sync_now().await.unwrap();
+    let b_after = dev_b.fetch_asset(asset.id).unwrap().unwrap();
+    assert!(!b_after.is_trashed);
+    assert_eq!(b_after.drive_file_id.as_deref(), Some(id2.as_str()));
+    assert_eq!(dev_b.fetch_assets(&Default::default()).unwrap().len(), 1);
+    let b_cached = dev_b.original_path_or_download(asset.id).await.unwrap();
+    assert_eq!(
+        fs::read(&b_cached).unwrap(),
+        b"Version BBBB",
+        "equal-size id1->id2 rotation must refresh peer's cached Originals/ bytes"
+    );
+
+    // 5. Peer Device C (holding pending equal-size local edit "Version CCCC") syncs:
+    // MUST detect content conflict despite previous.is_none() and identical 12-byte length,
+    // preserving BOTH "Version BBBB" and "Version CCCC" in a version stack!
+    let c_report = dev_c.sync_now().await.unwrap();
+    assert_eq!(
+        c_report.content_conflicts.len(),
+        1,
+        "equal-size id1->id2 rotation with pending local edit must trigger conflict preservation"
+    );
+    let c_assets = dev_c.fetch_assets(&Default::default()).unwrap();
+    assert_eq!(c_assets.len(), 2);
+    let mut payloads: Vec<Vec<u8>> = Vec::new();
+    for a in &c_assets {
+        let p = dev_c.original_path_or_download(a.id).await.unwrap();
+        payloads.push(fs::read(p).unwrap());
+    }
+    payloads.sort();
+    assert_eq!(
+        payloads,
+        vec![b"Version BBBB".to_vec(), b"Version CCCC".to_vec()]
+    );
+}
+
+#[tokio::test]
+async fn missing_remote_inventory_with_pending_content_and_missing_local_never_publishes_unprojected_op(
+) {
+    let dir = tempdir().unwrap();
+    let cloud = Round2FaultTransport::new("missing-remote-inv@example.com");
+    let engine = make_engine_with_transport(dir.path(), Some(cloud.clone()));
+    engine.save_sync_config(cloud_sync_config()).unwrap();
+
+    let asset = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "Vanished".into(),
+                text: "Initial bytes".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    engine.sync_now().await.unwrap();
+    let old_drive_id = engine
+        .fetch_asset(asset.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    let orig = engine.original_path_or_download(asset.id).await.unwrap();
+
+    // Queue a content edit, remove the remote file AND remove local original so neither remote
+    // inventory nor local file exists during upload_physical.
+    write_content_and_record(b"Unprojected new bytes", &orig, asset.id, &engine).await;
+    cloud.trash_file(&old_drive_id).await.unwrap();
+    engine.media().remove_original_entry(&orig).unwrap();
+
+    let report = engine.sync_now().await.unwrap();
+    assert_eq!(
+        report.uploaded_ops, 0,
+        "missing local original with missing remote file must never publish unprojected content op"
+    );
+    assert!(
+        engine
+            .database()
+            .pending_content_asset_ids(0, None)
+            .unwrap()
+            .contains(&asset.id),
+        "unprojected content op must remain unacknowledged"
+    );
+}
+
+#[tokio::test]
+async fn superseded_remote_waits_when_concurrent_projecting_op_truncates_publishable() {
+    struct ConcurrentHookTransport {
+        inner: Arc<InMemoryDriveTransport>,
+        on_staged_upload: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    #[async_trait]
+    impl DriveTransport for ConcurrentHookTransport {
+        fn display_name(&self) -> &str {
+            self.inner.display_name()
+        }
+        fn supports_global_change_feed_fast_path(&self) -> bool {
+            self.inner.supports_global_change_feed_fast_path()
+        }
+        fn fast_path_account_key(&self) -> Option<String> {
+            self.inner.fast_path_account_key()
+        }
+        fn accepts_remote_id(&self, id: &str) -> bool {
+            self.inner.accepts_remote_id(id)
+        }
+        async fn account_info(&self) -> CoreResult<DriveAccountInfo> {
+            self.inner.account_info().await
+        }
+        async fn fetch_start_page_token(&self) -> CoreResult<String> {
+            self.inner.fetch_start_page_token().await
+        }
+        async fn list_changes(&self, page_token: &str) -> CoreResult<DriveChangePage> {
+            self.inner.list_changes(page_token).await
+        }
+        async fn find_or_create_folder(
+            &self,
+            name: &str,
+            parent_id: &str,
+        ) -> CoreResult<RemoteDriveFile> {
+            self.inner.find_or_create_folder(name, parent_id).await
+        }
+        async fn list_files(&self, folder_id: &str) -> CoreResult<Vec<RemoteDriveFile>> {
+            self.inner.list_files(folder_id).await
+        }
+        async fn download_data(&self, file_id: &str) -> CoreResult<Vec<u8>> {
+            self.inner.download_data(file_id).await
+        }
+        async fn download_file(&self, file_id: &str, destination: &Path) -> CoreResult<()> {
+            self.inner.download_file(file_id, destination).await
+        }
+        async fn upload_data(
+            &self,
+            data: &[u8],
+            name: &str,
+            mime_type: &str,
+            parent_id: &str,
+            existing_file_id: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            self.inner
+                .upload_data(data, name, mime_type, parent_id, existing_file_id)
+                .await
+        }
+        async fn upload_file(
+            &self,
+            local_path: &Path,
+            name: &str,
+            mime_type: &str,
+            parent_id: &str,
+            existing_file_id: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            if name.starts_with(".charkle-replace-") {
+                if let Some(hook) = self.on_staged_upload.lock().unwrap().take() {
+                    hook();
+                }
+            }
+            self.inner
+                .upload_file(local_path, name, mime_type, parent_id, existing_file_id)
+                .await
+        }
+        async fn move_file(
+            &self,
+            file_id: &str,
+            from_parent_id: Option<&str>,
+            to_parent_id: &str,
+            new_name: Option<&str>,
+        ) -> CoreResult<RemoteDriveFile> {
+            self.inner
+                .move_file(file_id, from_parent_id, to_parent_id, new_name)
+                .await
+        }
+        async fn trash_file(&self, file_id: &str) -> CoreResult<()> {
+            self.inner.trash_file(file_id).await
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let inner = Arc::new(InMemoryDriveTransport::new(
+        "concurrent-bind@example.com",
+        50,
+    ));
+    let transport = Arc::new(ConcurrentHookTransport {
+        inner: inner.clone(),
+        on_staged_upload: Mutex::new(None),
+    });
+    let engine = make_engine_with_transport(dir.path(), Some(transport.clone()));
+    let cfg = cloud_sync_config();
+    engine.save_sync_config(cfg.clone()).unwrap();
+
+    let asset = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "MainDoc".into(),
+                text: "Original A".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    engine.sync_now().await.unwrap();
+    let id1 = engine
+        .fetch_asset(asset.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    let orig = engine.original_path_or_download(asset.id).await.unwrap();
+    write_content_and_record(b"Updated B", &orig, asset.id, &engine).await;
+
+    // Right inside `replace_original`'s staged upload (BEFORE `bind_uploaded_asset_with_rename`
+    // writes `S_bind`), insert a concurrent projecting local Folder op (`S_concurrent > cutoff`).
+    // `publishable` breaks at `S_concurrent`, leaving `S_bind` UNPUBLISHED in Pass 1!
+    let db_for_hook = Arc::clone(engine.database());
+    *transport.on_staged_upload.lock().unwrap() = Some(Box::new(move || {
+        let concurrent_folder =
+            charkle_core::models::core::FolderRecord::new("ConcurrentDir", None);
+        db_for_hook.upsert_folder(&concurrent_folder).unwrap();
+        db_for_hook
+            .record(
+                charkle_core::models::sync::SyncOperationChange::Folder(concurrent_folder),
+                true,
+            )
+            .unwrap();
+    }));
+
+    // Run ONE single raw sync pass (not `sync_now()` which auto-drains follow-up passes).
+    engine
+        .sync_engine()
+        .sync(transport.as_ref(), &cfg, false)
+        .await
+        .unwrap();
+
+    let id2 = engine
+        .fetch_asset(asset.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    assert_ne!(id2, id1);
+
+    let root = inner
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let inbox = inner
+        .find_or_create_folder("Inbox", &root.id)
+        .await
+        .unwrap();
+    let inbox_pass1 = inner.list_files(&inbox.id).await.unwrap();
+    assert!(
+        inbox_pass1.iter().any(|f| f.id == id1),
+        "old id1 MUST remain alive while S_bind was truncated behind concurrent projecting op"
+    );
+    assert!(
+        inbox_pass1.iter().any(|f| f.id == id2),
+        "new verified id2 must exist on remote"
+    );
+
+    // Follow-up pass projects the concurrent folder, publishes `S_bind`, and NOW cleans up `id1`!
+    engine
+        .sync_engine()
+        .sync(transport.as_ref(), &cfg, false)
+        .await
+        .unwrap();
+    let inbox_pass2 = inner.list_files(&inbox.id).await.unwrap();
+    assert_eq!(
+        inbox_pass2
+            .iter()
+            .map(|f| f.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![id2.as_str()],
+        "old id1 must be trashed cleanly once follow-up pass publishes S_bind"
+    );
+}
+
+#[tokio::test]
+async fn missing_remote_with_move_and_content_edit_uploads_fresh_and_blocks_on_disk_drift() {
+    let dir = tempdir().unwrap();
+    let cloud = Round2FaultTransport::new("move-and-edit@example.com");
+    let engine = make_engine_with_transport(dir.path(), Some(cloud.clone()));
+    engine.save_sync_config(cloud_sync_config()).unwrap();
+
+    let target_folder = engine.create_folder("MovedTarget", None).unwrap();
+    let asset = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "Combo".into(),
+                text: "Initial V1".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .remove(0);
+    engine.sync_now().await.unwrap();
+    let old_id = engine
+        .fetch_asset(asset.id)
+        .unwrap()
+        .unwrap()
+        .drive_file_id
+        .unwrap();
+    let orig = engine.original_path_or_download(asset.id).await.unwrap();
+
+    // 1. Remote file disappears, while locally the asset is BOTH moved to `target_folder` AND
+    // content-edited (`moved_assets` + `changed_content` with `remote.is_none()`).
+    // Must NOT shortcut into `move_jobs` (404 swallow); must upload fresh V2 bytes to `target_folder`!
+    cloud.trash_file(&old_id).await.unwrap();
+    engine
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![asset.id],
+            folder_assignment: charkle_core::models::core::FolderAssignment::Folder(
+                target_folder.id,
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    write_content_and_record(b"Edited V2 in MovedTarget", &orig, asset.id, &engine).await;
+
+    engine.sync_now().await.unwrap();
+    let after_v2 = engine.fetch_asset(asset.id).unwrap().unwrap();
+    let v2_id = after_v2.drive_file_id.clone().expect("bound new id");
+    assert_ne!(v2_id, old_id);
+    assert_eq!(
+        cloud.download_data(&v2_id).await.unwrap(),
+        b"Edited V2 in MovedTarget"
+    );
+    assert!(engine
+        .database()
+        .pending_content_asset_ids(0, None)
+        .unwrap()
+        .is_empty());
+
+    // 2. Now trash `v2_id` remotely, queue another move + content edit (`V3`), then drift disk
+    // bytes to unrecorded `V4` BEFORE sync: `pending_uploads` must detect drift on non-linked
+    // asset, upload NOTHING, and keep the content op unpublished/unacknowledged!
+    cloud.trash_file(&v2_id).await.unwrap();
+    engine
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![asset.id],
+            folder_assignment: charkle_core::models::core::FolderAssignment::Inbox,
+            ..Default::default()
+        })
+        .unwrap();
+    write_content_and_record(b"Recorded V3", &orig, asset.id, &engine).await;
+    fs::write(&orig, b"Unrecorded drifted V4").unwrap();
+
+    let drift_report = engine.sync_now().await.unwrap();
+    assert_eq!(
+        drift_report.uploaded_ops, 0,
+        "drifted non-linked pending upload must not publish content op"
+    );
+    assert!(
+        engine
+            .database()
+            .pending_content_asset_ids(0, None)
+            .unwrap()
+            .contains(&asset.id),
+        "content op must remain unacknowledged when pending_uploads sees drifted bytes"
+    );
+    let root = cloud
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let inbox = cloud
+        .find_or_create_folder("Inbox", &root.id)
+        .await
+        .unwrap();
+    assert!(
+        cloud.list_files(&inbox.id).await.unwrap().is_empty(),
+        "drifted unrecorded bytes must not be uploaded into Inbox"
+    );
 }

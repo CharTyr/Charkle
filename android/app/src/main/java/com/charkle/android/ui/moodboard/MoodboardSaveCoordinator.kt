@@ -19,14 +19,16 @@ internal data class BoardSaveState(
     val saving: Boolean = false,
     val error: String? = null,
     val detail: String? = null,
-    val confirmLeave: Boolean = false
+    val confirmLeave: Boolean = false,
+    val committedDocument: MoodboardDocumentDto? = null,
+    val committedRevision: Long = 0L
 )
 
 /** One active board, confined to the store's main dispatcher across Activity recreation. */
 internal class MoodboardSaveCoordinator(
     val boardId: String,
     private val scope: CoroutineScope,
-    private val save: suspend (MoodboardDocumentDto) -> Result<MoodboardDocumentDto>,
+    private val save: suspend (MoodboardDocumentDto, MoodboardDocumentDto?) -> Result<MoodboardDocumentDto>,
     private val notify: (String, Boolean) -> Unit,
     private val wait: suspend (Long) -> Unit = { delay(it) }
 ) {
@@ -35,6 +37,10 @@ internal class MoodboardSaveCoordinator(
     val uiState = state.asStateFlow()
     var latestDraft: MoodboardDocumentDto? = null
         private set
+    var baseDocument: MoodboardDocumentDto? = null
+        private set
+    private var lastCommittedDocument: MoodboardDocumentDto? = null
+    private var committedRev = 0L
     private var revision = 0L
     private var timer: Job? = null
     private var attempt = 0
@@ -42,8 +48,35 @@ internal class MoodboardSaveCoordinator(
     private var leave: (() -> Unit)? = null
     private val backoff = longArrayOf(3000L, 6000L, 12000L, 30000L)
 
-    fun markEdited(doc: MoodboardDocumentDto, immediate: Boolean = false) {
+    fun setBaseline(doc: MoodboardDocumentDto) {
         require(doc.id.equals(boardId, ignoreCase = true))
+        if (latestDraft == null && !writes.isLocked) {
+            baseDocument = doc
+            lastCommittedDocument = doc
+            committedRev++
+            state.update { it.copy(committedDocument = doc, committedRevision = committedRev) }
+        } else if (baseDocument == null) {
+            baseDocument = doc
+            if (lastCommittedDocument == null) lastCommittedDocument = doc
+        }
+    }
+
+    fun markEdited(
+        doc: MoodboardDocumentDto,
+        immediate: Boolean = false,
+        base: MoodboardDocumentDto? = null
+    ) {
+        require(doc.id.equals(boardId, ignoreCase = true))
+        if (base != null) {
+            require(base.id.equals(boardId, ignoreCase = true))
+            if ((latestDraft == null && !writes.isLocked) || baseDocument == null) {
+                // Respect the exact UI canvas snapshot that `doc` was edited from. If a prior
+                // save merged remote additions (e.g. node X) into `lastCommittedDocument` but
+                // Compose's LaunchedEffect has not yet applied it to the canvas, diffing `doc`
+                // against `base` prevents treating X as a local deletion.
+                baseDocument = base
+            }
+        }
         revision++
         latestDraft = doc
         attempt = 0
@@ -65,12 +98,22 @@ internal class MoodboardSaveCoordinator(
         timer?.cancel()
         while (latestDraft != null) {
             val snapshot = checkNotNull(latestDraft)
+            val base = baseDocument
             val version = revision
             val wasFailed = state.value.error != null
             state.update { it.copy(saving = true) }
-            val result = withContext(NonCancellable) { save(snapshot) }
-            if (version != revision) continue
+            val result = withContext(NonCancellable) { save(snapshot, base) }
             val error = result.exceptionOrNull()
+            if (version != revision) {
+                if (error == null) {
+                    // Record the latest persisted merged document so `discardAndLeave()` restores
+                    // remote additions if the follow-up edit fails, while advancing `baseDocument`
+                    // to `snapshot` so the next delta diffs from the UI canvas state.
+                    lastCommittedDocument = result.getOrThrow()
+                    baseDocument = snapshot
+                }
+                continue
+            }
             if (error != null) {
                 val reason = classifyLibraryOpenError(error)
                 state.update { it.copy(saving = false, error = reason, detail = safeLibraryDetail(error)) }
@@ -81,9 +124,13 @@ internal class MoodboardSaveCoordinator(
                 }
                 return@withLock false
             }
+            val merged = result.getOrThrow()
+            baseDocument = merged
+            lastCommittedDocument = merged
             latestDraft = null
             attempt = 0
-            state.value = BoardSaveState()
+            committedRev++
+            state.value = BoardSaveState(committedDocument = merged, committedRevision = committedRev)
             if (wasFailed && foreground && !silent) notify("情绪板已保存", true)
         }
         true
@@ -126,7 +173,10 @@ internal class MoodboardSaveCoordinator(
         if (state.value.saving || leave == null) return
         timer?.cancel()
         latestDraft = null
-        state.value = BoardSaveState()
+        val restored = lastCommittedDocument ?: baseDocument
+        baseDocument = restored
+        committedRev++
+        state.value = BoardSaveState(committedDocument = restored, committedRevision = committedRev)
         completeLeave()
     }
 

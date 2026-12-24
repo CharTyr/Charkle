@@ -21,7 +21,8 @@ use crate::models::sync::{
     DriveAccountInfo, DriveChange, DriveChangePage, ICloudDriveAvailability, RemoteDriveFile,
 };
 use crate::sync::transport::{
-    sanitize_windows_filename, validate_drive_name, DriveTransport, DRIVE_ROOT_ID,
+    sanitize_windows_filename, truncate_to_millis, validate_drive_name, DriveTransport,
+    RemoteDeletePrecondition, DRIVE_ROOT_ID,
 };
 
 pub const ICLOUD_PATH_ID_PREFIX: &str = "icloud-path:";
@@ -334,7 +335,10 @@ impl ICloudDriveTransport {
         if let Ok(mut guard) = self.locations.lock() {
             guard.insert(id.clone(), logical_path);
         }
-        let modified: Option<DateTime<Utc>> = meta.modified().ok().map(DateTime::<Utc>::from);
+        let modified: Option<DateTime<Utc>> = meta
+            .modified()
+            .ok()
+            .map(|t| truncate_to_millis(DateTime::<Utc>::from(t)));
         let mime = if is_dir {
             RemoteDriveFile::FOLDER_MIME_TYPE.to_string()
         } else {
@@ -368,11 +372,17 @@ impl ICloudDriveTransport {
         let mut out = Vec::new();
         for entry in fs::read_dir(&dir)?.flatten() {
             let raw_name = entry.file_name().to_string_lossy().into_owned();
+            let logical_name = Self::logical_name_from_entry(&raw_name);
             if raw_name == ".DS_Store"
                 || raw_name.eq_ignore_ascii_case("desktop.ini")
                 || raw_name.eq_ignore_ascii_case("thumbs.db")
                 || raw_name.starts_with(".charkle-icloud-")
+                || raw_name.starts_with(".charkle-replace-")
+                || raw_name.starts_with(".charkle-backup-")
                 || raw_name.starts_with("._")
+                || logical_name.starts_with(".charkle-icloud-")
+                || logical_name.starts_with(".charkle-replace-")
+                || logical_name.starts_with(".charkle-backup-")
             {
                 continue;
             }
@@ -692,5 +702,199 @@ impl DriveTransport for ICloudDriveTransport {
             guard.remove(file_id);
         }
         Ok(())
+    }
+
+    async fn trash_file_if_matches(
+        &self,
+        file_id: &str,
+        precondition: &RemoteDeletePrecondition,
+    ) -> CoreResult<bool> {
+        self.verify_base_directory()?;
+        let path = self.locate_non_root(file_id)?;
+        if !path.exists() {
+            if let Some(stub) = Self::evicted_stub_path(&path) {
+                if stub.exists() {
+                    if precondition.expected_sha256.is_some() || precondition.expected_md5.is_some()
+                    {
+                        return Ok(false);
+                    }
+                    let _ = fs::remove_file(&stub);
+                }
+            }
+            if let Ok(mut guard) = self.locations.lock() {
+                guard.remove(file_id);
+            }
+            return Ok(true);
+        }
+        if path.is_dir() {
+            return Ok(false);
+        }
+        let meta = fs::metadata(&path)?;
+        if let Some(expected_size) = precondition.expected_size {
+            if meta.len() as i64 != expected_size {
+                return Ok(false);
+            }
+        }
+        if let Some(expected_mtime) = precondition.expected_modified_time {
+            if let Ok(modified) = meta.modified() {
+                if DateTime::<Utc>::from(modified).timestamp_millis()
+                    != expected_mtime.timestamp_millis()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if precondition.expected_sha256.is_some() || precondition.expected_md5.is_some() {
+            let digests = MediaPipeline::digests(&path)?;
+            if let Some(ref expected_sha) = precondition.expected_sha256 {
+                if digests.sha256 != *expected_sha {
+                    return Ok(false);
+                }
+            }
+            if let Some(ref expected_md5) = precondition.expected_md5 {
+                if !digests.md5.eq_ignore_ascii_case(expected_md5) {
+                    return Ok(false);
+                }
+            }
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        if let Ok(mut guard) = self.locations.lock() {
+            guard.remove(file_id);
+        }
+        Ok(true)
+    }
+
+    async fn commit_staged_replacement(
+        &self,
+        staged_file_id: &str,
+        target_parent_id: &str,
+        final_name: &str,
+        old_remote_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.verify_base_directory()?;
+        let src = self.locate_non_root(staged_file_id)?;
+        if !src.exists() {
+            return Err(CoreError::NotFound(staged_file_id.to_string()));
+        }
+        validate_drive_name(final_name)?;
+        let disk_name = sanitize_windows_filename(final_name);
+        let dst_parent = self.locate(target_parent_id)?;
+        self.ensure_within_base(&dst_parent)?;
+        fs::create_dir_all(&dst_parent)?;
+        let dst = dst_parent.join(&disk_name);
+        self.ensure_within_base(&dst)?;
+
+        let old_path = old_remote_id.and_then(|id| self.locate_non_root(id).ok());
+        let replacing_old_in_place = old_path
+            .as_deref()
+            .is_some_and(|op| op == dst || is_same_local_file(op, &dst));
+
+        if src != dst {
+            if dst.exists() && !is_same_local_file(&src, &dst) {
+                if !replacing_old_in_place {
+                    return Err(CoreError::AlreadyExists(format!(
+                        "目标文件已存在，已拒绝覆盖：{disk_name}"
+                    )));
+                }
+                if fs::rename(&src, &dst).is_err() {
+                    let backup = dst.with_file_name(format!(
+                        ".charkle-icloud-backup-{}",
+                        Uuid::new_v4().simple()
+                    ));
+                    fs::rename(&dst, &backup)?;
+                    if let Err(err) = fs::rename(&src, &dst) {
+                        let _ = fs::rename(&backup, &dst);
+                        return Err(err.into());
+                    }
+                    let _ = fs::remove_file(&backup);
+                }
+            } else {
+                fs::rename(&src, &dst)?;
+            }
+        }
+        if let Ok(mut guard) = self.locations.lock() {
+            guard.remove(staged_file_id);
+        }
+        self.build_remote_file(&dst, target_parent_id, &disk_name)
+    }
+}
+
+fn is_same_local_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!(
+            (fs::symlink_metadata(a), fs::symlink_metadata(b)),
+            (Ok(ma), Ok(mb)) if ma.dev() == mb.dev() && ma.ino() == mb.ino()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(ca), Ok(cb)) if ca == cb
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn icloud_filters_evicted_staging_stubs_and_matches_sub_ms_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let inbox = dir.path().join("Charkle").join("Inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        let target = inbox.join("Asset.txt");
+        fs::write(&target, b"icloud payload").unwrap();
+        fs::write(inbox.join("..charkle-replace-abc.tmp.icloud"), b"stub").unwrap();
+        fs::write(inbox.join("..charkle-icloud-backup-abc.icloud"), b"stub").unwrap();
+        fs::write(inbox.join(".charkle-backup-xyz.tmp"), b"tmp").unwrap();
+
+        let sub_ms = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 654_321_987);
+        fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(sub_ms)
+            .unwrap();
+
+        let transport = ICloudDriveTransport::new(dir.path(), "Charkle", None);
+        let root = transport
+            .find_or_create_folder("Charkle", DRIVE_ROOT_ID)
+            .await
+            .unwrap();
+        let inbox_remote = transport
+            .find_or_create_folder("Inbox", &root.id)
+            .await
+            .unwrap();
+        let files = transport.list_files(&inbox_remote.id).await.unwrap();
+        assert_eq!(
+            files.len(),
+            1,
+            "staging/backup stubs must be filtered: {files:?}"
+        );
+        assert_eq!(files[0].name, "Asset.txt");
+
+        let roundtripped: RemoteDriveFile =
+            serde_json::from_str(&serde_json::to_string(&files[0]).unwrap()).unwrap();
+        let digests = MediaPipeline::digests(&target).unwrap();
+        let pre = RemoteDeletePrecondition {
+            parent_id: roundtripped.parents.first().cloned(),
+            expected_sha256: Some(digests.sha256),
+            expected_md5: Some(digests.md5),
+            expected_size: roundtripped.size,
+            expected_modified_time: roundtripped.modified_time,
+        };
+        assert!(transport
+            .trash_file_if_matches(&roundtripped.id, &pre)
+            .await
+            .unwrap());
+        assert!(!target.exists());
     }
 }

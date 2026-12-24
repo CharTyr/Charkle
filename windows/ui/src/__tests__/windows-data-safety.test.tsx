@@ -1,11 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
-import { useCoordinatorStore, useMoodboardStore } from '../stores';
+import { useCoordinatorStore, useLibraryStore, useMoodboardStore } from '../stores';
 import { requestHostExit } from '../stores/moodboardStore';
 import { LibraryRecoveryView } from '../LibraryRecoveryView';
 import { MoodboardUnsavedGuardModal, MoodboardUnsavedIndicator } from '../features/moodboard/MoodboardUnsavedGuard';
 import { EmptyLibraryGuide } from '../features/onboarding/Quickstart';
+import App from '../App';
 
 const board = useMoodboardStore.getState;
 const coord = useCoordinatorStore.getState;
@@ -104,13 +105,90 @@ describe('Windows data safety', () => {
     expect(await screen.findByText('Workspace')).toBeInTheDocument();
   });
 
-  it('opens the file picker and offers direct capture, shelf and extension actions', async () => {
+  it('opens the file picker and offers direct capture, shelf and extension actions without middle-dot punctuation', async () => {
     const pick = vi.spyOn(transport, 'pickFilesDialog').mockResolvedValue([]);
     const show = vi.spyOn(transport, 'showShelf');
     const reveal = vi.spyOn(transport, 'revealBundledBrowserExtension');
     const collect = vi.fn(async () => {});
-    render(<EmptyLibraryGuide visible top={0} collect={collect} />);
+    const { container } = render(<EmptyLibraryGuide visible top={0} collect={collect} />);
     for (const label of ['选择文件', '采集剪贴板', '悬浮托盘', '浏览器扩展']) fireEvent.click(screen.getByText(label));
     for (const action of [pick, collect, show, reveal]) expect(action).toHaveBeenCalledOnce();
+    expect(screen.getByText('空格预览')).toBeInTheDocument();
+    expect(screen.getByText('Ctrl+J 快速跳转')).toBeInTheDocument();
+    expect(screen.getByText('多选生成情绪板')).toBeInTheDocument();
+    expect(container.textContent).not.toContain('·');
+  });
+
+  it('prevents Trash race from exposing or permanently deleting non-trashed assets', async () => {
+    const active = (await transport.ingestText('Active Ref', 'keep me'))[0];
+    const trashedRaw = (await transport.ingestText('Trashed Ref', 'delete me'))[0];
+    const trashed = (await transport.updateAssets({ assetIDs: [trashedRaw.id], isTrashed: true }))[0];
+
+    useLibraryStore.setState(useLibraryStore.getInitialState());
+    useCoordinatorStore.setState({
+      destination: { type: 'allItems' },
+      selectedAssetIds: [],
+      onboardingDone: true,
+      onboardingOpen: false,
+    });
+
+    await useLibraryStore.getState().refreshAll({ type: 'allItems' });
+    expect(useLibraryStore.getState().assets.map((a) => a.id)).toEqual([active.id]);
+    expect(useLibraryStore.getState().assetsDestination).toEqual({ type: 'allItems' });
+
+    // Hold the initial Trash fetch in flight so we can test the race window right after entering Trash.
+    const trashResolvers: Array<(items: (typeof trashed)[]) => void> = [];
+    let holdTrashFetch = true;
+    const origFetch = transport.fetchAssets.bind(transport);
+    vi.spyOn(transport, 'fetchAssets').mockImplementation((criteria) => {
+      if (criteria.onlyTrashed && holdTrashFetch) {
+        return new Promise((resolve) => {
+          trashResolvers.push(resolve);
+        });
+      }
+      return origFetch(criteria);
+    });
+    const deleteSpy = vi.spyOn(transport, 'permanentlyDeleteAssets');
+
+    render(<App />);
+    act(() => {
+      useCoordinatorStore.getState().setDestination({ type: 'trash' });
+    });
+    const pendingRefresh = useLibraryStore.getState().refreshAssets({ type: 'trash' });
+
+    // During the in-flight Trash fetch, stale non-trashed items must NOT remain visible!
+    expect(useLibraryStore.getState().assets).toEqual([]);
+    expect(useLibraryStore.getState().assetsDestination).toBeNull();
+
+    // Ctrl+A and Delete during the race must NOT select or open permanent delete for active items.
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    expect(useCoordinatorStore.getState().selectedAssetIds).toEqual([]);
+    act(() => {
+      useCoordinatorStore.getState().setSelection([active.id], active.id);
+    });
+    fireEvent.keyDown(window, { key: 'Delete' });
+    expect(screen.queryByText(/彻底删除 .* 项素材？/)).toBeNull();
+
+    // Even direct `permanentlyDeleteAssets([active.id])` pre-filters `isTrashed === true`.
+    await useLibraryStore.getState().permanentlyDeleteAssets([active.id], { type: 'trash' });
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    // Once Trash fetch settles, only `trashed` is present and Ctrl+A targets only `trashed`.
+    holdTrashFetch = false;
+    for (const resolve of trashResolvers.splice(0)) {
+      resolve([trashed]);
+    }
+    await pendingRefresh;
+    expect(useLibraryStore.getState().assets.map((a) => a.id)).toEqual([trashed.id]);
+    expect(useLibraryStore.getState().assetsDestination).toEqual({ type: 'trash' });
+
+    fireEvent.keyDown(window, { key: 'a', ctrlKey: true });
+    expect(useCoordinatorStore.getState().selectedAssetIds).toEqual([trashed.id]);
+
+    // Passing mixed `[active.id, trashed.id]` forwards ONLY `trashed.id` to transport.
+    await useLibraryStore
+      .getState()
+      .permanentlyDeleteAssets([active.id, trashed.id], { type: 'trash' });
+    expect(deleteSpy).toHaveBeenCalledWith([trashed.id]);
   });
 });

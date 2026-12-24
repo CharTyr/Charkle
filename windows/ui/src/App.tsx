@@ -1160,7 +1160,12 @@ export const App: React.FC = () => {
       // Ctrl+A select all in gallery
       if (mod && !e.shiftKey && !e.altKey && lowerKey === 'a' && !inMoodboard) {
         e.preventDefault();
-        coord.setSelection(lib.assets.map((a) => a.id));
+        if (coord.destination.type === 'trash') {
+          if (lib.assetsDestination?.type !== 'trash') return;
+          coord.setSelection(lib.assets.filter((a) => a.isTrashed === true).map((a) => a.id));
+        } else {
+          coord.setSelection(lib.assets.map((a) => a.id));
+        }
         return;
       }
 
@@ -1186,7 +1191,14 @@ export const App: React.FC = () => {
         e.preventDefault();
         const ids = [...coord.selectedAssetIds];
         if (coord.destination.type === 'trash') {
-          setPendingTrashDeleteIds(ids);
+          if (lib.assetsDestination?.type !== 'trash') return;
+          const trashedById = new Map<string, boolean>();
+          for (const a of lib.allAssets) trashedById.set(a.id, a.isTrashed === true);
+          for (const a of lib.assets) trashedById.set(a.id, a.isTrashed === true);
+          const trashedIds = ids.filter((id) => trashedById.get(id) === true);
+          if (trashedIds.length > 0) {
+            setPendingTrashDeleteIds(trashedIds);
+          }
         } else {
           coord.clearSelection();
           void lib.updateAssets({ assetIDs: ids, isTrashed: true }, coord.destination, {

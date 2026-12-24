@@ -363,6 +363,8 @@ impl WebDAVTransport {
             let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
             if name == ".DS_Store"
                 || name.starts_with(".charkle-write-")
+                || name.starts_with(".charkle-replace-")
+                || name.starts_with(".charkle-backup-")
                 || validate_drive_name(&name).is_err()
             {
                 continue;
@@ -416,6 +418,7 @@ impl DriveTransport for WebDAVTransport {
             && id != DRIVE_ROOT_ID
             && !id.starts_with("mounted-")
             && !id.starts_with("icloud-path:")
+            && !id.starts_with("icloud:")
             && Self::validate_relative_path(id).is_ok()
     }
 
@@ -723,6 +726,25 @@ impl DriveTransport for WebDAVTransport {
         let body = resp.bytes().await?;
         Self::validate_status(status, &body, &[200, 204])?;
         Ok(())
+    }
+
+    async fn fetch_file_metadata(
+        &self,
+        file_id: &str,
+        parent_id: Option<&str>,
+    ) -> CoreResult<Option<RemoteDriveFile>> {
+        let derived_parent = parent_id.map(str::to_string).or_else(|| {
+            let trimmed = file_id.trim().trim_matches('/');
+            match trimmed.rsplit_once('/') {
+                Some((parent, _)) if !parent.is_empty() => Some(parent.to_string()),
+                _ => Some(DRIVE_ROOT_ID.to_string()),
+            }
+        });
+        let Some(pid) = derived_parent else {
+            return Ok(None);
+        };
+        let entries = self.list_files(&pid).await?;
+        Ok(entries.into_iter().find(|f| f.id == file_id && !f.trashed))
     }
 }
 

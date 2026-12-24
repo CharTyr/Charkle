@@ -634,7 +634,16 @@ pub async fn open_assets_with_default_app(
             Err(err) => {
                 failed += 1;
                 if first_error.is_none() {
-                    first_error = Some(err.to_string());
+                    first_error = Some(match err {
+                        charkle_core::error::CoreError::NotFound(msg)
+                        | charkle_core::error::CoreError::Media(msg)
+                        | charkle_core::error::CoreError::InvalidOperation(msg)
+                            if msg.contains("连接的原文件不可用") =>
+                        {
+                            msg
+                        }
+                        other => other.to_string(),
+                    });
                 }
             }
         }
@@ -652,17 +661,10 @@ pub async fn open_assets_with_default_app(
 pub async fn linked_original_available(state: State<'_, AppState>, id: String) -> IpcResult<bool> {
     let id = parse_uuid(&id)?;
     let engine = state.engine.clone();
-    tokio::task::spawn_blocking(move || {
-        let Some(asset) = engine.fetch_asset(id)? else {
-            return Ok(false);
-        };
-        Ok(engine
-            .media()
-            .linked_original(&asset)
-            .is_some_and(|path| std::fs::File::open(path).is_ok()))
-    })
-    .await
-    .map_err(asset_query_join_error)?
+    tokio::task::spawn_blocking(move || engine.linked_original_available(id))
+        .await
+        .map_err(asset_query_join_error)?
+        .map_err(Into::into)
 }
 
 /// Include links opened in other applications even after the selection has changed.

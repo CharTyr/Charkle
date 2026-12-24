@@ -308,10 +308,15 @@ impl DriveTransport for DirectAPITransport {
         true
     }
 
+    fn fast_path_account_key(&self) -> Option<String> {
+        self.oauth.fast_path_account_key()
+    }
+
     fn accepts_remote_id(&self, id: &str) -> bool {
         !id.is_empty()
             && !id.starts_with("mounted-")
             && !id.starts_with("icloud-path:")
+            && !id.starts_with("icloud:")
             && !id.contains('/')
             && !id.contains('\\')
             && !id.contains("..")
@@ -327,6 +332,7 @@ impl DriveTransport for DirectAPITransport {
                 )],
             )
             .await?;
+        self.oauth.record_account_email(&about.user.email_address);
         Ok(DriveAccountInfo {
             email: about.user.email_address,
             display_name: about.user.display_name,
@@ -712,6 +718,35 @@ impl DriveTransport for DirectAPITransport {
         Self::check_status(status, &bytes)?;
         Ok(())
     }
+
+    async fn fetch_file_metadata(
+        &self,
+        file_id: &str,
+        _parent_id: Option<&str>,
+    ) -> CoreResult<Option<RemoteDriveFile>> {
+        let seg = Self::validate_segment(file_id)?;
+        let url =
+            format!("{DRIVE_API_BASE}/files/{seg}?supportsAllDrives=true&fields={FILE_FIELDS}");
+        let resp = self
+            .client
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.bearer().await?)
+            .send()
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let bytes = resp.bytes().await?;
+        Self::check_status(status, &bytes)?;
+        let dto: FileDto = serde_json::from_slice(&bytes)?;
+        let record = dto.into_record();
+        if record.trashed {
+            Ok(None)
+        } else {
+            Ok(Some(record))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -874,5 +909,68 @@ mod tests {
             640
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn direct_api_fast_path_account_key_tracks_oauth_session_changes() {
+        use crate::sync::{GoogleOAuthClientConfig, GoogleOAuthToken};
+        use crate::traits::InMemorySecretVault;
+
+        let vault = Arc::new(InMemorySecretVault::default());
+        let oauth = Arc::new(GoogleOAuthClient::new(vault));
+        let transport_a = DirectAPITransport::new(Arc::clone(&oauth), &[]);
+
+        oauth
+            .save_token(&GoogleOAuthToken {
+                access_token: "access-1".into(),
+                refresh_token: Some("refresh-account-a".into()),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+            })
+            .await
+            .unwrap();
+        oauth.record_account_email("alice@example.com");
+        let key_a1 = transport_a.fast_path_account_key().unwrap();
+        assert!(!key_a1.contains("refresh-account-a"));
+
+        // Automatic access-token refresh for the SAME account keeps fast-path key identical.
+        oauth
+            .save_token(&GoogleOAuthToken {
+                access_token: "access-2-refreshed".into(),
+                refresh_token: Some("refresh-account-a".into()),
+                expires_at: Utc::now() + chrono::Duration::hours(2),
+            })
+            .await
+            .unwrap();
+        let transport_a2 = DirectAPITransport::new(Arc::clone(&oauth), &[]);
+        assert_eq!(transport_a2.fast_path_account_key().unwrap(), key_a1);
+
+        // Sign out and sign in as a different Google account MUST produce a distinct key.
+        oauth.sign_out().await.unwrap();
+        let key_signed_out = transport_a2.fast_path_account_key().unwrap();
+        assert_ne!(key_signed_out, key_a1);
+
+        oauth
+            .save_token(&GoogleOAuthToken {
+                access_token: "access-b".into(),
+                refresh_token: Some("refresh-account-b".into()),
+                expires_at: Utc::now() + chrono::Duration::hours(1),
+            })
+            .await
+            .unwrap();
+        let transport_b = DirectAPITransport::new(Arc::clone(&oauth), &[]);
+        let key_b = transport_b.fast_path_account_key().unwrap();
+        assert_ne!(key_b, key_a1);
+        assert_ne!(key_b, key_signed_out);
+
+        // Changing OAuth client_id also invalidates the fast-path key.
+        oauth
+            .save_client_config(&GoogleOAuthClientConfig::new("client-1", "sec-1"))
+            .await
+            .unwrap();
+        oauth
+            .save_client_config(&GoogleOAuthClientConfig::new("client-2", "sec-2"))
+            .await
+            .unwrap();
+        assert_ne!(transport_b.fast_path_account_key().unwrap(), key_b);
     }
 }

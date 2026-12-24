@@ -865,7 +865,12 @@ mod win_ole {
                     *guard = LazyStreamState::Terminal(hr);
                     Err(hr)
                 }
-                OutboundResolveState::Failed(_) | OutboundResolveState::Pending => {
+                OutboundResolveState::Pending => {
+                    self.finish(OutboundItemOutcome::TimedOut);
+                    *guard = LazyStreamState::Terminal(STG_E_READFAULT);
+                    Err(STG_E_READFAULT)
+                }
+                OutboundResolveState::Failed(_) => {
                     self.finish(OutboundItemOutcome::Failed);
                     *guard = LazyStreamState::Terminal(STG_E_READFAULT);
                     Err(STG_E_READFAULT)

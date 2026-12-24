@@ -132,28 +132,35 @@ struct ScannedDirectory {
 pub struct LocalImportTransfer;
 
 impl LocalImportTransfer {
-    /// Resolves effective transfer mode from preference, surface, and explicit modifier/command override.
+    /// Resolves effective transfer mode from preference, surface, explicit modifier/command
+    /// override, and whether movable or linkable local sources are present.
     ///
-    /// Returns `None` when `MainWindow` must ask the user (`Ask` with no override and non-empty movable sources).
+    /// Returns `None` when `MainWindow` must ask the user (`Ask` with no override and at least one
+    /// movable or linkable source).
     pub fn resolve_mode(
         preference: LocalImportMode,
         surface: LocalImportSurface,
         override_mode: Option<LocalImportMode>,
         has_movable_sources: bool,
+        has_linkable_sources: bool,
     ) -> Option<LocalImportMode> {
-        let effective = override_mode.unwrap_or(preference);
-        if effective == LocalImportMode::Copy
-            || (!has_movable_sources && effective != LocalImportMode::Link)
-        {
-            return Some(LocalImportMode::Copy);
-        }
-        match effective {
+        match override_mode.unwrap_or(preference) {
             LocalImportMode::Copy => Some(LocalImportMode::Copy),
-            LocalImportMode::Link => Some(LocalImportMode::Link),
-            LocalImportMode::Move => Some(LocalImportMode::Move),
+            LocalImportMode::Move => Some(if has_movable_sources {
+                LocalImportMode::Move
+            } else {
+                LocalImportMode::Copy
+            }),
+            LocalImportMode::Link => Some(if has_linkable_sources {
+                LocalImportMode::Link
+            } else {
+                LocalImportMode::Copy
+            }),
             LocalImportMode::Ask => match surface {
-                LocalImportSurface::Background => Some(LocalImportMode::Copy),
-                LocalImportSurface::MainWindow => None,
+                LocalImportSurface::MainWindow if has_movable_sources || has_linkable_sources => {
+                    None
+                }
+                _ => Some(LocalImportMode::Copy),
             },
         }
     }

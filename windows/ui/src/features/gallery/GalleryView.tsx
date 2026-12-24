@@ -69,8 +69,10 @@ export const GalleryView: React.FC = () => {
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const rows = useLibraryStore((s) => s.assets);
-  const assets = useMemo(() => destination.type === 'trash'
-    ? rows.filter((a) => a.isTrashed) : rows, [rows, destination.type]);
+  const assets = useMemo(
+    () => (destination.type === 'trash' ? rows.filter((a) => a.isTrashed === true) : rows),
+    [rows, destination.type],
+  );
   const folders = useLibraryStore((s) => s.folders);
   const smartFolders = useLibraryStore((s) => s.smartFolders);
   const criteria = useLibraryStore((s) => s.criteria);

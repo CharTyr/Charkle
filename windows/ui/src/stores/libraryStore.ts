@@ -559,6 +559,7 @@ export function foldVersionStackedAssets(
 
 export interface LibraryState {
   assets: AssetRecord[];
+  assetsDestination: SidebarDestination | null;
   allAssets: AssetRecord[];
   versionStacksByGroupId: Record<string, AssetRecord[]>;
   folders: FolderRecord[];
@@ -995,8 +996,21 @@ function resolvePostAwaitDestination(
   return explicitDest ?? currentCoordDest;
 }
 
+function isSameDestination(
+  a: SidebarDestination | null | undefined,
+  b: SidebarDestination,
+): boolean {
+  if (!a || a.type !== b.type) return false;
+  if (a.type === 'folder' && b.type === 'folder') return a.id === b.id;
+  if (a.type === 'smartFolder' && b.type === 'smartFolder') return a.id === b.id;
+  if (a.type === 'moodboard' && b.type === 'moodboard') return a.id === b.id;
+  if (a.type === 'tag' && b.type === 'tag') return a.name === b.name;
+  return true;
+}
+
 export const useLibraryStore = create<LibraryState>((set, get) => ({
   assets: [],
+  assetsDestination: null,
   allAssets: [],
   versionStacksByGroupId: {},
   folders: [],
@@ -1093,8 +1107,25 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }
     const seq = ++fetchSeq;
     const transport = getTransport();
+    const prevDest = get().assetsDestination;
+    const enteringOrLeavingTrash =
+      (destination.type === 'trash' && prevDest?.type !== 'trash') ||
+      (destination.type !== 'trash' && prevDest?.type === 'trash');
     const showLoading = !get().bootstrapped;
-    set(showLoading ? { loading: true, error: null } : { error: null });
+    if (enteringOrLeavingTrash) {
+      set({
+        assets: [],
+        assetsDestination: null,
+        error: null,
+        ...(showLoading ? { loading: true } : {}),
+      });
+    } else if (showLoading) {
+      set({ loading: true, error: null });
+    } else if (!isSameDestination(prevDest, destination)) {
+      set({ error: null });
+    } else {
+      set({ error: null });
+    }
     try {
       const effectiveCriteria = buildCriteriaForDestination(destination, get().criteria);
       const [results] = await Promise.all([
@@ -1103,6 +1134,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
         destination.type === 'smartFolder' ? sidebarMetaInFlight?.catch(() => {}) : undefined,
       ]);
       let fetched = results;
+      if (destination.type === 'trash') {
+        fetched = fetched.filter((asset) => asset.isTrashed === true);
+      }
       if (destination.type === 'smartFolder') {
         const sf = get().smartFolders.find((item) => item.id === destination.id);
         if (sf) {
@@ -1114,7 +1148,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       }
       fetched = foldVersionStackedAssets(fetched, get().allAssets, destination);
       if (seq === fetchSeq) {
-        set({ assets: fetched, loading: false });
+        set({ assets: fetched, assetsDestination: destination, loading: false });
         pruneGhostSelectionForDestination(destination, fetched, get().allAssets);
       }
     } catch (err) {
@@ -1340,13 +1374,25 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
   async permanentlyDeleteAssets(ids, destination) {
     if (ids.length === 0) return;
-    detachLiveVideoElementsForAssets(ids);
-    const initialCoordDest = useCoordinatorStore.getState().destination;
+    const knownById = new Map<string, AssetRecord>();
+    for (const asset of get().allAssets) knownById.set(asset.id, asset);
+    for (const asset of get().assets) knownById.set(asset.id, asset);
+    const trashedIds = ids.filter((id) => knownById.get(id)?.isTrashed === true);
     const coord = useCoordinatorStore.getState();
+    if (trashedIds.length === 0) {
+      coord.pushToast({
+        message: '所选素材已不在回收站，未删除',
+        tone: 'warning',
+      });
+      return;
+    }
+    detachLiveVideoElementsForAssets(trashedIds);
+    const initialCoordDest = coord.destination;
     try {
-      const result = await getTransport().permanentlyDeleteAssets(ids);
+      const result = await getTransport().permanentlyDeleteAssets(trashedIds);
       const deleted = new Set(result.deletedIds);
-      const skipped = result.skippedNonTrashedCount + result.notFoundCount;
+      const preSkipped = ids.length - trashedIds.length;
+      const skipped = preSkipped + result.skippedNonTrashedCount + result.notFoundCount;
       if (deleted.size > 0) {
         const { assets, allAssets, customAssetOrder } = get();
         const order = customAssetOrder.filter((id) => !deleted.has(id));
@@ -2475,7 +2521,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       const result = await getTransport().openAssetsWithDefaultApp(resolvedIds);
       if (result.failed > 0 && !silentErrorToast) {
         useCoordinatorStore.getState().pushToast({
-          message: '无法打开：原文件不可用',
+          message: result.error?.includes('连接的原文件不可用')
+            ? result.error
+            : '无法打开：原文件不可用',
           tone: 'error',
         });
       }

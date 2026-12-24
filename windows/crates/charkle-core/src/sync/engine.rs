@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, RwLock};
 use uuid::Uuid;
 
+use crate::db::library_db::DeletedRemoteIdentity;
 use crate::db::{stable_uuid, LibraryDatabase};
 use crate::error::{CoreError, CoreResult};
 use crate::media::pipeline::truncate_utf8_graphemes;
@@ -35,7 +36,8 @@ use crate::models::sync::{
 use crate::sync::icloud_drive::ICLOUD_PATH_ID_PREFIX;
 use crate::sync::local_folder::MOUNTED_PATH_ID_PREFIX;
 use crate::sync::transport::{
-    sanitize_windows_filename, validate_drive_name, DriveTransport, DRIVE_ROOT_ID,
+    sanitize_windows_filename, validate_drive_name, DriveTransport, RemoteDeletePrecondition,
+    DRIVE_ROOT_ID,
 };
 use crate::wire::swift_codec::{
     canonical_json_bytes, decode_ops_jsonl, format_ops_shard_file_name, format_swift_uuid,
@@ -85,6 +87,42 @@ struct SavedInventory {
 struct Inventory {
     files: BTreeMap<String, RemoteDriveFile>,
     start_page_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SupersededRemoteFile {
+    file_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    precondition: Option<RemoteDeletePrecondition>,
+    /// Minimum `sync_ops.seq` carrying the replacement's `driveFileID = id2` binding op.
+    /// `file_id` (`id1`) is only trashed once `sync_ops` through `required_op_seq` have been
+    /// published via `push_ops`.
+    #[serde(default)]
+    required_op_seq: i64,
+}
+
+#[derive(Default)]
+struct UploadPhysicalOutcome {
+    removed_files: HashSet<String>,
+    removed_folders: HashSet<String>,
+    renamed_prefixes: Vec<(String, String)>,
+    moved_files: Vec<(String, RemoteDriveFile)>,
+    unprojected_content_assets: HashSet<Uuid>,
+    superseded_remote_files: Vec<SupersededRemoteFile>,
+}
+
+/// Immutable temp-file snapshot taken in one streaming pass before upload so an external save
+/// between digest calculation and transport upload can never publish mismatched bytes/hashes.
+struct UploadSnapshot {
+    path: PathBuf,
+    digests: crate::media::FileDigests,
+}
+
+impl Drop for UploadSnapshot {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -271,7 +309,7 @@ pub struct DriveSyncEngine {
     status: Arc<RwLock<SyncStatus>>,
     active_progress_prefix: Arc<RwLock<Option<String>>>,
     silent_mode: Arc<RwLock<bool>>,
-    cached_fast_path_sessions: Arc<RwLock<HashMap<String, CachedFastPathSession>>>,
+    cached_fast_path_sessions: Arc<std::sync::RwLock<HashMap<String, CachedFastPathSession>>>,
     run_guard: Arc<Mutex<()>>,
     on_status: Option<StatusCallback>,
     on_progressive: Option<ProgressiveCallback>,
@@ -285,7 +323,7 @@ impl DriveSyncEngine {
             status: Arc::new(RwLock::new(SyncStatus::default())),
             active_progress_prefix: Arc::new(RwLock::new(None)),
             silent_mode: Arc::new(RwLock::new(false)),
-            cached_fast_path_sessions: Arc::new(RwLock::new(HashMap::new())),
+            cached_fast_path_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
             run_guard: Arc::new(Mutex::new(())),
             on_status: None,
             on_progressive: None,
@@ -303,7 +341,7 @@ impl DriveSyncEngine {
             status: Arc::new(RwLock::new(SyncStatus::default())),
             active_progress_prefix: Arc::new(RwLock::new(None)),
             silent_mode: Arc::new(RwLock::new(false)),
-            cached_fast_path_sessions: Arc::new(RwLock::new(HashMap::new())),
+            cached_fast_path_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
             run_guard: Arc::new(Mutex::new(())),
             on_status: Some(on_status),
             on_progressive: None,
@@ -322,11 +360,20 @@ impl DriveSyncEngine {
             status: Arc::new(RwLock::new(SyncStatus::default())),
             active_progress_prefix: Arc::new(RwLock::new(None)),
             silent_mode: Arc::new(RwLock::new(false)),
-            cached_fast_path_sessions: Arc::new(RwLock::new(HashMap::new())),
+            cached_fast_path_sessions: Arc::new(std::sync::RwLock::new(HashMap::new())),
             run_guard: Arc::new(Mutex::new(())),
             on_status: Some(on_status),
             on_progressive: Some(on_progressive),
         }
+    }
+
+    /// Invalidates all cached zero-change fast-path sessions (e.g. after sign-out, account
+    /// switch, or sync configuration change) so the next sync re-establishes account scope.
+    pub fn clear_fast_path_sessions(&self) {
+        self.cached_fast_path_sessions
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     fn notify_progressive_metadata(&self, has_boards: bool) {
@@ -362,6 +409,7 @@ impl DriveSyncEngine {
     /// Synchronously clears any in-memory `account` that does not belong to `active_mode`
     /// when switching storage modes (e.g. `LocalOnly` -> `DirectApiWithGDirect`).
     pub fn clear_mismatched_account_if_idle(&self, active_mode: DriveTransportMode) {
+        self.clear_fast_path_sessions();
         if let Ok(mut guard) = self.status.try_write() {
             if matches!(guard.phase, SyncPhase::Idle | SyncPhase::Error(_)) {
                 guard.active_mode = active_mode;
@@ -379,6 +427,7 @@ impl DriveSyncEngine {
         account: Option<DriveAccountInfo>,
         active_mode: DriveTransportMode,
     ) {
+        self.clear_fast_path_sessions();
         let snapshot = {
             let mut s = self.status.write().await;
             s.account = account.clone();
@@ -633,32 +682,40 @@ impl DriveSyncEngine {
         let op_cursor_key = options
             .backend_id
             .map(|id| format!("backend.opCursor.{}", format_swift_uuid(&id)));
-        let fast_path_key = format!(
-            "{}:{}:{}:{}",
-            options
-                .backend_id
-                .map(|id| format_swift_uuid(&id))
-                .unwrap_or_else(|| "primary".to_string()),
-            transport.display_name(),
-            root_path,
-            shared_root_id.as_deref().unwrap_or("")
-        );
+        let make_fast_path_key = || {
+            format!(
+                "{}:{}:{}:{}:{}",
+                options
+                    .backend_id
+                    .map(|id| format_swift_uuid(&id))
+                    .unwrap_or_else(|| "primary".to_string()),
+                transport.display_name(),
+                transport.fast_path_account_key().as_deref().unwrap_or(""),
+                root_path,
+                shared_root_id.as_deref().unwrap_or("")
+            )
+        };
+        let fast_path_key = make_fast_path_key();
         let cached_session = self
             .cached_fast_path_sessions
             .read()
-            .await
+            .unwrap_or_else(|e| e.into_inner())
             .get(&fast_path_key)
             .cloned();
         let verify_inventory = cached_session
             .as_ref()
             .is_some_and(|s| s.verified_at.elapsed() >= FAST_PATH_VERIFY_INTERVAL);
 
-        let linked = if config.mode.is_cloud_backed() {
-            self.db.unbound_linked_ids()?
+        let linked_pre = if config.mode.is_cloud_backed() {
+            self.unbound_cloud_linked_asset_ids(
+                transport,
+                cached_session.as_ref().map(|s| s.scope.as_str()),
+                None,
+            )?
         } else {
             Vec::new()
         };
-        if linked.is_empty()
+        if linked_pre.is_empty()
             && options.allow_fast_path_no_op
             && shared_root_id.is_none()
             && transport.supports_global_change_feed_fast_path()
@@ -755,7 +812,7 @@ impl DriveSyncEngine {
             );
             manifest_res?;
             let remote_thumbnails = remote_thumbs_res?;
-            let (pulled_count, changed_boards) = pulled_res?;
+            let (pulled_count, changed_boards, pulled_content_assets) = pulled_res?;
             if pulled_count > 0 {
                 // Immediately surface folders, tags, titles, dimensions, dominant colors, and
                 // moodboards in the UI before waiting on inventory crawls or any original bytes.
@@ -787,6 +844,7 @@ impl DriveSyncEngine {
                 remote_thumbnails,
                 pulled_count,
                 changed_boards,
+                pulled_content_assets,
                 prefetched_stamps,
                 stage2_thumb_count,
             ))
@@ -799,6 +857,7 @@ impl DriveSyncEngine {
             remote_thumbnails,
             pulled_count,
             mut changed_boards,
+            pulled_content_assets,
             prefetched_stamps,
             stage2_thumb_count,
         ) = stage12_res?;
@@ -842,7 +901,9 @@ impl DriveSyncEngine {
                 &layout,
                 transport,
                 config,
+                &scope,
                 &pending,
+                &pulled_content_assets,
                 cursor_seq,
                 &captured_conflicts,
                 &conflict_checkpoint_key,
@@ -883,7 +944,17 @@ impl DriveSyncEngine {
             )?;
         }
 
+        // Re-evaluate readable linked assets against the active `(transport, scope, inventory)`
+        // after reconcile so switching accounts or root folders on the same protocol uploads them.
+        let linked = if config.mode.is_cloud_backed() {
+            self.unbound_cloud_linked_asset_ids(transport, Some(&scope), Some(&saved_files))?
+        } else {
+            Vec::new()
+        };
+
         options.ensure_active()?;
+        let superseded_key = format!("{scope}.supersededRemotes");
+        let mut unprojected_content_assets = HashSet::new();
         if !pending.is_empty() || !linked.is_empty() {
             self.reveal_progress_if_silent().await;
             self.update_progress(
@@ -897,8 +968,8 @@ impl DriveSyncEngine {
             .await;
 
             let ops_only: Vec<SyncOperation> = pending.iter().map(|(_, op)| op.clone()).collect();
-            let (removed_by_upload, removed_folders_by_upload, renamed_prefixes, moved_files) =
-                self.upload_physical(
+            let outcome = self
+                .upload_physical(
                     &ops_only,
                     &layout,
                     transport,
@@ -907,21 +978,37 @@ impl DriveSyncEngine {
                     config.mode.is_cloud_backed().then_some(linked),
                 )
                 .await?;
-            if !removed_by_upload.is_empty()
-                || !removed_folders_by_upload.is_empty()
-                || !renamed_prefixes.is_empty()
-                || !moved_files.is_empty()
+            unprojected_content_assets = outcome.unprojected_content_assets;
+            if !outcome.superseded_remote_files.is_empty() {
+                let mut existing_superseded: Vec<SupersededRemoteFile> =
+                    self.db.state(&superseded_key)?.unwrap_or_default();
+                let mut seen: HashSet<String> = existing_superseded
+                    .iter()
+                    .map(|s| s.file_id.clone())
+                    .collect();
+                for item in outcome.superseded_remote_files {
+                    if seen.insert(item.file_id.clone()) {
+                        existing_superseded.push(item);
+                    }
+                }
+                self.db
+                    .set_state(&superseded_key, Some(&existing_superseded))?;
+            }
+            if !outcome.removed_files.is_empty()
+                || !outcome.removed_folders.is_empty()
+                || !outcome.renamed_prefixes.is_empty()
+                || !outcome.moved_files.is_empty()
             {
-                for id in &removed_by_upload {
+                for id in &outcome.removed_files {
                     saved_files.remove(id);
                 }
-                for id in &removed_folders_by_upload {
+                for id in &outcome.removed_folders {
                     saved_files.remove(id);
                 }
-                if !renamed_prefixes.is_empty() {
-                    saved_files = apply_renamed_prefixes(&renamed_prefixes, saved_files);
+                if !outcome.renamed_prefixes.is_empty() {
+                    saved_files = apply_renamed_prefixes(&outcome.renamed_prefixes, saved_files);
                 }
-                for (old_id, file) in moved_files {
+                for (old_id, file) in outcome.moved_files {
                     saved_files.remove(&old_id);
                     saved_files.insert(file.id.clone(), file);
                 }
@@ -942,16 +1029,42 @@ impl DriveSyncEngine {
         // physical deletes (`DeleteAsset` / `DeleteFolder`) must stop past `cutoff` so their
         // files/folders are projected first on the follow-up sync pass before
         // `acknowledge_ops(end_seq)` prunes `sync_ops <= end_seq`.
+        // Additionally, never publish or acknowledge any content op whose physical replacement
+        // could not be projected (e.g. missing original or bytes drifted before upload).
         let ready = if options.defer_op_pruning {
             self.db
                 .pending_ops_after::<SyncOperation>(cursor_seq, 10_000)?
         } else {
             self.db.pending_ops::<SyncOperation>(10_000)?
         };
+        let ready_truncated = ready.len() >= 10_000;
         let cutoff = pending.last().map(|(seq, _)| *seq).unwrap_or(0);
+        let blocked_content_seq: Option<i64> = if unprojected_content_assets.is_empty() {
+            None
+        } else {
+            pending.iter().find_map(|(seq, op)| {
+                if op.project_location != Some(false) {
+                    if let SyncOperationChange::Asset(delta) = &op.change {
+                        if (delta.touches_content() || delta.touches_location())
+                            && unprojected_content_assets.contains(&delta.id)
+                        {
+                            return Some(*seq);
+                        }
+                    }
+                }
+                None
+            })
+        };
+        let effective_cutoff = match blocked_content_seq {
+            Some(seq) => seq.saturating_sub(1).min(cutoff),
+            None => cutoff,
+        };
         let mut publishable = Vec::new();
         for row in ready {
-            if row.0 > cutoff {
+            if blocked_content_seq.is_some_and(|b| row.0 >= b) {
+                break;
+            }
+            if row.0 > effective_cutoff {
                 let is_safe_without_physical_projection = match &row.1.change {
                     SyncOperationChange::Asset(_) | SyncOperationChange::Folder(_) => {
                         row.1.project_location == Some(false)
@@ -979,6 +1092,7 @@ impl DriveSyncEngine {
         }
 
         options.ensure_active()?;
+        let mut published_max_seq: Option<i64> = None;
         if !publishable.is_empty() {
             self.reveal_progress_if_silent().await;
             self.update_progress(
@@ -1001,18 +1115,90 @@ impl DriveSyncEngine {
                     op_cursor_key.as_deref(),
                 )
                 .await?;
+            published_max_seq = publishable.last().map(|(seq, _)| *seq);
 
-            let (pulled_after, boards_after) = self
+            let (pulled_after, boards_after, _) = self
                 .pull_ops(&layout, transport, &scope, config.sync_embeddings, options)
                 .await?;
             report.downloaded_ops += pulled_after;
             changed_boards.extend(boards_after);
-        } else if options.defer_op_pruning && cutoff > cursor_seq {
+        } else if options.defer_op_pruning && effective_cutoff > cursor_seq {
             if let Some(ref key) = op_cursor_key {
-                // Only advance to `cutoff` (the snapshot upper bound actually evaluated this cycle),
-                // NEVER to `max_pending_op_seq()`, so concurrent local edits recorded during upload
-                // remain queued for the next sync pass instead of being silently skipped.
-                let _ = self.db.set_state(key, Some(&cutoff));
+                // Only advance to `effective_cutoff` (the snapshot upper bound actually projected
+                // this cycle), NEVER past unprojected content ops or concurrent local edits.
+                let _ = self.db.set_state(key, Some(&effective_cutoff));
+            }
+        }
+
+        // Only after the replacement's `driveFileID = id2` binding op (`required_op_seq`) has
+        // actually been published via `push_ops` (and not truncated by a concurrent projecting op
+        // or 10_000-op page boundary), clean up superseded old remote objects (`id1`).
+        if let Some(superseded) = self
+            .db
+            .state::<Vec<SupersededRemoteFile>>(&superseded_key)?
+        {
+            if !superseded.is_empty() {
+                let earliest_unacked_seq = if options.defer_op_pruning {
+                    None
+                } else {
+                    self.db
+                        .pending_ops::<SyncOperation>(1)?
+                        .first()
+                        .map(|(seq, _)| *seq)
+                };
+                let persisted_cursor_seq = if options.defer_op_pruning {
+                    op_cursor_key
+                        .as_deref()
+                        .and_then(|k| self.db.state::<i64>(k).ok().flatten())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let binding_is_published = |required_seq: i64| -> bool {
+                    if required_seq <= 0 {
+                        return blocked_content_seq.is_none() && !ready_truncated;
+                    }
+                    if options.defer_op_pruning {
+                        published_max_seq.unwrap_or(persisted_cursor_seq) >= required_seq
+                    } else {
+                        earliest_unacked_seq.is_none_or(|earliest| earliest > required_seq)
+                            && (!ready_truncated
+                                || published_max_seq.is_some_and(|max| max >= required_seq))
+                    }
+                };
+                let mut remaining = Vec::new();
+                for old in superseded {
+                    if !transport.accepts_remote_id(&old.file_id) {
+                        continue;
+                    }
+                    if !binding_is_published(old.required_op_seq) {
+                        remaining.push(old);
+                        continue;
+                    }
+                    // Never trash a remote object that is currently bound to any live local asset.
+                    if self.db.asset_by_drive_id(&old.file_id)?.is_some() {
+                        continue;
+                    }
+                    let cleaned = match old.precondition {
+                        Some(ref pre) => transport
+                            .trash_file_if_matches(&old.file_id, pre)
+                            .await
+                            .is_ok(),
+                        None => Self::trash_if_present(&old.file_id, transport)
+                            .await
+                            .is_ok(),
+                    };
+                    if !cleaned {
+                        remaining.push(old);
+                    }
+                }
+                if remaining.is_empty() {
+                    let _ = self
+                        .db
+                        .set_state::<Vec<SupersededRemoteFile>>(&superseded_key, None);
+                } else {
+                    let _ = self.db.set_state(&superseded_key, Some(&remaining));
+                }
             }
         }
 
@@ -1084,15 +1270,19 @@ impl DriveSyncEngine {
                     .map(|c| c.verified_at)
                     .unwrap_or_else(Instant::now)
             };
-            self.cached_fast_path_sessions.write().await.insert(
-                fast_path_key,
-                CachedFastPathSession {
-                    account,
-                    layout,
-                    scope,
-                    verified_at,
-                },
-            );
+            let final_fast_path_key = make_fast_path_key();
+            self.cached_fast_path_sessions
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(
+                    final_fast_path_key,
+                    CachedFastPathSession {
+                        account,
+                        layout,
+                        scope,
+                        verified_at,
+                    },
+                );
         }
 
         report.updated_boards = changed_boards.len();
@@ -1252,7 +1442,7 @@ impl DriveSyncEngine {
             Some(0.20),
         )
         .await;
-        let (pulled_count, mut changed_boards) = self
+        let (pulled_count, mut changed_boards, _) = self
             .pull_ops(&layout, transport, &scope, config.sync_embeddings, options)
             .await?;
         report.downloaded_ops += pulled_count;
@@ -1415,12 +1605,37 @@ impl DriveSyncEngine {
                         )
                     {
                         if let Some(expected_sha256) = expected_hash {
+                            let pre_meta = transport
+                                .fetch_file_metadata(&binding.id, None)
+                                .await
+                                .ok()
+                                .flatten();
                             match self
                                 .remote_file_matches_sha256(&binding.id, expected_sha256, transport)
                                 .await
                             {
                                 Ok(true) => {
-                                    Self::trash_if_present(&binding.id, transport).await?;
+                                    let precondition = RemoteDeletePrecondition {
+                                        parent_id: pre_meta
+                                            .as_ref()
+                                            .and_then(|f| f.parents.first().cloned()),
+                                        expected_sha256: Some(expected_sha256.to_string()),
+                                        expected_md5: hashes_by_asset
+                                            .get(&uid)
+                                            .and_then(|fp| fp.md5.clone())
+                                            .or_else(|| {
+                                                pre_meta
+                                                    .as_ref()
+                                                    .and_then(|f| f.md5_checksum.clone())
+                                            }),
+                                        expected_size: pre_meta.as_ref().and_then(|f| f.size),
+                                        expected_modified_time: pre_meta
+                                            .as_ref()
+                                            .and_then(|f| f.modified_time),
+                                    };
+                                    let _ = transport
+                                        .trash_file_if_matches(&binding.id, &precondition)
+                                        .await?;
                                 }
                                 Ok(false) => {
                                     // Content was replaced externally or legacy binding pointed to wrong file — preserve!
@@ -1472,6 +1687,8 @@ impl DriveSyncEngine {
         // before claiming any pre-existing remote candidate).
         let mut bound_remote_ids: HashSet<String> =
             remote_assets.values().map(|b| b.id.clone()).collect();
+        let mut unprojected_content_assets: HashSet<Uuid> = HashSet::new();
+        let mut superseded_secondary_files: Vec<(String, RemoteDeletePrecondition)> = Vec::new();
         let mirror_result: CoreResult<()> = async {
             options.ensure_active()?;
             self.update_progress(
@@ -1507,21 +1724,33 @@ impl DriveSyncEngine {
                 },
                 None,
             )?;
+            let active_by_id: HashMap<Uuid, AssetRecord> =
+                active_assets.iter().cloned().map(|a| (a.id, a)).collect();
             let mut parent_listing_cache: HashMap<String, Vec<RemoteDriveFile>> = HashMap::new();
-            let unmapped_cached: Vec<AssetRecord> = active_assets
-                .into_iter()
-                .filter(|a| {
-                    (remote_assets
+            let mut unmapped_cached: Vec<AssetRecord> = Vec::new();
+            for a in active_assets {
+                let needs_mirror = remote_assets
+                    .get(&format_swift_uuid(&a.id))
+                    .and_then(|b| b.content_hash.as_ref())
+                    .is_none()
+                    || changed_content.contains(&a.id);
+                let eligible = config.mode.is_cloud_backed()
+                    || a.linked_original_path.is_none()
+                    || self.media.stored_original(&a).is_some();
+                if !needs_mirror || !eligible {
+                    continue;
+                }
+                if self.media.cached_original(&a).is_some() {
+                    unmapped_cached.push(a);
+                } else if changed_content.contains(&a.id)
+                    && remote_assets
                         .get(&format_swift_uuid(&a.id))
-                        .and_then(|b| b.content_hash.as_ref())
-                        .is_none()
-                        || changed_content.contains(&a.id))
-                        && (config.mode.is_cloud_backed()
-                            || a.linked_original_path.is_none()
-                            || self.media.stored_original(a).is_some())
-                        && self.media.cached_original(a).is_some()
-                })
-                .collect();
+                        .and_then(|b| b.content_hash.as_deref())
+                        != Some(a.content_hash.as_str())
+                {
+                    unprojected_content_assets.insert(a.id);
+                }
+            }
             if !unmapped_cached.is_empty() {
                 self.reveal_progress_if_silent().await;
                 let total = unmapped_cached.len();
@@ -1529,6 +1758,9 @@ impl DriveSyncEngine {
                 for (index, asset) in unmapped_cached.into_iter().enumerate() {
                     options.ensure_active()?;
                     let Some(local_path) = self.media.cached_original(&asset) else {
+                        if changed_content.contains(&asset.id) {
+                            unprojected_content_assets.insert(asset.id);
+                        }
                         continue;
                     };
                     let target_parent_id = match asset.folder_id {
@@ -1566,18 +1798,20 @@ impl DriveSyncEngine {
                     };
                     let asset_id_str = format_swift_uuid(&asset.id);
                     let short_id = asset_id_str[..8].to_lowercase();
-                    let local_digests = MediaPipeline::digests(&local_path)?;
-                    // Skip when the local file changed again after its queued content op; a later
-                    // refresh will enqueue a newer content op without blocking this backend.
+                    let snapshot = self.snapshot_file_for_upload(&local_path)?;
+                    let local_digests = &snapshot.digests;
+                    // Never publish/acknowledge a queued content op whose local file already
+                    // drifted before projection: hold the secondary op cursor until refreshed.
                     if changed_content.contains(&asset.id)
                         && local_digests.sha256 != asset.content_hash
                     {
+                        unprojected_content_assets.insert(asset.id);
                         continue;
                     }
 
                     // If an existing binding exists (either a legacy hashless binding or a
-                    // verified binding awaiting an in-place bookmark content replacement),
-                    // check its actual remote SHA-256 first before claiming or replacing!
+                    // verified binding awaiting a content replacement), check its actual remote
+                    // SHA-256 first before claiming or replacing via staged verification!
                     if let Some(existing_binding) = remote_assets.get(&asset_id_str).cloned() {
                         if existing_binding.content_hash.as_deref()
                             == Some(local_digests.sha256.as_str())
@@ -1596,7 +1830,7 @@ impl DriveSyncEngine {
                                         asset_id_str,
                                         SecondaryAssetBinding {
                                             id: existing_binding.id,
-                                            content_hash: Some(local_digests.sha256),
+                                            content_hash: Some(local_digests.sha256.clone()),
                                         },
                                     );
                                     continue;
@@ -1605,10 +1839,10 @@ impl DriveSyncEngine {
                                     if existing_binding.content_hash.as_deref()
                                         == Some(remote_sha256.as_str()) =>
                                 {
-                                    let uploaded = self
+                                    let (uploaded, superseded) = self
                                         .replace_original(
                                             &asset,
-                                            &local_path,
+                                            &snapshot,
                                             remote_entry,
                                             &target_parent_id,
                                             transport,
@@ -1620,9 +1854,25 @@ impl DriveSyncEngine {
                                         asset_id_str,
                                         SecondaryAssetBinding {
                                             id: uploaded.id,
-                                            content_hash: Some(local_digests.sha256),
+                                            content_hash: Some(local_digests.sha256.clone()),
                                         },
                                     );
+                                    self.db
+                                        .set_state(&remote_assets_key, Some(&remote_assets))?;
+                                    if let Some(old) = superseded {
+                                        if transport.accepts_remote_id(&old.id) {
+                                            superseded_secondary_files.push((
+                                                old.id,
+                                                RemoteDeletePrecondition {
+                                                    parent_id: old.parents.first().cloned(),
+                                                    expected_sha256: Some(remote_sha256),
+                                                    expected_md5: old.md5_checksum.clone(),
+                                                    expected_size: old.size,
+                                                    expected_modified_time: old.modified_time,
+                                                },
+                                            ));
+                                        }
+                                    }
                                     parent_listing_cache.remove(&target_parent_id);
                                     continue;
                                 }
@@ -1689,7 +1939,7 @@ impl DriveSyncEngine {
                             asset_id_str,
                             SecondaryAssetBinding {
                                 id: matched.id.clone(),
-                                content_hash: Some(local_digests.sha256),
+                                content_hash: Some(local_digests.sha256.clone()),
                             },
                         );
                         bound_remote_ids.insert(matched.id);
@@ -1717,13 +1967,21 @@ impl DriveSyncEngine {
                         asset.mime_type.as_str()
                     };
                     let uploaded = transport
-                        .upload_file(&local_path, &uploaded_name, mime, &target_parent_id, None)
+                        .upload_file(
+                            &snapshot.path,
+                            &uploaded_name,
+                            mime,
+                            &target_parent_id,
+                            None,
+                        )
+                        .await?;
+                    self.verify_uploaded_file(&uploaded, local_digests, transport, true)
                         .await?;
                     remote_assets.insert(
                         asset_id_str,
                         SecondaryAssetBinding {
                             id: uploaded.id.clone(),
-                            content_hash: Some(local_digests.sha256),
+                            content_hash: Some(local_digests.sha256.clone()),
                         },
                     );
                     bound_remote_ids.insert(uploaded.id.clone());
@@ -1752,6 +2010,24 @@ impl DriveSyncEngine {
                     .await;
                 }
             }
+
+            // Final invariant: any active content-changed asset expected to mirror on this backend
+            // whose binding does not match its current `content_hash` blocks content-op publishing.
+            for asset_id in &changed_content {
+                if let Some(asset) = active_by_id.get(asset_id) {
+                    let eligible = config.mode.is_cloud_backed()
+                        || asset.linked_original_path.is_none()
+                        || self.media.stored_original(asset).is_some();
+                    if eligible
+                        && remote_assets
+                            .get(&format_swift_uuid(asset_id))
+                            .and_then(|b| b.content_hash.as_deref())
+                            != Some(asset.content_hash.as_str())
+                    {
+                        unprojected_content_assets.insert(*asset_id);
+                    }
+                }
+            }
             Ok(())
         }
         .await;
@@ -1778,8 +2054,29 @@ impl DriveSyncEngine {
             report.uploaded_ops += bootstrap_count;
         }
 
-        // 4b. Push local metadata/board ops after this backend's cursor (excluding primary-only driveFileID bindings)
-        let secondary_ops: Vec<(i64, SyncOperation)> = pending_after_cursor
+        // 4b. Push local metadata/board ops after this backend's cursor (excluding primary-only
+        // driveFileID bindings and stopping strictly before any unprojected content op).
+        let blocked_secondary_seq: Option<i64> = if unprojected_content_assets.is_empty() {
+            None
+        } else {
+            pending_after_cursor.iter().find_map(|(seq, op)| {
+                if op.project_location != Some(false) {
+                    if let SyncOperationChange::Asset(delta) = &op.change {
+                        if delta.touches_content() && unprojected_content_assets.contains(&delta.id)
+                        {
+                            return Some(*seq);
+                        }
+                    }
+                }
+                None
+            })
+        };
+        let eligible_after_cursor: Vec<(i64, SyncOperation)> = pending_after_cursor
+            .iter()
+            .take_while(|(seq, _)| blocked_secondary_seq.is_none_or(|b| *seq < b))
+            .cloned()
+            .collect();
+        let secondary_ops: Vec<(i64, SyncOperation)> = eligible_after_cursor
             .iter()
             .filter(|(_, op)| match &op.change {
                 SyncOperationChange::Asset(delta) => {
@@ -1824,15 +2121,22 @@ impl DriveSyncEngine {
                     Some(&op_cursor_key),
                 )
                 .await?;
-            let (pulled_after, boards_after) = self
+            let (pulled_after, boards_after, _) = self
                 .pull_ops(&layout, transport, &scope, config.sync_embeddings, options)
                 .await?;
             report.downloaded_ops += pulled_after;
             changed_boards.extend(boards_after);
         }
-        if let Some((last_seq, _)) = pending_after_cursor.last() {
+        if let Some((last_seq, _)) = eligible_after_cursor.last() {
             if *last_seq > cursor_seq {
                 self.db.set_state(&op_cursor_key, Some(last_seq))?;
+            }
+        }
+        // Only after secondary remote state, bootstrap snapshot, and ops have been published
+        // without hitting an unprojected content barrier, clean up superseded old objects (`id1`).
+        if blocked_secondary_seq.is_none() {
+            for (old_id, pre) in superseded_secondary_files {
+                let _ = transport.trash_file_if_matches(&old_id, &pre).await;
             }
         }
 
@@ -2221,6 +2525,13 @@ impl DriveSyncEngine {
         if self.has_missing_pinned_originals()? {
             return Ok(None);
         }
+        let pending_superseded: Vec<SupersededRemoteFile> = self
+            .db
+            .state(&format!("{}.supersededRemotes", cached.scope))?
+            .unwrap_or_default();
+        if !pending_superseded.is_empty() {
+            return Ok(None);
+        }
 
         let page = match transport.list_changes(&previous.start_page_token).await {
             Ok(p) => p,
@@ -2229,14 +2540,14 @@ impl DriveSyncEngine {
             }) => {
                 self.cached_fast_path_sessions
                     .write()
-                    .await
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove(fast_path_key);
                 return Ok(None);
             }
             Err(err) => {
                 self.cached_fast_path_sessions
                     .write()
-                    .await
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove(fast_path_key);
                 return Err(err);
             }
@@ -2552,7 +2863,7 @@ impl DriveSyncEngine {
         scope: &str,
         sync_embeddings: bool,
         options: &SyncExecutionOptions,
-    ) -> CoreResult<(usize, HashSet<Uuid>)> {
+    ) -> CoreResult<(usize, HashSet<Uuid>, HashSet<Uuid>)> {
         options.ensure_active()?;
         let local_device = self.db.device_id()?;
         let raw_shards: Vec<(String, i64, RemoteDriveFile)> = transport
@@ -2618,6 +2929,7 @@ impl DriveSyncEngine {
 
         let mut downloaded = 0usize;
         let mut changed_boards = HashSet::new();
+        let mut changed_content_assets = HashSet::new();
 
         if !pending_entries.is_empty() {
             self.reveal_progress_if_silent().await;
@@ -2670,6 +2982,9 @@ impl DriveSyncEngine {
                     for line in lines.into_iter().filter(|l| l.seq > previous) {
                         downloaded += 1;
                         match &line.operation.change {
+                            SyncOperationChange::Asset(delta) if delta.touches_content() => {
+                                changed_content_assets.insert(delta.id);
+                            }
                             SyncOperationChange::Board(delta) => {
                                 changed_boards.insert(delta.id);
                                 chunk_boards.insert(delta.id);
@@ -2741,7 +3056,7 @@ impl DriveSyncEngine {
             let _ = self.db.replay_disabled_vectors()?;
         }
 
-        Ok((downloaded, changed_boards))
+        Ok((downloaded, changed_boards, changed_content_assets))
     }
 
     async fn push_ops(
@@ -3044,7 +3359,9 @@ impl DriveSyncEngine {
         layout: &Layout,
         transport: &dyn DriveTransport,
         config: &DriveSyncConfig,
+        scope: &str,
         pending: &[(i64, SyncOperation)],
+        pulled_content_assets: &HashSet<Uuid>,
         after_content_seq: i64,
         captured_conflicts: &BTreeMap<String, RemoteDriveFile>,
         conflict_checkpoint_key: &str,
@@ -3054,7 +3371,8 @@ impl DriveSyncEngine {
         let mut pending_moves = HashSet::new();
         let mut pending_content = HashSet::new();
         let mut pending_folders = HashSet::new();
-        let mut pending_deleted_drive_ids = HashSet::new();
+        let mut pending_deleted_drive_ids: HashMap<String, (Option<Uuid>, Option<String>)> =
+            HashMap::new();
         let mut pending_deleted_folder_drive_ids = HashSet::new();
 
         for (_, op) in pending {
@@ -3072,12 +3390,14 @@ impl DriveSyncEngine {
                 }
                 SyncOperationChange::DeleteAsset { id, drive_id } => {
                     if let Some(did) = drive_id.as_deref().filter(|s| !s.is_empty()) {
-                        pending_deleted_drive_ids.insert(did.to_string());
+                        pending_deleted_drive_ids
+                            .entry(did.to_string())
+                            .or_insert((Some(*id), None));
                     }
                     if is_mounted {
                         let key = format!("local.delete.asset.{}", format_swift_uuid(id));
                         if let Some(local) = self.db.state::<String>(&key)? {
-                            pending_deleted_drive_ids.insert(local);
+                            pending_deleted_drive_ids.insert(local, (Some(*id), Some(key)));
                         }
                     }
                 }
@@ -3136,8 +3456,9 @@ impl DriveSyncEngine {
                 if let Some(remote_id) = key.strip_prefix("deleted.drive.") {
                     if belongs_to_current_path_root(remote_id)
                         && !update.current.files.contains_key(remote_id)
-                        && !pending_deleted_drive_ids.contains(remote_id)
+                        && !pending_deleted_drive_ids.contains_key(remote_id)
                     {
+                        markers_to_clear.push(format!("deleted.identity.{remote_id}"));
                         markers_to_clear.push(key);
                     }
                 }
@@ -3207,8 +3528,35 @@ impl DriveSyncEngine {
         let mut discovered_ids = Vec::new();
         let mut renames = 0usize;
         let mut deferred_file_ids = HashSet::new();
-        let mut linked: HashMap<String, Uuid> =
-            self.db.asset_drive_bindings()?.into_iter().collect();
+        let linked_scopes: HashMap<String, String> = self
+            .db
+            .states_with_prefix::<String>("linked.scope.")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, v)| {
+                k.strip_prefix("linked.scope.")
+                    .map(|id| (id.to_string(), v))
+            })
+            .collect();
+        let mut linked: HashMap<String, Uuid> = self
+            .db
+            .asset_drive_bindings()?
+            .into_iter()
+            .filter(|(_, aid)| {
+                linked_scopes
+                    .get(&format_swift_uuid(aid))
+                    .is_none_or(|saved| saved == scope)
+            })
+            .collect();
+
+        let pending_superseded_ids: HashSet<String> = self
+            .db
+            .state::<Vec<SupersededRemoteFile>>(&format!("{scope}.supersededRemotes"))
+            .unwrap_or_default()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.file_id)
+            .collect();
 
         let mut visible: Vec<&RemoteDriveFile> = update
             .current
@@ -3225,10 +3573,13 @@ impl DriveSyncEngine {
                     return true;
                 }
                 match linked.get(&file.id) {
-                    Some(&id) => self
-                        .media
-                        .thumbnail_url(id, ThumbnailTier::Grid520)
-                        .is_none(),
+                    Some(&id) => {
+                        pulled_content_assets.contains(&id)
+                            || self
+                                .media
+                                .thumbnail_url(id, ThumbnailTier::Grid520)
+                                .is_none()
+                    }
                     None => true,
                 }
             })
@@ -3245,6 +3596,20 @@ impl DriveSyncEngine {
         let assets_by_id: HashMap<Uuid, AssetRecord> =
             all_local_assets.into_iter().map(|a| (a.id, a)).collect();
 
+        // Backfill `linked.scope.<uuid>` for legacy linked assets already confirmed present in
+        // this scope's live inventory so subsequent zero-change fast-path checks stay warm.
+        for (remote_id, &aid) in &linked {
+            if update.current.files.contains_key(remote_id) {
+                if let Some(asset) = assets_by_id.get(&aid) {
+                    if asset.linked_original_path.is_some()
+                        && !linked_scopes.contains_key(&format_swift_uuid(&aid))
+                    {
+                        self.record_linked_asset_scope(aid, scope);
+                    }
+                }
+            }
+        }
+
         let deleted_drive_ids: HashSet<String> = self
             .db
             .states_with_prefix::<bool>("deleted.drive.")
@@ -3255,6 +3620,33 @@ impl DriveSyncEngine {
                     .flatten()
             })
             .collect();
+        let deleted_identities: HashMap<String, DeletedRemoteIdentity> = self
+            .db
+            .states_with_prefix::<DeletedRemoteIdentity>("deleted.identity.")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(k, ident)| {
+                k.strip_prefix("deleted.identity.")
+                    .map(|rid| (rid.to_string(), ident))
+            })
+            .collect();
+        let deleted_content_by_asset: HashMap<Uuid, DeletedAssetFingerprint> = {
+            let mut map: HashMap<Uuid, DeletedAssetFingerprint> = HashMap::new();
+            for (_, fp) in self
+                .db
+                .states_with_prefix::<DeletedAssetFingerprint>("deleted.content.")
+                .unwrap_or_default()
+            {
+                map.entry(fp.asset_id)
+                    .and_modify(|existing| {
+                        if fp.deleted_at > existing.deleted_at {
+                            *existing = fp.clone();
+                        }
+                    })
+                    .or_insert(fp);
+            }
+            map
+        };
         let deleted_md5s: HashMap<String, DeletedAssetFingerprint> = self
             .db
             .states_with_prefix::<DeletedAssetFingerprint>("deleted.md5.")
@@ -3273,6 +3665,12 @@ impl DriveSyncEngine {
             })
             .collect();
 
+        struct ConditionalTrashJob {
+            file_id: String,
+            precondition: RemoteDeletePrecondition,
+            clear_path_markers: bool,
+        }
+
         let mut download_jobs: Vec<(&RemoteDriveFile, Option<Uuid>, Option<AssetRecord>, bool)> =
             Vec::new();
         let mut conflict_download_ids: HashSet<String> = HashSet::new();
@@ -3280,19 +3678,177 @@ impl DriveSyncEngine {
         let mut thumbnail_link_jobs: Vec<(&RemoteDriveFile, Option<Uuid>, AssetRecord)> =
             Vec::new();
         let mut location_updates: Vec<crate::db::library_db::RemoteLocationUpdate> = Vec::new();
-        let mut remote_trash_from_deleted: Vec<(String, bool)> = Vec::new();
+        let mut remote_trash_from_deleted: Vec<ConditionalTrashJob> = Vec::new();
+        let mut stale_markers_to_clear: Vec<String> = Vec::new();
 
         for file in visible {
-            if pending_deleted_drive_ids.contains(&file.id) {
+            if pending_superseded_ids.contains(&file.id) {
                 removed_file_ids.insert(file.id.clone());
                 continue;
             }
-            if deleted_drive_ids.contains(&file.id) {
-                if transport.accepts_remote_id(&file.id) {
-                    remote_trash_from_deleted.push((file.id.clone(), false));
+            if let Some((pending_asset_id, local_delete_key)) =
+                pending_deleted_drive_ids.get(&file.id)
+            {
+                if transport.is_path_based_transport() {
+                    let expected_sha = deleted_identities
+                        .get(&file.id)
+                        .and_then(|ident| ident.sha256.as_deref())
+                        .or_else(|| {
+                            pending_asset_id.and_then(|aid| {
+                                deleted_content_by_asset
+                                    .get(&aid)
+                                    .map(|fp| fp.sha256.as_str())
+                            })
+                        });
+                    let matches_deleted = match expected_sha {
+                        Some(sha) => match self
+                            .remote_file_matches_sha256(&file.id, sha, transport)
+                            .await
+                        {
+                            Ok(m) => m,
+                            Err(CoreError::NotFound(_))
+                            | Err(CoreError::Http {
+                                status_code: 404, ..
+                            }) => {
+                                removed_file_ids.insert(file.id.clone());
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        },
+                        None => false,
+                    };
+                    if matches_deleted {
+                        removed_file_ids.insert(file.id.clone());
+                        continue;
+                    }
+                    // A different file now occupies this path: retire the stale path tombstone
+                    // and preserve/reconcile the new content.
+                    stale_markers_to_clear.push(format!("deleted.drive.{}", file.id));
+                    stale_markers_to_clear.push(format!("deleted.identity.{}", file.id));
+                    if let Some(local_key) = local_delete_key {
+                        stale_markers_to_clear.push(local_key.clone());
+                    }
+                } else {
+                    removed_file_ids.insert(file.id.clone());
+                    continue;
                 }
-                removed_file_ids.insert(file.id.clone());
-                continue;
+            }
+            if deleted_drive_ids.contains(&file.id) {
+                let ident = deleted_identities.get(&file.id);
+                if transport.is_path_based_transport() {
+                    let expected_sha = ident.and_then(|i| i.sha256.as_deref());
+                    let matches_deleted = match expected_sha {
+                        Some(sha) => match self
+                            .remote_file_matches_sha256(&file.id, sha, transport)
+                            .await
+                        {
+                            Ok(m) => m,
+                            Err(CoreError::NotFound(_))
+                            | Err(CoreError::Http {
+                                status_code: 404, ..
+                            }) => {
+                                stale_markers_to_clear.push(format!("deleted.drive.{}", file.id));
+                                stale_markers_to_clear
+                                    .push(format!("deleted.identity.{}", file.id));
+                                removed_file_ids.insert(file.id.clone());
+                                continue;
+                            }
+                            Err(err) => return Err(err),
+                        },
+                        None => false,
+                    };
+                    if matches_deleted {
+                        if transport.accepts_remote_id(&file.id) {
+                            remote_trash_from_deleted.push(ConditionalTrashJob {
+                                file_id: file.id.clone(),
+                                precondition: RemoteDeletePrecondition {
+                                    parent_id: file.parents.first().cloned(),
+                                    expected_sha256: expected_sha.map(str::to_string),
+                                    expected_md5: ident
+                                        .and_then(|i| i.md5.clone())
+                                        .or_else(|| file.md5_checksum.clone()),
+                                    expected_size: file.size,
+                                    expected_modified_time: file.modified_time,
+                                },
+                                clear_path_markers: true,
+                            });
+                        } else {
+                            removed_file_ids.insert(file.id.clone());
+                        }
+                        continue;
+                    }
+                    // Different content occupies the deleted path (e.g. new owner C): drop the
+                    // stale path tombstone immediately and preserve the new file.
+                    stale_markers_to_clear.push(format!("deleted.drive.{}", file.id));
+                    stale_markers_to_clear.push(format!("deleted.identity.{}", file.id));
+                } else {
+                    if transport.accepts_remote_id(&file.id) {
+                        let expected_sha = ident.and_then(|i| i.sha256.clone());
+                        let expected_md5 = ident.and_then(|i| i.md5.clone());
+                        if expected_sha.is_some() || expected_md5.is_some() {
+                            remote_trash_from_deleted.push(ConditionalTrashJob {
+                                file_id: file.id.clone(),
+                                precondition: RemoteDeletePrecondition {
+                                    parent_id: file.parents.first().cloned(),
+                                    expected_sha256: expected_sha,
+                                    expected_md5,
+                                    expected_size: ident.and_then(|i| i.bytes),
+                                    expected_modified_time: None,
+                                },
+                                clear_path_markers: false,
+                            });
+                        } else if let Some(ref md5) = file.md5_checksum {
+                            if let Some(deleted) = deleted_md5s.get(md5).filter(|d| {
+                                !d.sha256.is_empty()
+                                    && d.md5
+                                        .as_deref()
+                                        .is_some_and(|m| m.eq_ignore_ascii_case(md5))
+                            }) {
+                                match self
+                                    .remote_file_matches_sha256(
+                                        &file.id,
+                                        &deleted.sha256,
+                                        transport,
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        remote_trash_from_deleted.push(ConditionalTrashJob {
+                                            file_id: file.id.clone(),
+                                            precondition: RemoteDeletePrecondition {
+                                                parent_id: file.parents.first().cloned(),
+                                                expected_sha256: Some(deleted.sha256.clone()),
+                                                expected_md5: deleted.md5.clone(),
+                                                expected_size: file.size,
+                                                expected_modified_time: file.modified_time,
+                                            },
+                                            clear_path_markers: false,
+                                        });
+                                    }
+                                    Ok(false) => {
+                                        removed_file_ids.insert(file.id.clone());
+                                    }
+                                    Err(CoreError::NotFound(_))
+                                    | Err(CoreError::Http {
+                                        status_code: 404, ..
+                                    }) => {
+                                        removed_file_ids.insert(file.id.clone());
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            } else {
+                                // Legacy identity-less tombstone: never self-certify remote deletion
+                                // using the current remote file's own metadata.
+                                removed_file_ids.insert(file.id.clone());
+                            }
+                        } else {
+                            removed_file_ids.insert(file.id.clone());
+                        }
+                    } else {
+                        removed_file_ids.insert(file.id.clone());
+                    }
+                    continue;
+                }
             }
             if is_likely_incomplete_zero_byte_media(file) {
                 deferred_file_ids.insert(file.id.clone());
@@ -3313,8 +3869,22 @@ impl DriveSyncEngine {
             // a separate conflict asset so neither device's bytes are lost before replacement.
             if let Some(ref existing_asset) = existing {
                 if pending_content.contains(&existing_asset.id) {
+                    let remote_differs = content_changed(previous, file, Some(existing_asset))
+                        || (previous.is_none()
+                            && !existing_asset.content_hash.is_empty()
+                            && match self
+                                .remote_file_matches_sha256(
+                                    &file.id,
+                                    &existing_asset.content_hash,
+                                    transport,
+                                )
+                                .await
+                            {
+                                Ok(same) => !same,
+                                Err(_) => true,
+                            });
                     if existing_asset.media_kind != MediaKind::WebBookmark
-                        && content_changed(previous, file, Some(existing_asset))
+                        && remote_differs
                         && captured_conflicts
                             .get(&file.id)
                             .is_none_or(|cap| content_changed(Some(cap), file, None))
@@ -3331,16 +3901,62 @@ impl DriveSyncEngine {
                 }
             }
 
-            if existing.is_none() {
+            if existing.is_none()
+                && !linked.contains_key(&file.id)
+                && !assets_by_id
+                    .values()
+                    .any(|a| a.drive_file_id.as_deref() == Some(file.id.as_str()))
+                && self.db.asset_by_drive_id(&file.id)?.is_none()
+            {
                 if let Some(ref md5) = file.md5_checksum {
                     if !md5.is_empty() {
                         if let Some(deleted) = deleted_md5s.get(md5) {
-                            if self.db.assets_by_content_hash(&deleted.sha256)?.is_empty() {
-                                if transport.accepts_remote_id(&file.id) {
-                                    remote_trash_from_deleted.push((file.id.clone(), true));
+                            if !deleted.sha256.is_empty()
+                                && deleted
+                                    .md5
+                                    .as_deref()
+                                    .is_some_and(|m| m.eq_ignore_ascii_case(md5))
+                                && self.db.assets_by_content_hash(&deleted.sha256)?.is_empty()
+                            {
+                                let sha_matches = match self
+                                    .remote_file_matches_sha256(
+                                        &file.id,
+                                        &deleted.sha256,
+                                        transport,
+                                    )
+                                    .await
+                                {
+                                    Ok(matched) => matched,
+                                    Err(CoreError::NotFound(_))
+                                    | Err(CoreError::Http {
+                                        status_code: 404, ..
+                                    }) => {
+                                        removed_file_ids.insert(file.id.clone());
+                                        continue;
+                                    }
+                                    Err(err) => return Err(err),
+                                };
+                                if sha_matches {
+                                    if transport.accepts_remote_id(&file.id) {
+                                        remote_trash_from_deleted.push(ConditionalTrashJob {
+                                            file_id: file.id.clone(),
+                                            precondition: RemoteDeletePrecondition {
+                                                parent_id: file.parents.first().cloned(),
+                                                expected_sha256: Some(deleted.sha256.clone()),
+                                                expected_md5: deleted
+                                                    .md5
+                                                    .clone()
+                                                    .or_else(|| file.md5_checksum.clone()),
+                                                expected_size: file.size,
+                                                expected_modified_time: file.modified_time,
+                                            },
+                                            clear_path_markers: transport.is_path_based_transport(),
+                                        });
+                                    } else {
+                                        removed_file_ids.insert(file.id.clone());
+                                    }
+                                    continue;
                                 }
-                                removed_file_ids.insert(file.id.clone());
-                                continue;
                             }
                         }
                     }
@@ -3348,7 +3964,32 @@ impl DriveSyncEngine {
             }
 
             let is_retry = update.previous_deferred_file_ids.contains(&file.id);
-            let changed_content = is_retry || content_changed(previous, file, existing.as_ref());
+            let local_cache_stale = existing.as_ref().is_some_and(|ex| {
+                self.media
+                    .stored_original(ex)
+                    .and_then(|path| MediaPipeline::digests(&path).ok())
+                    .is_some_and(|digests| {
+                        (!ex.content_hash.is_empty() && digests.sha256 != ex.content_hash)
+                            || file
+                                .md5_checksum
+                                .as_deref()
+                                .filter(|m| !m.is_empty())
+                                .is_some_and(|remote_md5| {
+                                    !remote_md5.eq_ignore_ascii_case(&digests.md5)
+                                })
+                    })
+            });
+            let rotated_remote_needs_refresh = !transport.is_path_based_transport()
+                && previous.is_none()
+                && !update.previous.is_empty()
+                && existing.as_ref().is_some_and(|ex| {
+                    let thumb_key = format!("{}.jpg", ex.id.hyphenated());
+                    !config.sync_thumbnails || !remote_thumbnails.contains_key(&thumb_key)
+                });
+            let changed_content = is_retry
+                || local_cache_stale
+                || rotated_remote_needs_refresh
+                || content_changed(previous, file, existing.as_ref());
             if let Some(ref existing_asset) = existing {
                 if !changed_content {
                     // Only enqueue a SQLite location update if a genuinely newer Drive-side rename/move
@@ -3431,19 +4072,34 @@ impl DriveSyncEngine {
             let trash_results = run_bounded(
                 remote_trash_from_deleted,
                 trash_concurrency,
-                |(file_id, persist_marker)| async move {
-                    Self::trash_if_present(&file_id, transport).await?;
-                    Ok::<_, CoreError>(persist_marker.then_some(file_id))
+                |job| async move {
+                    let trashed = transport
+                        .trash_file_if_matches(&job.file_id, &job.precondition)
+                        .await?;
+                    Ok::<_, CoreError>((job.file_id, trashed, job.clear_path_markers))
                 },
             )
             .await;
-            let mut markers_to_save = Vec::new();
             for res in trash_results {
-                if let Some(fid) = res? {
-                    markers_to_save.push(fid);
+                let (fid, trashed, clear_path_markers) = res?;
+                if trashed {
+                    removed_file_ids.insert(fid.clone());
+                    if clear_path_markers {
+                        stale_markers_to_clear.push(format!("deleted.drive.{fid}"));
+                        stale_markers_to_clear.push(format!("deleted.identity.{fid}"));
+                    }
+                } else {
+                    // Remote object no longer matches the deleted tombstone: retire stale
+                    // `deleted.drive.*` markers on ALL transports so the newer remote version
+                    // reconciles cleanly on the next pass instead of looping in `deferred_file_ids`.
+                    deferred_file_ids.insert(fid.clone());
+                    stale_markers_to_clear.push(format!("deleted.drive.{fid}"));
+                    stale_markers_to_clear.push(format!("deleted.identity.{fid}"));
                 }
             }
-            let _ = self.db.mark_deleted_drive_markers_batch(&markers_to_save);
+        }
+        if !stale_markers_to_clear.is_empty() {
+            let _ = self.db.clear_state_keys_batch(&stale_markers_to_clear);
         }
 
         if !location_updates.is_empty() {
@@ -3514,7 +4170,7 @@ impl DriveSyncEngine {
             let mut last_progressive_at = Instant::now();
             let mut fatal_error: Option<CoreError> = None;
             let mut unpreserved_conflict_name: Option<String> = None;
-            let mut pending_deleted_locally: Vec<String> = Vec::new();
+            let mut pending_deleted_locally: Vec<(String, RemoteDeletePrecondition)> = Vec::new();
             let current_inv = &update.current;
 
             run_bounded_stream(
@@ -3584,9 +4240,8 @@ impl DriveSyncEngine {
                             }
                         }
                         Ok(RemoteIngestOutcome::Skipped) => {}
-                        Ok(RemoteIngestOutcome::DeletedLocally) => {
-                            pending_deleted_locally.push(file.id.clone());
-                            removed_file_ids.insert(file.id.clone());
+                        Ok(RemoteIngestOutcome::DeletedLocally(precondition)) => {
+                            pending_deleted_locally.push((file.id.clone(), precondition));
                         }
                         Err(err) => {
                             if conflict_download_ids.contains(&file.id) {
@@ -3612,14 +4267,17 @@ impl DriveSyncEngine {
                 )));
             }
             if !pending_deleted_locally.is_empty() {
-                for fid in &pending_deleted_locally {
-                    if transport.accepts_remote_id(fid) {
-                        Self::trash_if_present(fid, transport).await?;
+                for (fid, pre) in pending_deleted_locally {
+                    if transport.accepts_remote_id(&fid) {
+                        if transport.trash_file_if_matches(&fid, &pre).await? {
+                            removed_file_ids.insert(fid);
+                        } else {
+                            deferred_file_ids.insert(fid);
+                        }
+                    } else {
+                        removed_file_ids.insert(fid);
                     }
                 }
-                let _ = self
-                    .db
-                    .mark_deleted_drive_markers_batch(&pending_deleted_locally);
             }
             if since_last_progressive > 0 {
                 self.notify_progressive_metadata(false);
@@ -3849,7 +4507,17 @@ impl DriveSyncEngine {
                 .is_some()
             && self.db.assets_by_content_hash(&digests.sha256)?.is_empty()
         {
-            return Ok(RemoteIngestOutcome::DeletedLocally);
+            return Ok(RemoteIngestOutcome::DeletedLocally(
+                RemoteDeletePrecondition {
+                    parent_id: file.parents.first().cloned(),
+                    expected_sha256: Some(digests.sha256),
+                    expected_md5: (!digests.md5.is_empty())
+                        .then_some(digests.md5)
+                        .or_else(|| file.md5_checksum.clone()),
+                    expected_size: file.size,
+                    expected_modified_time: file.modified_time,
+                },
+            ));
         }
 
         let mut id = matching
@@ -3935,7 +4603,145 @@ impl DriveSyncEngine {
         )
     }
 
-    #[allow(clippy::type_complexity)]
+    fn is_asset_remote_id_compatible(id: &str, transport: &dyn DriveTransport) -> bool {
+        if id.is_empty() || !transport.accepts_remote_id(id) {
+            return false;
+        }
+        // WebDAV asset remote IDs are always `<root>/.../<filename>`, whereas opaque cloud IDs
+        // (e.g. Google Drive) contain no path separator.
+        if transport.is_path_based_transport()
+            && !transport.is_mounted_volume()
+            && !transport.is_icloud_drive()
+            && !id.contains('/')
+        {
+            return false;
+        }
+        true
+    }
+
+    fn record_linked_asset_scope(&self, asset_id: Uuid, scope: &str) {
+        let key = format!("linked.scope.{}", format_swift_uuid(&asset_id));
+        let _ = self.db.set_state(&key, Some(&scope.to_string()));
+    }
+
+    fn linked_asset_bound_in_scope(
+        &self,
+        asset: &AssetRecord,
+        transport: &dyn DriveTransport,
+        expected_scope: Option<&str>,
+        inventory_files: Option<&BTreeMap<String, RemoteDriveFile>>,
+    ) -> bool {
+        let Some(did) = asset.drive_file_id.as_deref() else {
+            return false;
+        };
+        if !Self::is_asset_remote_id_compatible(did, transport) {
+            return false;
+        }
+        if let Some(scope) = expected_scope {
+            let key = format!("linked.scope.{}", format_swift_uuid(&asset.id));
+            let saved_scope: Option<String> = self.db.state(&key).ok().flatten();
+            return match saved_scope.as_deref() {
+                Some(saved) if saved != scope => false,
+                Some(_) => inventory_files.is_none_or(|files| files.contains_key(did)),
+                None => inventory_files.is_some_and(|files| files.contains_key(did)),
+            };
+        }
+        true
+    }
+
+    fn unbound_cloud_linked_asset_ids(
+        &self,
+        transport: &dyn DriveTransport,
+        expected_scope: Option<&str>,
+        inventory_files: Option<&BTreeMap<String, RemoteDriveFile>>,
+    ) -> CoreResult<Vec<Uuid>> {
+        let linked_active = self.db.linked_active_assets()?;
+        let mut result = Vec::new();
+        for asset in linked_active {
+            if asset.linked_original_path.is_none() || asset.is_trashed {
+                continue;
+            }
+            if self.linked_asset_bound_in_scope(&asset, transport, expected_scope, inventory_files)
+            {
+                continue;
+            }
+            if let Some(path) = self.media.cached_original(&asset) {
+                if fs::File::open(&path).is_ok() {
+                    if self.media.stored_original(&asset).is_none() {
+                        let clean = MediaPipeline::strip_windows_verbatim_prefix(&path);
+                        let clean_str = clean.to_string_lossy();
+                        if asset.linked_original_path.as_deref() != Some(clean_str.as_ref()) {
+                            let _ = self
+                                .db
+                                .set_linked_original_path_locally(asset.id, clean_str.as_ref());
+                        }
+                    }
+                    result.push(asset.id);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn snapshot_file_for_upload(&self, source: &Path) -> CoreResult<UploadSnapshot> {
+        let staged = self
+            .media
+            .staging
+            .join(format!("upload-snapshot-{}.tmp", Uuid::new_v4().simple()));
+        match MediaPipeline::snapshot_file_with_digests(source, &staged) {
+            Ok(digests) => Ok(UploadSnapshot {
+                path: staged,
+                digests,
+            }),
+            Err(err) => {
+                let _ = fs::remove_file(&staged);
+                Err(err)
+            }
+        }
+    }
+
+    async fn verify_uploaded_file(
+        &self,
+        uploaded: &RemoteDriveFile,
+        expected: &crate::media::FileDigests,
+        transport: &dyn DriveTransport,
+        trash_on_mismatch: bool,
+    ) -> CoreResult<()> {
+        if let Some(remote_md5) = uploaded.md5_checksum.as_deref().filter(|m| !m.is_empty()) {
+            if !remote_md5.eq_ignore_ascii_case(&expected.md5) {
+                if trash_on_mismatch && transport.accepts_remote_id(&uploaded.id) {
+                    let _ = Self::trash_if_present(&uploaded.id, transport).await;
+                }
+                return Err(CoreError::InvalidPayload(format!(
+                    "上传的原文件摘要校验不一致：本地 MD5={}，远端 MD5={remote_md5}",
+                    expected.md5
+                )));
+            }
+            return Ok(());
+        }
+        let matched = self
+            .remote_file_matches_sha256(&uploaded.id, &expected.sha256, transport)
+            .await;
+        match matched {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                if trash_on_mismatch && transport.accepts_remote_id(&uploaded.id) {
+                    let _ = Self::trash_if_present(&uploaded.id, transport).await;
+                }
+                Err(CoreError::InvalidPayload(format!(
+                    "上传的原文件摘要校验不一致：本地 SHA-256={} 与远端字节不符",
+                    expected.sha256
+                )))
+            }
+            Err(err) => {
+                if trash_on_mismatch && transport.accepts_remote_id(&uploaded.id) {
+                    let _ = Self::trash_if_present(&uploaded.id, transport).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
     async fn upload_physical(
         &self,
         operations: &[SyncOperation],
@@ -3944,22 +4750,20 @@ impl DriveSyncEngine {
         scope: &str,
         options: &SyncExecutionOptions,
         cloud_links: Option<Vec<Uuid>>,
-    ) -> CoreResult<(
-        HashSet<String>,
-        HashSet<String>,
-        Vec<(String, String)>,
-        Vec<(String, RemoteDriveFile)>,
-    )> {
+    ) -> CoreResult<UploadPhysicalOutcome> {
         let is_mounted = transport.uses_mounted_path_ids();
         let mut changed_folders = HashSet::new();
         let mut moved_assets = HashSet::new();
         let mut changed_content = HashSet::new();
         let is_cloud = cloud_links.is_some();
-        let mut visited_assets: HashSet<_> = cloud_links.unwrap_or_default().into_iter().collect();
-        let mut removed_files = HashSet::new();
+        let cloud_link_ids: HashSet<Uuid> = cloud_links.unwrap_or_default().into_iter().collect();
+        let mut visited_assets: HashSet<Uuid> = cloud_link_ids.clone();
+        let mut removed_files: HashMap<String, (Option<Uuid>, Option<String>)> = HashMap::new();
         let mut removed_folders = HashSet::new();
         let mut renamed_prefixes: Vec<(String, String)> = Vec::new();
         let mut moved_files: Vec<(String, RemoteDriveFile)> = Vec::new();
+        let mut unprojected_content_assets: HashSet<Uuid> = HashSet::new();
+        let mut superseded_remote_files: Vec<SupersededRemoteFile> = Vec::new();
 
         for op in operations {
             if op.project_location == Some(false) {
@@ -3979,12 +4783,14 @@ impl DriveSyncEngine {
                     }
                 }
                 SyncOperationChange::DeleteAsset { id, drive_id } => {
-                    if let Some(did) = drive_id {
-                        removed_files.insert(did.clone());
+                    if let Some(did) = drive_id.as_deref().filter(|s| !s.is_empty()) {
+                        removed_files
+                            .entry(did.to_string())
+                            .or_insert((Some(*id), None));
                     } else if is_mounted {
                         let key = format!("local.delete.asset.{}", format_swift_uuid(id));
                         if let Some(local) = self.db.state::<String>(&key)? {
-                            removed_files.insert(local);
+                            removed_files.insert(local, (Some(*id), Some(key)));
                         }
                     }
                 }
@@ -4054,25 +4860,33 @@ impl DriveSyncEngine {
             {
                 continue;
             }
-            let remote = asset
-                .drive_file_id
-                .as_deref()
-                .and_then(|did| effective_inventory_files.get(did));
+            let force_rebind_upload = cloud_link_ids.contains(&asset_id);
+            let remote = if force_rebind_upload {
+                None
+            } else {
+                asset
+                    .drive_file_id
+                    .as_deref()
+                    .and_then(|did| effective_inventory_files.get(did))
+            };
 
-            let mut replacement_path: Option<PathBuf> = None;
+            let mut replacement_snapshot: Option<UploadSnapshot> = None;
             if remote.is_some() && changed_content.contains(&asset_id) {
-                // Upload only the exact bytes described by the content op. A missing original or one
-                // whose bytes changed again is skipped without failing the whole sync pass.
+                // Upload only an immutable snapshot matching the queued content op. Staging/IO
+                // failures must propagate so content ops are never acknowledged prematurely;
+                // missing/drifted originals defer the content op without failing unrelated sync.
                 if let Some(local_path) = self.media.cached_original(&asset) {
-                    if MediaPipeline::digests(&local_path)
-                        .ok()
-                        .is_some_and(|d| d.sha256 == asset.content_hash)
-                    {
-                        replacement_path = Some(local_path);
+                    let snap = self.snapshot_file_for_upload(&local_path)?;
+                    if snap.digests.sha256 == asset.content_hash {
+                        replacement_snapshot = Some(snap);
+                    } else {
+                        unprojected_content_assets.insert(asset_id);
                     }
+                } else {
+                    unprojected_content_assets.insert(asset_id);
                 }
             }
-            let replaces_original = replacement_path.is_some();
+            let replaces_original = replacement_snapshot.is_some();
             if remote.is_some() && !moved_assets.contains(&asset_id) && !replaces_original {
                 continue;
             }
@@ -4091,17 +4905,81 @@ impl DriveSyncEngine {
                 None => layout.inbox.clone(),
             };
 
-            if let (Some(remote_file), Some(local_path)) = (remote, replacement_path) {
-                let uploaded = self
-                    .replace_original(&asset, &local_path, remote_file, &parent, transport)
+            if let (Some(remote_file), Some(snapshot)) = (remote, replacement_snapshot) {
+                let remote_already_matches = remote_file
+                    .md5_checksum
+                    .as_deref()
+                    .filter(|m| !m.is_empty())
+                    .is_some_and(|m| m.eq_ignore_ascii_case(&snapshot.digests.md5))
+                    || (remote_file.md5_checksum.is_none()
+                        && remote_file.size == Some(snapshot.digests.bytes)
+                        && self
+                            .remote_file_matches_sha256(
+                                &remote_file.id,
+                                &snapshot.digests.sha256,
+                                transport,
+                            )
+                            .await
+                            .unwrap_or(false));
+                if remote_already_matches {
+                    // A prior sync already projected this exact content onto `remote_file`
+                    // (e.g. before a failed `push_ops`); reuse it directly instead of rotating IDs again.
+                    let desired_name = if transport.is_path_based_transport() {
+                        sanitize_windows_filename(&asset.file_name)
+                    } else {
+                        asset.file_name.clone()
+                    };
+                    if remote_file.parents.first().map(String::as_str) != Some(parent.as_str())
+                        || remote_file.name != desired_name
+                    {
+                        let preferred_name = asset.file_name.clone();
+                        move_jobs.push(MoveJob {
+                            asset,
+                            remote_id: remote_file.id.clone(),
+                            old_parent: remote_file.parents.first().cloned(),
+                            new_parent: parent,
+                            preferred_name,
+                        });
+                    } else if asset.linked_original_path.is_some() {
+                        self.record_linked_asset_scope(asset.id, scope);
+                    }
+                    uploaded_count += 1;
+                    continue;
+                }
+                let (uploaded, superseded) = self
+                    .replace_original(&asset, &snapshot, remote_file, &parent, transport)
                     .await?;
                 let deleted = self
                     .bind_uploaded_asset_with_rename(&asset, &uploaded, transport, false, None)
                     .await?;
                 if !deleted {
+                    if asset.linked_original_path.is_some() {
+                        self.record_linked_asset_scope(asset.id, scope);
+                    }
                     moved_files.push((remote_file.id.clone(), uploaded.clone()));
                 }
-                if remote_file.id != uploaded.id {
+                if let Some(old) = superseded {
+                    if transport.accepts_remote_id(&old.id) {
+                        let required_op_seq = if deleted {
+                            0
+                        } else {
+                            self.db.max_pending_op_seq().unwrap_or(0)
+                        };
+                        // Defer old `id1` cleanup until `push_ops` publishes `driveFileID = id2`.
+                        superseded_remote_files.push(SupersededRemoteFile {
+                            file_id: old.id,
+                            precondition: Some(RemoteDeletePrecondition {
+                                parent_id: old.parents.first().cloned(),
+                                expected_sha256: None,
+                                expected_md5: old.md5_checksum,
+                                expected_size: old.size,
+                                expected_modified_time: old.modified_time,
+                            }),
+                            required_op_seq,
+                        });
+                    }
+                }
+                if transport.is_path_based_transport() && remote_file.id != uploaded.id {
                     renamed_prefixes.push((remote_file.id.clone(), uploaded.id));
                 }
                 uploaded_count += 1;
@@ -4128,18 +5006,32 @@ impl DriveSyncEngine {
                 continue;
             }
 
-            // Handle in-place bookmark replacement even when `inventory` does not yet hold `remote_id`.
-            if asset.media_kind == MediaKind::WebBookmark && changed_content.contains(&asset_id) {
-                if let (Some(remote_id), Some(local_path)) = (
+            // Handle staged bookmark replacement even when `inventory` does not yet hold `remote_id`.
+            if !force_rebind_upload
+                && asset.media_kind == MediaKind::WebBookmark
+                && changed_content.contains(&asset_id)
+            {
+                let bookmark_snapshot = match self.media.cached_original(&asset) {
+                    Some(p) => {
+                        let snap = self.snapshot_file_for_upload(&p)?;
+                        if snap.digests.sha256 == asset.content_hash {
+                            Some(snap)
+                        } else {
+                            unprojected_content_assets.insert(asset_id);
+                            None
+                        }
+                    }
+                    None => {
+                        unprojected_content_assets.insert(asset_id);
+                        None
+                    }
+                };
+                if let (Some(remote_id), Some(snapshot)) = (
                     asset
                         .drive_file_id
                         .as_deref()
                         .filter(|id| transport.accepts_remote_id(id)),
-                    self.media.cached_original(&asset).filter(|p| {
-                        MediaPipeline::digests(p)
-                            .ok()
-                            .is_some_and(|d| d.sha256 == asset.content_hash)
-                    }),
+                    bookmark_snapshot,
                 ) {
                     let target_name = if transport.is_path_based_transport() {
                         sanitize_windows_filename(&asset.file_name)
@@ -4164,16 +5056,10 @@ impl DriveSyncEngine {
                         thumbnail_link: None,
                     };
                     match self
-                        .replace_original(
-                            &asset,
-                            &local_path,
-                            &synthetic_remote,
-                            &parent,
-                            transport,
-                        )
+                        .replace_original(&asset, &snapshot, &synthetic_remote, &parent, transport)
                         .await
                     {
-                        Ok(uploaded) => {
+                        Ok((uploaded, superseded)) => {
                             let deleted = self
                                 .bind_uploaded_asset_with_rename(
                                     &asset, &uploaded, transport, false, None,
@@ -4182,7 +5068,21 @@ impl DriveSyncEngine {
                             if !deleted {
                                 moved_files.push((remote_id.to_string(), uploaded.clone()));
                             }
-                            if remote_id != uploaded.id {
+                            if let Some(old) = superseded {
+                                if transport.accepts_remote_id(&old.id) {
+                                    let required_op_seq = if deleted {
+                                        0
+                                    } else {
+                                        self.db.max_pending_op_seq().unwrap_or(0)
+                                    };
+                                    superseded_remote_files.push(SupersededRemoteFile {
+                                        file_id: old.id,
+                                        precondition: None,
+                                        required_op_seq,
+                                    });
+                                }
+                            }
+                            if transport.is_path_based_transport() && remote_id != uploaded.id {
                                 renamed_prefixes.push((remote_id.to_string(), uploaded.id));
                             }
                             uploaded_count += 1;
@@ -4196,10 +5096,15 @@ impl DriveSyncEngine {
                         }
                         Err(e) => return Err(e),
                     }
+                } else if unprojected_content_assets.contains(&asset_id) {
+                    continue;
                 }
             }
 
-            if moved_assets.contains(&asset_id) {
+            if !force_rebind_upload
+                && moved_assets.contains(&asset_id)
+                && !changed_content.contains(&asset_id)
+            {
                 if let Some(remote_id) = asset
                     .drive_file_id
                     .as_deref()
@@ -4218,15 +5123,21 @@ impl DriveSyncEngine {
                 }
             }
 
-            let needs_upload = asset.drive_file_id.as_deref().is_none_or(|s| {
-                !transport.accepts_remote_id(s)
-                    || s.starts_with("mounted-")
-                    || s.starts_with(ICLOUD_PATH_ID_PREFIX)
-            });
+            let needs_upload = force_rebind_upload
+                || changed_content.contains(&asset_id)
+                || asset.drive_file_id.as_deref().is_none_or(|s| {
+                    !Self::is_asset_remote_id_compatible(s, transport)
+                        || s.starts_with("mounted-")
+                        || s.starts_with(ICLOUD_PATH_ID_PREFIX)
+                        || s.starts_with("icloud:")
+                });
             if !needs_upload {
                 continue;
             }
             let Some(local_path) = self.media.cached_original(&asset) else {
+                if changed_content.contains(&asset_id) {
+                    unprojected_content_assets.insert(asset_id);
+                }
                 continue;
             };
             pending_uploads.push((asset, parent, local_path));
@@ -4338,9 +5249,13 @@ impl DriveSyncEngine {
                         {
                             Ok(deleted) => {
                                 if !deleted {
+                                    if job.asset.linked_original_path.is_some() {
+                                        self.record_linked_asset_scope(job.asset.id, scope);
+                                    }
                                     moved_files.push((job.remote_id.clone(), moved.clone()));
                                 }
-                                if moved.id != job.remote_id {
+                                if transport.is_path_based_transport() && moved.id != job.remote_id
+                                {
                                     renamed_prefixes.push((job.remote_id, moved.id));
                                 }
                             }
@@ -4365,6 +5280,15 @@ impl DriveSyncEngine {
         }
 
         // 2. Upload new/unbound originals with per-parent filename reservation.
+        let pending_superseded_ids: HashSet<String> = self
+            .db
+            .state::<Vec<SupersededRemoteFile>>(&format!("{scope}.supersededRemotes"))
+            .unwrap_or_default()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.file_id)
+            .chain(superseded_remote_files.iter().map(|s| s.file_id.clone()))
+            .collect();
         let mut listings: HashMap<String, Vec<RemoteDriveFile>> = HashMap::new();
         let mut taken_by_parent: HashMap<String, HashSet<String>> = HashMap::new();
         let total_assets = (uploaded_count + pending_uploads.len()).max(1);
@@ -4379,7 +5303,16 @@ impl DriveSyncEngine {
                 listings.insert(parent.clone(), entries);
             }
 
-            let hash = MediaPipeline::digests(&local_path)?;
+            let snapshot = self.snapshot_file_for_upload(&local_path)?;
+            if changed_content.contains(&asset.id)
+                && asset.linked_original_path.is_none()
+                && !asset.content_hash.is_empty()
+                && snapshot.digests.sha256 != asset.content_hash
+            {
+                unprojected_content_assets.insert(asset.id);
+                continue;
+            }
+            let hash = &snapshot.digests;
             let short_id = format_swift_uuid(&asset.id)[..8].to_lowercase();
             let preferred_owned = if transport.is_path_based_transport() {
                 sanitize_windows_filename(&asset.file_name)
@@ -4394,6 +5327,7 @@ impl DriveSyncEngine {
                 .iter()
                 .find(|e| {
                     !e.is_folder()
+                        && !pending_superseded_ids.contains(&e.id)
                         && (e.name.eq_ignore_ascii_case(preferred)
                             || e.name.eq_ignore_ascii_case(&alt))
                         && e.md5_checksum.as_deref() == Some(hash.md5.as_str())
@@ -4408,6 +5342,7 @@ impl DriveSyncEngine {
             if matched_remote.is_none() || !unbound {
                 for entry in &choices {
                     if entry.is_folder()
+                        || pending_superseded_ids.contains(&entry.id)
                         || entry.md5_checksum.is_some()
                         || entry.size != Some(hash.bytes)
                         || hash.bytes <= 0
@@ -4435,9 +5370,12 @@ impl DriveSyncEngine {
 
             if let Some(cand) = matched_remote.filter(|_| unbound) {
                 let deleted = self
-                    .bind_uploaded_asset_with_rename(&asset, &cand, transport, false, Some(&hash))
+                    .bind_uploaded_asset_with_rename(&asset, &cand, transport, false, Some(hash))
                     .await?;
                 if !deleted {
+                    if asset.linked_original_path.is_some() {
+                        self.record_linked_asset_scope(asset.id, scope);
+                    }
                     moved_files.push((cand.id.clone(), cand));
                 }
                 uploaded_count += 1;
@@ -4450,7 +5388,7 @@ impl DriveSyncEngine {
 
             let uploaded = self
                 .upload_with_conflict_retry(
-                    &local_path,
+                    &snapshot.path,
                     preferred,
                     &reserved,
                     &short_id,
@@ -4460,10 +5398,15 @@ impl DriveSyncEngine {
                     transport,
                 )
                 .await?;
+            self.verify_uploaded_file(&uploaded, hash, transport, true)
+                .await?;
             let deleted_in_flight = self
-                .bind_uploaded_asset_with_rename(&asset, &uploaded, transport, false, Some(&hash))
+                .bind_uploaded_asset_with_rename(&asset, &uploaded, transport, false, Some(hash))
                 .await?;
             if !deleted_in_flight {
+                if asset.linked_original_path.is_some() {
+                    self.record_linked_asset_scope(asset.id, scope);
+                }
                 listings
                     .entry(parent.clone())
                     .or_default()
@@ -4483,13 +5426,102 @@ impl DriveSyncEngine {
             .await;
         }
 
-        let compatible_removed_files: HashSet<String> = removed_files
-            .into_iter()
-            .filter(|id| transport.accepts_remote_id(id))
-            .collect();
-        for id in &compatible_removed_files {
+        let deleted_identities: HashMap<String, DeletedRemoteIdentity> = if removed_files.is_empty()
+        {
+            HashMap::new()
+        } else {
+            self.db
+                .states_with_prefix::<DeletedRemoteIdentity>("deleted.identity.")
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|(k, ident)| {
+                    k.strip_prefix("deleted.identity.")
+                        .map(|rid| (rid.to_string(), ident))
+                })
+                .collect()
+        };
+        let deleted_content_by_asset: HashMap<Uuid, DeletedAssetFingerprint> =
+            if removed_files.is_empty() {
+                HashMap::new()
+            } else {
+                let mut map: HashMap<Uuid, DeletedAssetFingerprint> = HashMap::new();
+                for (_, fp) in self
+                    .db
+                    .states_with_prefix::<DeletedAssetFingerprint>("deleted.content.")
+                    .unwrap_or_default()
+                {
+                    map.entry(fp.asset_id)
+                        .and_modify(|existing| {
+                            if fp.deleted_at > existing.deleted_at {
+                                *existing = fp.clone();
+                            }
+                        })
+                        .or_insert(fp);
+                }
+                map
+            };
+
+        let mut actually_removed_files = HashSet::new();
+        let mut path_markers_to_clear: Vec<String> = Vec::new();
+        for (id, (asset_id, local_delete_key)) in removed_files {
+            if !transport.accepts_remote_id(&id) {
+                continue;
+            }
             options.ensure_active()?;
-            Self::trash_if_present(id, transport).await?;
+            let ident = deleted_identities.get(&id);
+            let fp = asset_id.and_then(|aid| deleted_content_by_asset.get(&aid));
+            let expected_sha = ident
+                .and_then(|i| i.sha256.clone())
+                .or_else(|| fp.map(|f| f.sha256.clone()));
+            let expected_md5 = ident
+                .and_then(|i| i.md5.clone())
+                .or_else(|| fp.and_then(|f| f.md5.clone()));
+            let expected_bytes = ident.and_then(|i| i.bytes);
+            let parent_id = effective_inventory_files
+                .get(&id)
+                .and_then(|f| f.parents.first().cloned());
+
+            if transport.is_path_based_transport() {
+                if let Some(sha) = expected_sha {
+                    let pre = RemoteDeletePrecondition {
+                        parent_id,
+                        expected_sha256: Some(sha),
+                        expected_md5,
+                        expected_size: expected_bytes,
+                        expected_modified_time: None,
+                    };
+                    if transport.trash_file_if_matches(&id, &pre).await? {
+                        actually_removed_files.insert(id.clone());
+                    }
+                }
+                // Always retire path-scoped deletion markers once evaluated so a new file placed
+                // at the same path later is never destroyed by a lingering path tombstone.
+                path_markers_to_clear.push(format!("deleted.drive.{id}"));
+                path_markers_to_clear.push(format!("deleted.identity.{id}"));
+                if let Some(local_key) = local_delete_key {
+                    path_markers_to_clear.push(local_key);
+                } else if let Some(aid) = asset_id {
+                    path_markers_to_clear
+                        .push(format!("local.delete.asset.{}", format_swift_uuid(&aid)));
+                }
+            } else if expected_sha.is_some() || expected_md5.is_some() {
+                let pre = RemoteDeletePrecondition {
+                    parent_id,
+                    expected_sha256: expected_sha,
+                    expected_md5,
+                    expected_size: expected_bytes,
+                    expected_modified_time: None,
+                };
+                if transport.trash_file_if_matches(&id, &pre).await? {
+                    actually_removed_files.insert(id);
+                }
+            } else {
+                Self::trash_if_present(&id, transport).await?;
+                actually_removed_files.insert(id);
+            }
+        }
+        if !path_markers_to_clear.is_empty() {
+            let _ = self.db.clear_state_keys_batch(&path_markers_to_clear);
         }
 
         let removed_folders_vec: Vec<String> = removed_folders.into_iter().collect();
@@ -4500,51 +5532,81 @@ impl DriveSyncEngine {
         )
         .await?;
 
-        Ok((
-            compatible_removed_files,
-            trashed_folders,
+        Ok(UploadPhysicalOutcome {
+            removed_files: actually_removed_files,
+            removed_folders: trashed_folders,
             renamed_prefixes,
             moved_files,
-        ))
+            unprojected_content_assets,
+            superseded_remote_files,
+        })
     }
 
+    /// Replaces an existing remote original safely without overwriting `remote.id` before the
+    /// uploaded bytes pass digest verification:
+    /// 1. Uploads a staged `.charkle-replace-<uuid>.tmp` object (`existing_file_id: None`).
+    /// 2. Verifies MD5 (or reads back SHA-256 when MD5 is unavailable); on mismatch trashes ONLY
+    ///    the bad staged object and leaves `remote.id` untouched.
+    /// 3. Promotes the verified staged object to its collision-free final name via
+    ///    `transport.commit_staged_replacement(...)`.
+    /// 4. Returns `(committed_file, superseded_old_remote)` so callers bind `committed_file.id`
+    ///    first and only then conditionally clean up `superseded_old_remote`.
     async fn replace_original(
         &self,
         asset: &AssetRecord,
-        local_path: &Path,
+        snapshot: &UploadSnapshot,
         remote: &RemoteDriveFile,
         parent: &str,
         transport: &dyn DriveTransport,
-    ) -> CoreResult<RemoteDriveFile> {
-        let old_parent = remote.parents.first().map(String::as_str).unwrap_or(parent);
-        let uploaded = transport
-            .upload_file(
-                local_path,
-                &remote.name,
-                &asset.mime_type,
-                old_parent,
-                Some(&remote.id),
-            )
+    ) -> CoreResult<(RemoteDriveFile, Option<RemoteDriveFile>)> {
+        let staged_name = format!(".charkle-replace-{}.tmp", Uuid::new_v4().simple());
+        let mime = if asset.mime_type.trim().is_empty() {
+            MediaPipeline::mime_type(&asset.file_name)
+        } else {
+            asset.mime_type.as_str()
+        };
+        let staged = transport
+            .upload_file(&snapshot.path, &staged_name, mime, parent, None)
             .await?;
+        self.verify_uploaded_file(&staged, &snapshot.digests, transport, true)
+            .await?;
+
         let desired_name = if transport.is_path_based_transport() {
             sanitize_windows_filename(&asset.file_name)
         } else {
             asset.file_name.clone()
         };
-        if uploaded.name == desired_name && old_parent == parent {
-            return Ok(uploaded);
-        }
-        let siblings = transport.list_files(parent).await?;
+        let siblings = match transport.list_files(parent).await {
+            Ok(s) => s,
+            Err(err) => {
+                if transport.accepts_remote_id(&staged.id) {
+                    let _ = Self::trash_if_present(&staged.id, transport).await;
+                }
+                return Err(err);
+            }
+        };
         let taken: HashSet<String> = siblings
             .into_iter()
-            .filter(|f| f.id != uploaded.id)
+            .filter(|f| f.id != staged.id && f.id != remote.id)
             .map(|f| f.name.to_lowercase())
             .collect();
         let short_id = format_swift_uuid(&asset.id)[..8].to_lowercase();
         let final_name = next_available_file_name(&desired_name, &short_id, &taken, 0);
-        transport
-            .move_file(&uploaded.id, Some(old_parent), parent, Some(&final_name))
+
+        let committed = match transport
+            .commit_staged_replacement(&staged.id, parent, &final_name, Some(&remote.id))
             .await
+        {
+            Ok(file) => file,
+            Err(err) => {
+                if transport.accepts_remote_id(&staged.id) {
+                    let _ = Self::trash_if_present(&staged.id, transport).await;
+                }
+                return Err(err);
+            }
+        };
+        let superseded = (committed.id != remote.id).then(|| remote.clone());
+        Ok((committed, superseded))
     }
 
     async fn bind_uploaded_asset_with_rename(
@@ -5269,7 +6331,7 @@ enum RemoteIngestOutcome {
     },
     Conflict(SyncContentConflict),
     Skipped,
-    DeletedLocally,
+    DeletedLocally(RemoteDeletePrecondition),
 }
 
 /// Lossless two-way storage backend migration (Pure Local Folder <-> iCloud Drive <-> Google Drive <-> WebDAV).

@@ -18,7 +18,8 @@ use crate::error::{CoreError, CoreResult};
 use crate::media::MediaPipeline;
 use crate::models::sync::{DriveAccountInfo, DriveChange, DriveChangePage, RemoteDriveFile};
 use crate::sync::transport::{
-    sanitize_windows_filename, validate_drive_name, DriveTransport, DRIVE_ROOT_ID,
+    sanitize_windows_filename, truncate_to_millis, validate_drive_name, DriveTransport,
+    RemoteDeletePrecondition, DRIVE_ROOT_ID,
 };
 use crate::traits::{BasicVolumeMountInspector, VolumeMountInspector};
 
@@ -141,7 +142,10 @@ impl FsTransportCore {
         let is_dir = meta.is_dir();
         let rel = self.join_rel(parent_id, disk_name);
         let id = self.make_id(&rel);
-        let modified: Option<DateTime<Utc>> = meta.modified().ok().map(DateTime::<Utc>::from);
+        let modified: Option<DateTime<Utc>> = meta
+            .modified()
+            .ok()
+            .map(|t| truncate_to_millis(DateTime::<Utc>::from(t)));
         let mime = if is_dir {
             RemoteDriveFile::FOLDER_MIME_TYPE.to_string()
         } else {
@@ -170,7 +174,11 @@ impl FsTransportCore {
         let mut out = Vec::new();
         for entry in fs::read_dir(&dir)?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == ".DS_Store" || name.starts_with(".charkle-write-") {
+            if name == ".DS_Store"
+                || name.starts_with(".charkle-write-")
+                || name.starts_with(".charkle-replace-")
+                || name.starts_with(".charkle-backup-")
+            {
                 continue;
             }
             let path = entry.path();
@@ -202,6 +210,102 @@ impl FsTransportCore {
             }
         }
         Ok(map)
+    }
+
+    fn trash_file_if_matches(
+        &self,
+        file_id: &str,
+        precondition: &RemoteDeletePrecondition,
+    ) -> CoreResult<bool> {
+        self.ensure_available()?;
+        let path = self.resolve_non_root_path(file_id)?;
+        if !path.exists() {
+            return Ok(true);
+        }
+        if path.is_dir() {
+            return Ok(false);
+        }
+        let meta = fs::metadata(&path)?;
+        if let Some(expected_size) = precondition.expected_size {
+            if meta.len() as i64 != expected_size {
+                return Ok(false);
+            }
+        }
+        if let Some(expected_mtime) = precondition.expected_modified_time {
+            if let Ok(modified) = meta.modified() {
+                if DateTime::<Utc>::from(modified).timestamp_millis()
+                    != expected_mtime.timestamp_millis()
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        if precondition.expected_sha256.is_some() || precondition.expected_md5.is_some() {
+            let digests = MediaPipeline::digests(&path)?;
+            if let Some(ref expected_sha) = precondition.expected_sha256 {
+                if digests.sha256 != *expected_sha {
+                    return Ok(false);
+                }
+            }
+            if let Some(ref expected_md5) = precondition.expected_md5 {
+                if !digests.md5.eq_ignore_ascii_case(expected_md5) {
+                    return Ok(false);
+                }
+            }
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    fn commit_staged_replacement(
+        &self,
+        staged_file_id: &str,
+        target_parent_id: &str,
+        final_name: &str,
+        old_remote_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.ensure_available()?;
+        let src = self.resolve_non_root_path(staged_file_id)?;
+        if !src.exists() {
+            return Err(CoreError::NotFound(staged_file_id.to_string()));
+        }
+        validate_drive_name(final_name)?;
+        let disk_name = sanitize_windows_filename(final_name);
+        let dst_parent = self.resolve_path(target_parent_id)?;
+        fs::create_dir_all(&dst_parent)?;
+        let dst = dst_parent.join(&disk_name);
+        self.ensure_within_root(&dst)?;
+
+        let old_path = old_remote_id.and_then(|id| self.resolve_non_root_path(id).ok());
+        let replacing_old_in_place = old_path
+            .as_deref()
+            .is_some_and(|op| op == dst || is_same_local_file(op, &dst));
+
+        if src != dst {
+            if dst.exists() && !is_same_local_file(&src, &dst) {
+                if !replacing_old_in_place {
+                    return Err(CoreError::AlreadyExists(format!(
+                        "目标文件已存在，已拒绝覆盖：{disk_name}"
+                    )));
+                }
+                if fs::rename(&src, &dst).is_err() {
+                    let backup =
+                        dst.with_file_name(format!(".charkle-backup-{}", Uuid::new_v4().simple()));
+                    fs::rename(&dst, &backup)?;
+                    if let Err(err) = fs::rename(&src, &dst) {
+                        let _ = fs::rename(&backup, &dst);
+                        return Err(err.into());
+                    }
+                    let _ = fs::remove_file(&backup);
+                }
+            } else {
+                fs::rename(&src, &dst)?;
+            }
+        }
+        self.build_remote_file(&dst, target_parent_id, &disk_name)
     }
 }
 
@@ -268,6 +372,7 @@ impl DriveTransport for LocalFolderTransport {
         // used for `localOnly` shared folders) and legacy unprefixed Windows `<rel>` IDs.
         !id.is_empty()
             && !id.starts_with("icloud-path:")
+            && !id.starts_with("icloud:")
             && (!id.starts_with("mounted-") || id.starts_with(MOUNTED_PATH_ID_PREFIX))
     }
 
@@ -463,6 +568,29 @@ impl DriveTransport for LocalFolderTransport {
             fs::remove_file(path)?;
         }
         Ok(())
+    }
+
+    async fn trash_file_if_matches(
+        &self,
+        file_id: &str,
+        precondition: &RemoteDeletePrecondition,
+    ) -> CoreResult<bool> {
+        self.core.trash_file_if_matches(file_id, precondition)
+    }
+
+    async fn commit_staged_replacement(
+        &self,
+        staged_file_id: &str,
+        target_parent_id: &str,
+        final_name: &str,
+        old_remote_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.core.commit_staged_replacement(
+            staged_file_id,
+            target_parent_id,
+            final_name,
+            old_remote_id,
+        )
     }
 }
 
@@ -668,6 +796,29 @@ impl DriveTransport for MountedVolumeTransport {
         }
         Ok(())
     }
+
+    async fn trash_file_if_matches(
+        &self,
+        file_id: &str,
+        precondition: &RemoteDeletePrecondition,
+    ) -> CoreResult<bool> {
+        self.core.trash_file_if_matches(file_id, precondition)
+    }
+
+    async fn commit_staged_replacement(
+        &self,
+        staged_file_id: &str,
+        target_parent_id: &str,
+        final_name: &str,
+        old_remote_id: Option<&str>,
+    ) -> CoreResult<RemoteDriveFile> {
+        self.core.commit_staged_replacement(
+            staged_file_id,
+            target_parent_id,
+            final_name,
+            old_remote_id,
+        )
+    }
 }
 
 fn is_same_local_file(a: &Path, b: &Path) -> bool {
@@ -710,5 +861,66 @@ mod tests {
         }
         let ok = transport.core.resolve_path("Inbox/poster.png").unwrap();
         assert!(ok.starts_with(tmp.path()));
+    }
+
+    #[tokio::test]
+    async fn trash_file_if_matches_tolerates_sub_millisecond_mtime_after_json_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inbox = tmp.path().join("Inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        let target = inbox.join("subms.txt");
+        fs::write(&target, b"unchanged payload").unwrap();
+
+        // Set an explicit sub-millisecond timestamp (123ms + 456_789ns) to simulate real NTFS/APFS.
+        let sub_ms_time =
+            std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 123_456_789);
+        fs::File::options()
+            .write(true)
+            .open(&target)
+            .unwrap()
+            .set_modified(sub_ms_time)
+            .unwrap();
+
+        let transport = LocalFolderTransport::new(tmp.path());
+        let listed = transport
+            .list_files("mounted-path:Inbox")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        // Round-trip through JSON (`cocoa_date_opt` millisecond truncation).
+        let roundtripped: RemoteDriveFile =
+            serde_json::from_str(&serde_json::to_string(&listed).unwrap()).unwrap();
+        let digests = MediaPipeline::digests(&target).unwrap();
+
+        // A genuinely different mtime (+50ms) must be rejected without deleting.
+        let wrong_mtime = RemoteDeletePrecondition {
+            parent_id: roundtripped.parents.first().cloned(),
+            expected_sha256: Some(digests.sha256.clone()),
+            expected_md5: Some(digests.md5.clone()),
+            expected_size: roundtripped.size,
+            expected_modified_time: roundtripped
+                .modified_time
+                .map(|m| m + chrono::Duration::milliseconds(50)),
+        };
+        assert!(!transport
+            .trash_file_if_matches(&roundtripped.id, &wrong_mtime)
+            .await
+            .unwrap());
+        assert!(target.is_file());
+
+        // Exact round-tripped millisecond mtime must match and delete the unchanged file.
+        let exact_pre = RemoteDeletePrecondition {
+            parent_id: roundtripped.parents.first().cloned(),
+            expected_sha256: Some(digests.sha256),
+            expected_md5: Some(digests.md5),
+            expected_size: roundtripped.size,
+            expected_modified_time: roundtripped.modified_time,
+        };
+        assert!(transport
+            .trash_file_if_matches(&roundtripped.id, &exact_pre)
+            .await
+            .unwrap());
+        assert!(!target.exists());
     }
 }

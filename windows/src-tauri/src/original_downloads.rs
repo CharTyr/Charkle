@@ -237,17 +237,21 @@ impl Default for DownloadCenterCallbacks {
     }
 }
 
+struct TicketState {
+    resolve: OutboundResolveState,
+    wait_aborted: bool,
+}
+
 /// Per-item ticket returned when submitting a batch to `OriginalDownloadCenter`.
 pub struct OriginalDownloadTicket {
     pub asset_id: Uuid,
     pub batch_id: Uuid,
-    state: Mutex<OutboundResolveState>,
+    state: Mutex<TicketState>,
     cancelled: AtomicBool,
     condvar: Condvar,
     async_notify: Notify,
     batch_change_signal: Arc<(Mutex<u64>, Condvar)>,
     on_cancel: Arc<dyn Fn(Uuid, Uuid) + Send + Sync>,
-    _lease: Option<Arc<OriginalCacheLease>>,
 }
 
 impl OriginalDownloadTicket {
@@ -256,7 +260,11 @@ impl OriginalDownloadTicket {
     }
 
     pub fn poll_state(&self) -> OutboundResolveState {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resolve
+            .clone()
     }
 
     pub fn cancel(&self) {
@@ -265,11 +273,12 @@ impl OriginalDownloadTicket {
         }
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(*guard, OutboundResolveState::Pending) {
-                *guard = OutboundResolveState::Cancelled;
+            if matches!(guard.resolve, OutboundResolveState::Pending) {
+                guard.resolve = OutboundResolveState::Cancelled;
             }
+            guard.wait_aborted = true;
+            self.condvar.notify_all();
         }
-        self.condvar.notify_all();
         self.async_notify.notify_waiters();
         bump_signal(&self.batch_change_signal);
         (self.on_cancel)(self.batch_id, self.asset_id);
@@ -278,23 +287,55 @@ impl OriginalDownloadTicket {
     fn resolve(&self, next: OutboundResolveState) {
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(*guard, OutboundResolveState::Pending) {
+            if !matches!(guard.resolve, OutboundResolveState::Pending) {
                 return;
             }
-            *guard = next;
+            guard.resolve = next;
+            self.condvar.notify_all();
         }
-        self.condvar.notify_all();
         self.async_notify.notify_waiters();
         bump_signal(&self.batch_change_signal);
     }
 
-    /// Blocks a background worker thread (e.g. Explorer's async `IStream::Read`) until settled.
-    pub fn wait_blocking(&self) -> OutboundResolveState {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(*guard, OutboundResolveState::Pending) {
-            guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+    /// Atomically marks waiting streams aborted under the ticket `Mutex` and wakes all
+    /// threads blocked in `wait_blocking_until` without lost-wakeup races.
+    pub fn abort_wait(&self) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.wait_aborted = true;
+            self.condvar.notify_all();
         }
-        guard.clone()
+        self.async_notify.notify_waiters();
+    }
+
+    /// Blocks a background worker thread (e.g. Explorer's async `IStream::Read`) until settled,
+    /// until `deadline` expires, or until `abort_wait()` / `cancel()` is invoked.
+    pub fn wait_blocking_until(&self, deadline: Instant) -> OutboundResolveState {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(guard.resolve, OutboundResolveState::Pending) && !guard.wait_aborted {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, timeout_res) = self
+                .condvar
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if timeout_res.timed_out() {
+                break;
+            }
+        }
+        guard.resolve.clone()
+    }
+
+    /// Blocks a background worker thread until settled or until the 45-second drag deadline elapses.
+    pub fn wait_blocking(&self) -> OutboundResolveState {
+        self.wait_blocking_until(
+            Instant::now() + charkle_platform_win::drag_out::DEFAULT_HDROP_DROP_TIMEOUT,
+        )
     }
 
     /// Awaits completion without blocking a Tokio worker thread.
@@ -303,8 +344,8 @@ impl OriginalDownloadTicket {
             let notified = self.async_notify.notified();
             {
                 let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if !matches!(*guard, OutboundResolveState::Pending) {
-                    return guard.clone();
+                if !matches!(guard.resolve, OutboundResolveState::Pending) {
+                    return guard.resolve.clone();
                 }
             }
             notified.await;
@@ -392,11 +433,19 @@ struct BatchState {
     started_at_ms: i64,
     items: Vec<BatchItemState>,
     tickets: HashMap<Uuid, Arc<OriginalDownloadTicket>>,
+    /// Cache eviction lease held strictly while this batch is active; cleared as soon as the
+    /// batch settles (including retained failed/issue batches awaiting optional user retry).
+    lease: Option<OriginalCacheLease>,
 }
 
 impl BatchState {
     fn is_active(&self) -> bool {
         self.awaiting_delivery || self.has_pending_downloads()
+    }
+
+    fn release_runtime_resources(&mut self) {
+        self.lease = None;
+        self.tickets.clear();
     }
 
     fn has_pending_downloads(&self) -> bool {
@@ -588,7 +637,7 @@ impl OriginalDownloadCenter {
             };
         }
 
-        let lease = Arc::new(self.engine.lease_originals(seen));
+        let lease = self.engine.lease_originals(seen);
         let center_weak = Arc::downgrade(self);
         let on_cancel: Arc<dyn Fn(Uuid, Uuid) + Send + Sync> = Arc::new(move |bid, fid| {
             if let Some(center) = center_weak.upgrade() {
@@ -605,13 +654,15 @@ impl OriginalDownloadCenter {
             let ticket = Arc::new(OriginalDownloadTicket {
                 asset_id: file.id,
                 batch_id,
-                state: Mutex::new(OutboundResolveState::Pending),
+                state: Mutex::new(TicketState {
+                    resolve: OutboundResolveState::Pending,
+                    wait_aborted: false,
+                }),
                 cancelled: AtomicBool::new(false),
                 condvar: Condvar::new(),
                 async_notify: Notify::new(),
                 batch_change_signal: Arc::clone(&change_signal),
                 on_cancel: Arc::clone(&on_cancel),
-                _lease: Some(Arc::clone(&lease)),
             });
             tickets.insert(file.id, ticket);
             items.push(BatchItemState {
@@ -636,6 +687,7 @@ impl OriginalDownloadCenter {
                 started_at_ms: now_ms,
                 items,
                 tickets: tickets.clone(),
+                lease: Some(lease),
             });
 
             let batch_idx = state.batches.len() - 1;
@@ -719,6 +771,7 @@ impl OriginalDownloadCenter {
             if batch.has_pending_downloads() {
                 (state.snapshots(), None, None)
             } else {
+                batch.release_runtime_resources();
                 let (status, success) = batch.terminal_status();
                 let summary = (success && report_success && !outcomes.is_empty()).then(|| {
                     OriginalDownloadSummaryEvent {
@@ -835,6 +888,7 @@ impl OriginalDownloadCenter {
                     }
                 }
                 if !batch.is_active() {
+                    batch.release_runtime_resources();
                     if batch.failed_count() > 0 {
                         bg_event = Some(OriginalDownloadBackgroundStatusEvent {
                             message: format!("{} 项原文件下载失败", batch.failed_count()),
@@ -1198,14 +1252,19 @@ impl OriginalDownloadCenter {
                                         });
                                     }
                                 } else {
-                                    let (status, success) = batch.terminal_status();
-                                    if success {
-                                        if batch.shows_success_summary {
+                                    let (status, success) = {
+                                        let batch = &mut state.batches[batch_idx];
+                                        batch.release_runtime_resources();
+                                        let (status, success) = batch.terminal_status();
+                                        if success && batch.shows_success_summary {
                                             summaries.push(OriginalDownloadSummaryEvent {
                                                 message: status.message.clone(),
                                                 tone: "info".into(),
                                             });
                                         }
+                                        (status, success)
+                                    };
+                                    if success {
                                         state.batches.remove(batch_idx);
                                     }
                                     bg_events.push(status);
@@ -1267,15 +1326,37 @@ pub struct OutboundDragBridge {
     request: DownloadBatchRequest,
     feedback: Mutex<DragFeedbackState>,
     center: Arc<OriginalDownloadCenter>,
+    delivery_timeout: Duration,
+    delivery_deadline: Mutex<Option<Instant>>,
 }
 
 impl OutboundDragBridge {
     pub fn new(center: Arc<OriginalDownloadCenter>, files: Vec<OriginalDownloadFile>) -> Arc<Self> {
+        Self::new_with_timeout(
+            center,
+            files,
+            charkle_platform_win::drag_out::DEFAULT_HDROP_DROP_TIMEOUT,
+        )
+    }
+
+    pub fn new_with_timeout(
+        center: Arc<OriginalDownloadCenter>,
+        files: Vec<OriginalDownloadFile>,
+        delivery_timeout: Duration,
+    ) -> Arc<Self> {
         Arc::new(Self {
             request: center.start_batch(files, OriginalDownloadSource::Drag, false, true),
             feedback: Mutex::default(),
             center,
+            delivery_timeout,
+            delivery_deadline: Mutex::new(None),
         })
+    }
+
+    fn abort_pending_waits(&self) {
+        for ticket in self.request.tickets.values() {
+            ticket.abort_wait();
+        }
     }
 
     pub fn drag_ended(self: &Arc<Self>, dropped_in_app: bool, accepted_by_target: bool) {
@@ -1288,20 +1369,30 @@ impl OutboundDragBridge {
             st.dropped_in_app = dropped_in_app;
             st.accepted_by_target = accepted_by_target;
         }
+        if dropped_in_app {
+            self.abort_pending_waits();
+        } else {
+            let deadline = Instant::now() + self.delivery_timeout;
+            *self
+                .delivery_deadline
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(deadline);
+        }
         if self.finish_if_ready(false, false) {
             return;
         }
         let bridge = Arc::clone(self);
+        let timeout = self.delivery_timeout;
         tokio::spawn(async move {
-            let deadline = tokio::time::Instant::now()
-                + charkle_platform_win::drag_out::DEFAULT_HDROP_DROP_TIMEOUT;
+            let deadline = tokio::time::Instant::now() + timeout;
             if !accepted_by_target {
-                tokio::time::sleep(DRAG_FEEDBACK_SETTLE_DELAY).await;
+                tokio::time::sleep(DRAG_FEEDBACK_SETTLE_DELAY.min(timeout)).await;
                 if bridge.finish_if_ready(true, false) {
                     return;
                 }
             }
             tokio::time::sleep_until(deadline).await;
+            bridge.abort_pending_waits();
             bridge.finish_if_ready(false, true);
         });
     }
@@ -1393,11 +1484,25 @@ impl OutboundCloudResolver for OutboundDragBridge {
     }
 
     fn wait_item_blocking(&self, asset_id: Uuid) -> OutboundResolveState {
-        self.request
-            .tickets
-            .get(&asset_id)
-            .map(|t| t.wait_blocking())
-            .unwrap_or(OutboundResolveState::Failed("原文件不可用".to_string()))
+        let Some(ticket) = self.request.tickets.get(&asset_id) else {
+            return OutboundResolveState::Failed("原文件不可用".to_string());
+        };
+        let deadline = self
+            .delivery_deadline
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(|| Instant::now() + self.delivery_timeout);
+        let state = ticket.wait_blocking_until(deadline);
+        if matches!(state, OutboundResolveState::Pending)
+            && self
+                .feedback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .dropped_in_app
+        {
+            return OutboundResolveState::Cancelled;
+        }
+        state
     }
 
     fn all_settled(&self) -> bool {
@@ -2335,5 +2440,181 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| !e.is_active && e.message == "已下载 1 项原文件"));
+    }
+
+    #[tokio::test]
+    async fn drag_wait_blocking_respects_deadline_and_releases_leases_on_failure_or_timeout() {
+        let tmp = tempdir().unwrap();
+        let cloud = Arc::new(InMemoryDriveTransport::default());
+        let dev_a = make_engine(&tmp.path().join("a"), cloud.clone());
+        let a1 = dev_a
+            .ingest(
+                vec![CaptureInput::ImageData {
+                    data: tiny_png(9),
+                    suggested_name: "slow-drag.png".to_string(),
+                    source_url: None,
+                }],
+                None,
+                None,
+            )
+            .await
+            .unwrap()[0]
+            .id;
+        dev_a.sync_now().await.unwrap();
+
+        // 1. Slow download exceeds drag deadline: `wait_item_blocking` unblocks promptly,
+        // delivery finishes with TimedOut, batch closes, and cache lease is released!
+        let delay_ms = Arc::new(AtomicU64::new(5_000));
+        let fail_all = Arc::new(AtomicBool::new(false));
+        let transport_b = Arc::new(DelayedDriveTransport {
+            inner: cloud.clone(),
+            delay_ms: Arc::clone(&delay_ms),
+            fail_all: Arc::clone(&fail_all),
+            download_started: Arc::new(Notify::new()),
+        });
+        let dev_b = make_engine(&tmp.path().join("b"), transport_b);
+        dev_b.sync_now().await.unwrap();
+        if let Some(p) = dev_b.cached_original_path(&dev_b.fetch_asset(a1).unwrap().unwrap()) {
+            let _ = std::fs::remove_file(p);
+        }
+
+        let center = OriginalDownloadCenter::new(Arc::clone(&dev_b), Default::default());
+        let asset = dev_b.fetch_asset(a1).unwrap().unwrap();
+        let bridge = OutboundDragBridge::new_with_timeout(
+            Arc::clone(&center),
+            vec![OriginalDownloadFile::from_asset(a1, Some(&asset))],
+            Duration::from_millis(80),
+        );
+        assert!(
+            dev_b.media().cache_leases().asset_ids().contains(&a1),
+            "active drag batch must hold cache lease"
+        );
+
+        let bridge_thread = Arc::clone(&bridge);
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            bridge_thread.begin_delivery(a1);
+            let res = bridge_thread.wait_item_blocking(a1);
+            bridge_thread.end_delivery(a1, OutboundItemOutcome::TimedOut);
+            res
+        });
+
+        bridge.drag_ended(false, true);
+        let wait_res = tokio::task::spawn_blocking(move || waiter.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            matches!(wait_res, OutboundResolveState::Pending),
+            "blocking stream wait must wake on drag deadline instead of hanging forever"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "blocking wait must exit near deadline"
+        );
+
+        // Cancel remaining slow background download and verify failed/cancelled batch releases lease!
+        center.cancel_batch(bridge.request.batch_id);
+        for _ in 0..50 {
+            if dev_b.media().cache_leases().asset_ids().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            dev_b.media().cache_leases().asset_ids().is_empty(),
+            "settled/cancelled drag batch must release cache leases"
+        );
+        // Timed-out drag batch stays visible for optional retry without holding any lease;
+        // dismiss it cleanly before testing the failed-batch lease lifecycle below.
+        let drag_batches = center.batches_snapshot();
+        assert_eq!(drag_batches.len(), 1);
+        assert!(!drag_batches[0].is_active);
+        center.dismiss_batch(bridge.request.batch_id);
+        assert!(center.batches_snapshot().is_empty());
+
+        // 2. Failed batch stays visible for retry in UI but releases cache leases immediately;
+        // clicking retry acquires a fresh lease and releases it again upon completion.
+        delay_ms.store(10, Ordering::SeqCst);
+        fail_all.store(true, Ordering::SeqCst);
+        let req = center.start(
+            vec![OriginalDownloadFile::from_asset(a1, Some(&asset))],
+            OriginalDownloadSource::Drag,
+            true,
+        );
+        assert!(matches!(
+            req.tickets[&a1].wait_async().await,
+            OutboundResolveState::Failed(_)
+        ));
+        assert_eq!(center.batches_snapshot().len(), 1);
+        assert!(
+            dev_b.media().cache_leases().asset_ids().is_empty(),
+            "failed retained batch must NOT hold cache leases"
+        );
+
+        fail_all.store(false, Ordering::SeqCst);
+        let retry_req = center.retry_batch(req.batch_id).expect("retry batch");
+        assert!(matches!(
+            retry_req.tickets[&a1].wait_async().await,
+            OutboundResolveState::Ready(_)
+        ));
+        assert!(
+            dev_b.media().cache_leases().asset_ids().is_empty(),
+            "completed retry batch must release cache lease"
+        );
+    }
+
+    #[test]
+    fn ticket_abort_wait_under_mutex_never_misses_wakeup() {
+        let change_signal = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let on_cancel: Arc<dyn Fn(Uuid, Uuid) + Send + Sync> = Arc::new(|_, _| {});
+
+        // 1. abort_wait invoked BEFORE wait_blocking_until returns immediately.
+        let pre_aborted = Arc::new(OriginalDownloadTicket {
+            asset_id: Uuid::new_v4(),
+            batch_id: Uuid::new_v4(),
+            state: Mutex::new(TicketState {
+                resolve: OutboundResolveState::Pending,
+                wait_aborted: false,
+            }),
+            cancelled: AtomicBool::new(false),
+            condvar: Condvar::new(),
+            async_notify: Notify::new(),
+            batch_change_signal: Arc::clone(&change_signal),
+            on_cancel: Arc::clone(&on_cancel),
+        });
+        pre_aborted.abort_wait();
+        let started = Instant::now();
+        let res = pre_aborted.wait_blocking_until(Instant::now() + Duration::from_secs(30));
+        assert!(matches!(res, OutboundResolveState::Pending));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // 2. Stress concurrent abort_wait vs wait_blocking_until across 64 races: no lost wakeup.
+        for _ in 0..64 {
+            let ticket = Arc::new(OriginalDownloadTicket {
+                asset_id: Uuid::new_v4(),
+                batch_id: Uuid::new_v4(),
+                state: Mutex::new(TicketState {
+                    resolve: OutboundResolveState::Pending,
+                    wait_aborted: false,
+                }),
+                cancelled: AtomicBool::new(false),
+                condvar: Condvar::new(),
+                async_notify: Notify::new(),
+                batch_change_signal: Arc::clone(&change_signal),
+                on_cancel: Arc::clone(&on_cancel),
+            });
+            let waiter_ticket = Arc::clone(&ticket);
+            let started = Instant::now();
+            let handle = std::thread::spawn(move || {
+                waiter_ticket.wait_blocking_until(Instant::now() + Duration::from_secs(30))
+            });
+            ticket.abort_wait();
+            let out = handle.join().unwrap();
+            assert!(matches!(out, OutboundResolveState::Pending));
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "lost condvar wakeup must never stall until the 30s deadline"
+            );
+        }
     }
 }

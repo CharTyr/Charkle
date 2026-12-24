@@ -131,10 +131,18 @@ impl GoogleOAuthToken {
     }
 }
 
+#[derive(Default)]
+struct OAuthFastPathState {
+    generation: u64,
+    token_fingerprint: Option<String>,
+    account_email: Option<String>,
+}
+
 pub struct GoogleOAuthClient {
     vault: Arc<dyn SecretVault>,
     client: Client,
     refresh_lock: Mutex<()>,
+    fast_path_state: std::sync::RwLock<OAuthFastPathState>,
 }
 
 impl GoogleOAuthClient {
@@ -147,7 +155,60 @@ impl GoogleOAuthClient {
             vault,
             client,
             refresh_lock: Mutex::new(()),
+            fast_path_state: std::sync::RwLock::new(OAuthFastPathState::default()),
         }
+    }
+
+    fn token_fingerprint(token: &GoogleOAuthToken) -> String {
+        let (tag, raw) = match token.refresh_token.as_deref().filter(|s| !s.is_empty()) {
+            Some(rt) => ("rt", rt),
+            None => ("at", token.access_token.as_str()),
+        };
+        let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+        format!("{tag}:{}", &digest[..16])
+    }
+
+    fn update_token_fingerprint(&self, token: &GoogleOAuthToken, bump_on_change: bool) {
+        let fp = Self::token_fingerprint(token);
+        let mut guard = self
+            .fast_path_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let changed = guard.token_fingerprint.as_deref() != Some(fp.as_str());
+        if changed {
+            if bump_on_change && guard.token_fingerprint.is_some() {
+                guard.generation = guard.generation.wrapping_add(1);
+            }
+            guard.token_fingerprint = Some(fp);
+            guard.account_email = None;
+        }
+    }
+
+    pub fn record_account_email(&self, email: &str) {
+        let trimmed = email.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .fast_path_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.account_email = Some(trimmed.to_ascii_lowercase());
+    }
+
+    /// Zero-network synchronous identity distinguishing OAuth sessions/accounts for fast-path
+    /// caching without leaking raw credentials.
+    pub fn fast_path_account_key(&self) -> Option<String> {
+        let guard = self
+            .fast_path_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        Some(format!(
+            "g{}:{}:{}",
+            guard.generation,
+            guard.token_fingerprint.as_deref().unwrap_or("unbound"),
+            guard.account_email.as_deref().unwrap_or("")
+        ))
     }
 
     pub fn generate_code_verifier() -> String {
@@ -177,6 +238,13 @@ impl GoogleOAuthClient {
         if let Some(prev) = self.stored_config().await? {
             if prev.client_id != normalized.client_id {
                 let _ = self.vault.delete_secret(TOKEN_VAULT_KEY).await;
+                let mut guard = self
+                    .fast_path_state
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                guard.generation = guard.generation.wrapping_add(1);
+                guard.token_fingerprint = None;
+                guard.account_email = None;
             }
         }
         let json = serde_json::to_string(&normalized)?;
@@ -205,6 +273,7 @@ impl GoogleOAuthClient {
             .set_secret(TOKEN_VAULT_KEY, &json)
             .await
             .map_err(CoreError::InvalidOperation)?;
+        self.update_token_fingerprint(token, true);
         Ok(())
     }
 
@@ -215,7 +284,11 @@ impl GoogleOAuthClient {
             .await
             .map_err(CoreError::InvalidOperation)?;
         match raw {
-            Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+            Some(s) => {
+                let token: GoogleOAuthToken = serde_json::from_str(&s)?;
+                self.update_token_fingerprint(&token, false);
+                Ok(Some(token))
+            }
             None => Ok(None),
         }
     }
@@ -225,6 +298,13 @@ impl GoogleOAuthClient {
             .delete_secret(TOKEN_VAULT_KEY)
             .await
             .map_err(CoreError::InvalidOperation)?;
+        let mut guard = self
+            .fast_path_state
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.generation = guard.generation.wrapping_add(1);
+        guard.token_fingerprint = None;
+        guard.account_email = None;
         Ok(())
     }
 

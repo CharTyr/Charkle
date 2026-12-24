@@ -10,10 +10,13 @@ use std::sync::Mutex;
 use async_trait::async_trait;
 use chrono::{DateTime, TimeZone, Utc};
 use md5::{Digest, Md5};
+use sha2::Sha256;
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::sync::{DriveAccountInfo, DriveChange, DriveChangePage, RemoteDriveFile};
-use crate::sync::transport::{validate_drive_name, DriveTransport, DRIVE_ROOT_ID};
+use crate::sync::transport::{
+    validate_drive_name, DriveTransport, RemoteDeletePrecondition, DRIVE_ROOT_ID,
+};
 
 #[derive(Debug, Clone)]
 struct Entry {
@@ -122,10 +125,15 @@ impl DriveTransport for InMemoryDriveTransport {
         true
     }
 
+    fn fast_path_account_key(&self) -> Option<String> {
+        Some(self.email.clone())
+    }
+
     fn accepts_remote_id(&self, id: &str) -> bool {
         !id.is_empty()
             && !id.starts_with("mounted-")
             && !id.starts_with("icloud-path:")
+            && !id.starts_with("icloud:")
             && !id.contains('/')
             && !id.contains('\\')
             && !id.contains("..")
@@ -327,6 +335,50 @@ impl DriveTransport for InMemoryDriveTransport {
         entry.modified_time = guard.now();
         let _ = guard.save(entry, file_id.to_string());
         Ok(())
+    }
+
+    async fn fetch_file_metadata(
+        &self,
+        file_id: &str,
+        _parent_id: Option<&str>,
+    ) -> CoreResult<Option<RemoteDriveFile>> {
+        let guard = self.lock()?;
+        Ok(guard
+            .entries
+            .get(file_id)
+            .filter(|e| !e.trashed)
+            .map(|e| e.metadata(file_id)))
+    }
+
+    async fn trash_file_if_matches(
+        &self,
+        file_id: &str,
+        precondition: &RemoteDeletePrecondition,
+    ) -> CoreResult<bool> {
+        let mut guard = self.lock()?;
+        let Some(mut entry) = guard.entries.get(file_id).cloned() else {
+            return Ok(true);
+        };
+        if entry.trashed {
+            return Ok(true);
+        }
+        let current = entry.metadata(file_id);
+        if !precondition.metadata_matches(&current) {
+            return Ok(false);
+        }
+        if let Some(ref expected_sha) = precondition.expected_sha256 {
+            let Some(ref data) = entry.data else {
+                return Ok(false);
+            };
+            let actual_sha = hex::encode(Sha256::digest(data));
+            if actual_sha != *expected_sha {
+                return Ok(false);
+            }
+        }
+        entry.trashed = true;
+        entry.modified_time = guard.now();
+        let _ = guard.save(entry, file_id.to_string());
+        Ok(true)
     }
 
     async fn resolve_folder(&self, id: &str) -> CoreResult<RemoteDriveFile> {

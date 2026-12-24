@@ -11,7 +11,7 @@ use chrono::{DateTime, TimeZone, Utc};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -144,6 +144,21 @@ pub struct RemoteLocationUpdate {
     pub clear_hidden: bool,
 }
 
+/// Persisted content identity attached to a deleted remote ID / path tombstone so path-based
+/// backends (e.g. `LocalFolderTransport`, `MountedVolumeTransport`, iCloud, WebDAV) and
+/// concurrent same-ID deletes never erase newly written content at the same remote path or ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeletedRemoteIdentity {
+    pub remote_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md5: Option<String>,
+}
+
 pub struct LibraryDatabase {
     conn: Mutex<Connection>,
 }
@@ -167,9 +182,24 @@ impl LibraryDatabase {
     }
 
     fn init_connection(conn: Connection) -> CoreResult<Self> {
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;",
+        // Disable automatic passive checkpoint on close until the schema version is verified and
+        // we commit opening this library — otherwise closing a rejected read-write connection to a
+        // future-schema WAL database would checkpoint the newer `-wal` frames into the main file.
+        conn.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
         )?;
+        // Apply only non-writing pragmas first so opening a newer-schema or corrupt database
+        // never mutates on-disk header bytes (e.g. switching journal_mode to WAL) before rejection.
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+        let precheck_version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if precheck_version > SCHEMA_VERSION {
+            return Err(CoreError::Database(format!(
+                "Library schema {precheck_version} requires a newer version of Charkle."
+            )));
+        }
+
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let res: CoreResult<()> = (|| {
             let version: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
@@ -214,6 +244,10 @@ impl LibraryDatabase {
         match res {
             Ok(()) => {
                 conn.execute_batch("COMMIT")?;
+                conn.set_db_config(
+                    rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+                    false,
+                )?;
                 Ok(Self {
                     conn: Mutex::new(conn),
                 })
@@ -601,16 +635,37 @@ impl LibraryDatabase {
         ]
     }
 
-    pub(crate) fn unbound_linked_ids(&self) -> CoreResult<Vec<Uuid>> {
+    pub(crate) fn linked_active_assets(&self) -> CoreResult<Vec<AssetRecord>> {
         let conn = self.lock_conn()?;
-        let mut query = conn.prepare("SELECT id FROM assets WHERE trashed = 0 AND drive_id IS NULL AND json_extract(CAST(payload AS TEXT), '$.linkedOriginalPath') IS NOT NULL")?;
-        let ids = query
-            .query_map([], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ids
-            .into_iter()
-            .filter_map(|id| Uuid::parse_str(&id).ok())
-            .collect())
+        let mut query = conn.prepare(
+            "SELECT payload FROM assets WHERE trashed = 0 AND json_extract(CAST(payload AS TEXT), '$.linkedOriginalPath') IS NOT NULL",
+        )?;
+        let rows = query.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let bytes = row?;
+            let asset: AssetRecord = serde_json::from_slice(&bytes)?;
+            if !asset.is_trashed && asset.linked_original_path.is_some() {
+                out.push(asset);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Silently writes back a healed same-volume linked original path to SQLite without
+    /// emitting a cloud sync operation or bumping `updated_at`.
+    pub fn set_linked_original_path_locally(&self, id: Uuid, new_path: &str) -> CoreResult<bool> {
+        self.with_transaction(|conn| {
+            let Some(mut asset) = Self::asset_by_id_conn(conn, id)? else {
+                return Ok(false);
+            };
+            if asset.linked_original_path.as_deref() == Some(new_path) {
+                return Ok(false);
+            }
+            asset.linked_original_path = Some(new_path.to_string());
+            Self::put_asset_conn(conn, &asset)?;
+            Ok(true)
+        })
     }
 
     pub fn library_asset_count(&self) -> CoreResult<usize> {
@@ -2396,7 +2451,9 @@ impl LibraryDatabase {
              WHERE key LIKE 'remote.%'
                 OR key LIKE 'local.delete.%'
                 OR key LIKE 'deleted.drive.%'
+                OR key LIKE 'deleted.identity.%'
                 OR key LIKE 'deleted.folder.%'
+                OR key LIKE 'linked.scope.%'
                 OR key LIKE 'clock.%'
                 OR key LIKE 'projection.%'",
             [],
@@ -3116,6 +3173,21 @@ impl LibraryDatabase {
         self.with_transaction(|conn| {
             let Some(mut current) = Self::asset_by_id_conn(conn, asset_id)? else {
                 Self::set_state_conn(conn, &format!("deleted.drive.{uploaded_id}"), Some(&true))?;
+                if let Some((_, hash, bytes)) = linked_digest {
+                    if !hash.is_empty() {
+                        let identity = DeletedRemoteIdentity {
+                            remote_id: uploaded_id.to_string(),
+                            sha256: Some(hash.to_string()),
+                            bytes: (bytes > 0).then_some(bytes),
+                            md5: None,
+                        };
+                        Self::set_state_conn(
+                            conn,
+                            &format!("deleted.identity.{uploaded_id}"),
+                            Some(&identity),
+                        )?;
+                    }
+                }
                 Self::record_conn(
                     conn,
                     SyncOperationChange::DeleteAsset {
@@ -3582,7 +3654,7 @@ impl LibraryDatabase {
         ids: &[Uuid],
         root_prefix: &str,
         scope: PermanentDeleteScope,
-        mut fingerprint: impl FnMut(&AssetRecord) -> Option<String>,
+        mut fingerprint: impl FnMut(&AssetRecord) -> Option<crate::media::FileDigests>,
     ) -> CoreResult<PermanentDeleteResult> {
         self.with_transaction(|conn| {
             let folders = Self::fetch_folders_conn(conn)?;
@@ -3603,7 +3675,23 @@ impl LibraryDatabase {
                     result.skipped_non_trashed_ids.push(id);
                     continue;
                 }
-                let md5 = fingerprint(&asset);
+                // Only record an MD5 anti-respawn tombstone when the same single-read digest
+                // confirms the on-disk bytes still match `asset.content_hash` (preventing an
+                // externally modified linked source from poisoning `deleted.md5.*`).
+                let md5 = if !asset.content_hash.is_empty() {
+                    fingerprint(&asset).and_then(|digests| {
+                        (digests.sha256 == asset.content_hash && !digests.md5.is_empty())
+                            .then_some(digests.md5)
+                    })
+                } else {
+                    None
+                };
+                let make_remote_identity = |remote_id: &str| DeletedRemoteIdentity {
+                    remote_id: remote_id.to_string(),
+                    sha256: (!asset.content_hash.is_empty()).then(|| asset.content_hash.clone()),
+                    bytes: (asset.file_size_bytes > 0).then_some(asset.file_size_bytes),
+                    md5: md5.clone(),
+                };
                 let mounted = asset
                     .drive_file_id
                     .as_deref()
@@ -3630,11 +3718,23 @@ impl LibraryDatabase {
                             &format!("deleted.drive.{resolved_remote}"),
                             Some(&true),
                         )?;
+                        let resolved_identity = make_remote_identity(&resolved_remote);
+                        Self::set_state_conn(
+                            conn,
+                            &format!("deleted.identity.{resolved_remote}"),
+                            Some(&resolved_identity),
+                        )?;
                         if resolved_remote != *remote {
                             Self::set_state_conn(
                                 conn,
                                 &format!("deleted.drive.{remote}"),
                                 Some(&true),
+                            )?;
+                            let raw_identity = make_remote_identity(remote);
+                            Self::set_state_conn(
+                                conn,
+                                &format!("deleted.identity.{remote}"),
+                                Some(&raw_identity),
                             )?;
                         }
                     }
@@ -3644,6 +3744,12 @@ impl LibraryDatabase {
                             conn,
                             &format!("deleted.drive.{remote}"),
                             Some(&true),
+                        )?;
+                        let remote_identity = make_remote_identity(remote);
+                        Self::set_state_conn(
+                            conn,
+                            &format!("deleted.identity.{remote}"),
+                            Some(&remote_identity),
                         )?;
                     }
                 }
@@ -4262,7 +4368,15 @@ impl LibraryDatabase {
                 let mut clocks: SyncClocks = Self::state_conn(conn, &key)?.unwrap_or_default();
                 if clocks.deleted() {
                     // Even when a delete op arrived before an older create/bind op from another device,
-                    // harvest its driveFileID and contentHash so reconciliation never resurrects a deleted file.
+                    // harvest its driveFileID, contentHash, and fileSizeBytes so reconciliation never
+                    // resurrects a deleted file AND keeps content identity bound to the tombstone.
+                    let deleted_hash =
+                        Self::decode_non_empty_string_field(delta.fields.get("contentHash"));
+                    let deleted_bytes = delta
+                        .fields
+                        .get("fileSizeBytes")
+                        .and_then(|raw| serde_json::from_slice::<i64>(raw).ok())
+                        .filter(|&b| b > 0);
                     if let Some(drive_id) =
                         Self::decode_non_empty_string_field(delta.fields.get("driveFileID"))
                     {
@@ -4271,10 +4385,26 @@ impl LibraryDatabase {
                             &format!("deleted.drive.{drive_id}"),
                             Some(&true),
                         )?;
+                        if deleted_hash.is_some() || deleted_bytes.is_some() {
+                            let identity_key = format!("deleted.identity.{drive_id}");
+                            let existing_ident =
+                                Self::state_conn::<DeletedRemoteIdentity>(conn, &identity_key)?;
+                            if existing_ident
+                                .as_ref()
+                                .and_then(|i| i.sha256.as_ref())
+                                .is_none()
+                            {
+                                let ident = DeletedRemoteIdentity {
+                                    remote_id: drive_id,
+                                    sha256: deleted_hash.clone(),
+                                    bytes: deleted_bytes,
+                                    md5: existing_ident.and_then(|i| i.md5),
+                                };
+                                Self::set_state_conn(conn, &identity_key, Some(&ident))?;
+                            }
+                        }
                     }
-                    if let Some(hash) =
-                        Self::decode_non_empty_string_field(delta.fields.get("contentHash"))
-                    {
+                    if let Some(hash) = deleted_hash {
                         let content_key = format!("deleted.content.{hash}");
                         if Self::state_conn::<DeletedAssetFingerprint>(conn, &content_key)?
                             .is_none()
@@ -4541,25 +4671,42 @@ impl LibraryDatabase {
             }
             SyncOperationChange::DeleteAsset { id, drive_id } => {
                 let existing = Self::asset_by_id_conn(conn, *id)?;
+                let existing_sha = existing
+                    .as_ref()
+                    .map(|a| a.content_hash.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let existing_bytes = existing
+                    .as_ref()
+                    .map(|a| a.file_size_bytes)
+                    .filter(|&b| b > 0);
+                let record_remote_tombstone = |remote_id: &str| -> CoreResult<()> {
+                    if remote_id.is_empty() {
+                        return Ok(());
+                    }
+                    Self::set_state_conn(conn, &format!("deleted.drive.{remote_id}"), Some(&true))?;
+                    if existing_sha.is_some() || existing_bytes.is_some() {
+                        let identity_key = format!("deleted.identity.{remote_id}");
+                        let prior = Self::state_conn::<DeletedRemoteIdentity>(conn, &identity_key)?;
+                        if prior.as_ref().and_then(|i| i.sha256.as_ref()).is_none() {
+                            let ident = DeletedRemoteIdentity {
+                                remote_id: remote_id.to_string(),
+                                sha256: existing_sha.clone(),
+                                bytes: existing_bytes,
+                                md5: prior.and_then(|i| i.md5),
+                            };
+                            Self::set_state_conn(conn, &identity_key, Some(&ident))?;
+                        }
+                    }
+                    Ok(())
+                };
                 if let Some(ref existing_remote) =
                     existing.as_ref().and_then(|a| a.drive_file_id.clone())
                 {
-                    if !existing_remote.is_empty() {
-                        Self::set_state_conn(
-                            conn,
-                            &format!("deleted.drive.{existing_remote}"),
-                            Some(&true),
-                        )?;
-                    }
+                    record_remote_tombstone(existing_remote)?;
                 }
                 if let Some(ref op_drive_id) = drive_id {
-                    if !op_drive_id.is_empty() {
-                        Self::set_state_conn(
-                            conn,
-                            &format!("deleted.drive.{op_drive_id}"),
-                            Some(&true),
-                        )?;
-                    }
+                    record_remote_tombstone(op_drive_id)?;
                 }
                 if let Some(ref ex) = existing {
                     if !ex.content_hash.is_empty() {
@@ -4930,5 +5077,148 @@ fn mounted_relative_folder_path(
     } else {
         parts.reverse();
         parts.join("/")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_newer_schema_rejects_without_mutating_journal_mode_or_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("future.sqlite3");
+
+        {
+            let raw = Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE sentinel (id INTEGER PRIMARY KEY);
+                 INSERT INTO sentinel VALUES (42);
+                 PRAGMA user_version = 999;",
+            )
+            .unwrap();
+            let mode: String = raw
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(mode.to_ascii_lowercase(), "delete");
+        }
+
+        let bytes_before = std::fs::read(&path).unwrap();
+        let wal_path = dir.path().join("future.sqlite3-wal");
+        let shm_path = dir.path().join("future.sqlite3-shm");
+        assert!(!wal_path.exists());
+        assert!(!shm_path.exists());
+
+        let err = LibraryDatabase::open(&path)
+            .err()
+            .expect("must reject newer schema");
+        assert!(
+            err.to_string().contains("requires a newer version"),
+            "unexpected error: {err}"
+        );
+
+        let bytes_after = std::fs::read(&path).unwrap();
+        assert_eq!(
+            bytes_before, bytes_after,
+            "rejected future-schema DB bytes must remain untouched"
+        );
+        assert!(!wal_path.exists(), "must not create -wal sidecar");
+        assert!(!shm_path.exists(), "must not create -shm sidecar");
+
+        let raw = Connection::open(&path).unwrap();
+        let mode_after: String = raw
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode_after.to_ascii_lowercase(), "delete");
+    }
+
+    #[test]
+    fn standalone_wal_main_database_migrates_old_and_opens_current() {
+        let dir = tempfile::tempdir().unwrap();
+        for version in [1, 2] {
+            let source = dir.path().join(format!("source-{version}.sqlite3"));
+            let db = LibraryDatabase::open(&source).unwrap();
+            drop(db);
+            {
+                let conn = Connection::open(&source).unwrap();
+                conn.execute_batch(&format!(
+                    "PRAGMA user_version = {version}; PRAGMA wal_checkpoint(TRUNCATE);"
+                ))
+                .unwrap();
+                let mode: String = conn
+                    .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(mode.to_ascii_lowercase(), "wal");
+            }
+            let copy = dir.path().join(format!("copy-{version}.sqlite3"));
+            std::fs::copy(&source, &copy).unwrap();
+            assert_eq!(&std::fs::read(&copy).unwrap()[18..20], &[2, 2]);
+            for suffix in ["-wal", "-shm"] {
+                assert!(!copy
+                    .with_file_name(format!("copy-{version}.sqlite3{suffix}"))
+                    .exists());
+            }
+            drop(LibraryDatabase::open(&copy).unwrap());
+            let opened = Connection::open(&copy).unwrap();
+            let final_version: i32 = opened
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(final_version, SCHEMA_VERSION);
+        }
+    }
+
+    #[test]
+    fn rejected_future_schema_in_live_wal_preserves_main_and_wal_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.sqlite3");
+        let conn = Connection::open(&source).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE sentinel(id INTEGER);
+             PRAGMA user_version = 2;
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA user_version = 999;
+             INSERT INTO sentinel VALUES (7);",
+        )
+        .unwrap();
+
+        let copy = dir.path().join("copy.sqlite3");
+        std::fs::copy(&source, &copy).unwrap();
+        let side = dir.path().join("copy.sqlite3-wal");
+        std::fs::copy(dir.path().join("source.sqlite3-wal"), &side).unwrap();
+
+        let main_before = std::fs::read(&copy).unwrap();
+        let wal_before = std::fs::read(&side).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(main_before[60..64].try_into().unwrap()),
+            2
+        );
+
+        let err = LibraryDatabase::open(&copy)
+            .err()
+            .expect("must reject live WAL user_version=999")
+            .to_string();
+        assert!(err.contains("999"), "unexpected error: {err}");
+
+        let main_after = std::fs::read(&copy).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(main_after[60..64].try_into().unwrap()),
+            2,
+            "rejected open must not passively checkpoint future WAL into main file"
+        );
+        assert_eq!(
+            main_before, main_after,
+            "main DB file bytes must remain completely untouched"
+        );
+        assert!(
+            side.exists(),
+            "future -wal sidecar must remain intact on disk"
+        );
+        assert_eq!(
+            wal_before,
+            std::fs::read(&side).unwrap(),
+            "future -wal sidecar bytes must remain untouched"
+        );
     }
 }

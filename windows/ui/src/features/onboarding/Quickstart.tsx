@@ -98,7 +98,11 @@ export function EmptyLibraryGuide({ visible, top, collect }: { visible: boolean;
           <Button variant="standard" onClick={() => run(() => getTransport().showShelf())}>悬浮托盘</Button>
           <Button variant="standard" onClick={() => run(() => getTransport().revealBundledBrowserExtension())}>浏览器扩展</Button>
         </div>
-        <p className="text-xs text-[var(--text-secondary)]">空格预览 · Ctrl+J 快速跳转 · 多选生成情绪板</p>
+        <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 text-xs text-[var(--text-secondary)]">
+          <span>空格预览</span>
+          <span>Ctrl+J 快速跳转</span>
+          <span>多选生成情绪板</span>
+        </div>
       </div>
     </m.section>
   )}</AnimatePresence>;

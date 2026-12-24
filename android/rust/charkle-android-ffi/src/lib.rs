@@ -283,10 +283,7 @@ fn validate_export_path_with_ext(
             detail: "Export destination path must be absolute".to_string(),
         });
     }
-    if path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-    {
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(CharkleFfiError::InvalidArgument {
             detail: "Export destination path must not contain parent traversal ('..')".to_string(),
         });
@@ -295,7 +292,13 @@ fn validate_export_path_with_ext(
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(expected_ext));
-    if !ext_ok || path.file_stem().and_then(|s| s.to_str()).unwrap_or("").is_empty() {
+    if !ext_ok
+        || path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .is_empty()
+    {
         return Err(CharkleFfiError::InvalidArgument {
             detail: format!("Export destination must end with a valid .{expected_ext} file name"),
         });
@@ -731,7 +734,9 @@ impl AndroidEngineHandle {
         folder_id: String,
         new_name: String,
     ) -> Result<String, CharkleFfiError> {
-        let folder = self.engine.rename_folder(parse_uuid(&folder_id)?, &new_name)?;
+        let folder = self
+            .engine
+            .rename_folder(parse_uuid(&folder_id)?, &new_name)?;
         Ok(serde_json::to_string(&folder)?)
     }
 
@@ -824,7 +829,11 @@ impl AndroidEngineHandle {
 
     pub fn create_board_json(&self, title: String) -> Result<String, CharkleFfiError> {
         let clean = title.trim();
-        let doc = MoodboardDocument::new(if clean.is_empty() { "未命名情绪板" } else { clean });
+        let doc = MoodboardDocument::new(if clean.is_empty() {
+            "未命名情绪板"
+        } else {
+            clean
+        });
         let saved = self.engine.save_board(&doc)?;
         Ok(serde_json::to_string(&saved)?)
     }
@@ -832,6 +841,17 @@ impl AndroidEngineHandle {
     pub fn save_board_json(&self, document_json: String) -> Result<String, CharkleFfiError> {
         let doc: MoodboardDocument = serde_json::from_str(&document_json)?;
         let saved = self.engine.save_board(&doc)?;
+        Ok(serde_json::to_string(&saved)?)
+    }
+
+    pub fn save_board_edit_json(
+        &self,
+        document_json: String,
+        base_json: String,
+    ) -> Result<String, CharkleFfiError> {
+        let doc: MoodboardDocument = serde_json::from_str(&document_json)?;
+        let base: MoodboardDocument = serde_json::from_str(&base_json)?;
+        let saved = self.engine.save_board_edit(&doc, &base)?;
         Ok(serde_json::to_string(&saved)?)
     }
 
@@ -1152,7 +1172,11 @@ impl AndroidEngineHandle {
         let engine = Arc::clone(&self.engine);
         let moved = self
             .runtime
-            .spawn(async move { engine.migrate_originals_to_readable_layout_if_needed().await })
+            .spawn(async move {
+                engine
+                    .migrate_originals_to_readable_layout_if_needed()
+                    .await
+            })
             .await
             .map_err(|e| CharkleFfiError::Internal {
                 detail: format!("Readable originals migration task failed: {e}"),
@@ -1436,7 +1460,10 @@ impl AndroidEngineHandle {
         Ok(serde_json::to_string(&assets)?)
     }
 
-    pub async fn original_path_or_download(&self, asset_id: String) -> Result<String, CharkleFfiError> {
+    pub async fn original_path_or_download(
+        &self,
+        asset_id: String,
+    ) -> Result<String, CharkleFfiError> {
         let id = parse_uuid(&asset_id)?;
         let engine = Arc::clone(&self.engine);
         let path = self
@@ -1473,10 +1500,7 @@ impl AndroidEngineHandle {
         impl Drop for ConsumerCancellationGuard {
             fn drop(&mut self) {
                 self.tx.send_replace(true);
-                let mut guard = self
-                    .consumers
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut guard = self.consumers.lock().unwrap_or_else(|e| e.into_inner());
                 guard.remove(&self.key);
             }
         }
@@ -1685,7 +1709,10 @@ impl AndroidEngineHandle {
         Ok(())
     }
 
-    pub async fn has_backend_webdav_password(&self, backend_id: String) -> Result<bool, CharkleFfiError> {
+    pub async fn has_backend_webdav_password(
+        &self,
+        backend_id: String,
+    ) -> Result<bool, CharkleFfiError> {
         let id = parse_uuid(&backend_id)?;
         let engine = Arc::clone(&self.engine);
         self.runtime
@@ -1707,10 +1734,8 @@ impl AndroidEngineHandle {
                 detail: "Google OAuth Client ID 不能为空".to_string(),
             });
         }
-        let cfg = GoogleOAuthClientConfig::new(
-            trimmed_id,
-            client_secret.unwrap_or_default().trim(),
-        );
+        let cfg =
+            GoogleOAuthClientConfig::new(trimmed_id, client_secret.unwrap_or_default().trim());
         let summary = summary_from_oauth_config(&cfg);
         let engine = Arc::clone(&self.engine);
         self.runtime
@@ -2116,9 +2141,10 @@ impl AndroidEngineHandle {
             "https://www.googleapis.com/auth/drive.file"
         };
 
-        let mut auth_url = Url::parse(&cfg.auth_uri).map_err(|_| CharkleFfiError::InvalidArgument {
-            detail: "Invalid OAuth auth URI".to_string(),
-        })?;
+        let mut auth_url =
+            Url::parse(&cfg.auth_uri).map_err(|_| CharkleFfiError::InvalidArgument {
+                detail: "Invalid OAuth auth URI".to_string(),
+            })?;
         auth_url
             .query_pairs_mut()
             .append_pair("client_id", &cfg.client_id)
@@ -2160,11 +2186,9 @@ impl AndroidEngineHandle {
         let http = self.http.clone();
         self.runtime
             .spawn(async move {
-                let cfg = engine
-                    .oauth()
-                    .stored_config()
-                    .await?
-                    .ok_or_else(|| CoreError::NotConfigured("缺少 Google OAuth 配置".to_string()))?;
+                let cfg = engine.oauth().stored_config().await?.ok_or_else(|| {
+                    CoreError::NotConfigured("缺少 Google OAuth 配置".to_string())
+                })?;
 
                 let token = exchange_google_oauth_code(
                     &http,
@@ -2266,9 +2290,9 @@ impl AndroidEngineHandle {
         let http = self.http.clone();
         let detail = self
             .runtime
-            .spawn(async move {
-                pinterest_fetch_pin_detail_inner(&http, &cookie_header, &pin).await
-            })
+            .spawn(
+                async move { pinterest_fetch_pin_detail_inner(&http, &cookie_header, &pin).await },
+            )
             .await
             .map_err(|e| CharkleFfiError::Internal {
                 detail: format!("Pinterest pin detail task failed: {e}"),
@@ -2357,7 +2381,10 @@ impl AndroidEngineHandle {
     // Video Streaming Playback, Download, Rich Metadata Refresh & Platform Auth
     // =========================================================================
 
-    pub async fn refresh_rich_asset_json(&self, asset_id: String) -> Result<String, CharkleFfiError> {
+    pub async fn refresh_rich_asset_json(
+        &self,
+        asset_id: String,
+    ) -> Result<String, CharkleFfiError> {
         let id = parse_uuid(&asset_id)?;
         let engine = Arc::clone(&self.engine);
         let refreshed = self
@@ -2469,10 +2496,15 @@ impl AndroidEngineHandle {
                         let raw_url = asset.source_url.as_deref()?;
                         let parsed = Url::parse(raw_url.trim()).ok()?;
                         let vref = VideoPlatformURLParser::parse(&parsed)?;
-                        Some(VideoPlatformResolver::build_fallback_post(&vref, Some(&asset.title)).metadata)
+                        Some(
+                            VideoPlatformResolver::build_fallback_post(&vref, Some(&asset.title))
+                                .metadata,
+                        )
                     })
                     .ok_or_else(|| {
-                        CoreError::InvalidOperation("当前素材不支持原生 DASH 高清下载。".to_string())
+                        CoreError::InvalidOperation(
+                            "当前素材不支持原生 DASH 高清下载。".to_string(),
+                        )
                     })?;
 
                 let auth_platform = VideoAuthPlatform::from_social_platform(&post.platform);
@@ -2490,13 +2522,14 @@ impl AndroidEngineHandle {
                 };
 
                 let staging_dir = engine.media().staging.clone();
-                let (video_path, audio_path) = VideoPlatformResolver::download_dash_tracks_for_external_mux(
-                    &post,
-                    &staging_dir,
-                    preference.as_ref(),
-                    &cookies,
-                )
-                .await?;
+                let (video_path, audio_path) =
+                    VideoPlatformResolver::download_dash_tracks_for_external_mux(
+                        &post,
+                        &staging_dir,
+                        preference.as_ref(),
+                        &cookies,
+                    )
+                    .await?;
                 Ok::<Value, CoreError>(json!({
                     "videoPath": video_path.to_string_lossy(),
                     "audioPath": audio_path.map(|p| p.to_string_lossy().into_owned()),
@@ -2878,7 +2911,8 @@ fn parse_video_auth_platform_android(
         "youtube" => {
             if forbid_google_webview {
                 Err(CharkleFfiError::InvalidArgument {
-                    detail: "Android 端不允许通过嵌入式 WebView 登录 Google / YouTube 账号。".to_string(),
+                    detail: "Android 端不允许通过嵌入式 WebView 登录 Google / YouTube 账号。"
+                        .to_string(),
                 })
             } else {
                 Ok(VideoAuthPlatform::Youtube)
@@ -3003,7 +3037,10 @@ async fn wait_for_cancel_signal(cancel_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn parse_manual_loopback_callback(raw_input: &str, expected_state: &str) -> Result<String, CoreError> {
+fn parse_manual_loopback_callback(
+    raw_input: &str,
+    expected_state: &str,
+) -> Result<String, CoreError> {
     let trimmed = raw_input.trim();
     if trimmed.is_empty() {
         return Err(CoreError::InvalidPayload(
@@ -3020,14 +3057,22 @@ fn parse_manual_loopback_callback(raw_input: &str, expected_state: &str) -> Resu
         })?)
     } else if trimmed.starts_with("/oauth2callback?") || trimmed.starts_with("oauth2callback?") {
         let normalized = trimmed.trim_start_matches('/');
-        Some(Url::parse(&format!("http://127.0.0.1/{normalized}")).map_err(|_| {
-            CoreError::InvalidPayload("回调链接格式无效，请完整复制浏览器地址栏链接。".to_string())
-        })?)
+        Some(
+            Url::parse(&format!("http://127.0.0.1/{normalized}")).map_err(|_| {
+                CoreError::InvalidPayload(
+                    "回调链接格式无效，请完整复制浏览器地址栏链接。".to_string(),
+                )
+            })?,
+        )
     } else if trimmed.contains("code=") || trimmed.contains("error=") {
         let query = trimmed.trim_start_matches('?');
-        Some(Url::parse(&format!("http://127.0.0.1/oauth2callback?{query}")).map_err(|_| {
-            CoreError::InvalidPayload("回调参数格式无效，请完整复制浏览器地址栏链接。".to_string())
-        })?)
+        Some(
+            Url::parse(&format!("http://127.0.0.1/oauth2callback?{query}")).map_err(|_| {
+                CoreError::InvalidPayload(
+                    "回调参数格式无效，请完整复制浏览器地址栏链接。".to_string(),
+                )
+            })?,
+        )
     } else {
         None
     };
@@ -3068,11 +3113,7 @@ fn parse_manual_loopback_callback(raw_input: &str, expected_state: &str) -> Resu
         });
     }
 
-    if trimmed
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control())
-        || trimmed.len() < 8
-    {
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) || trimmed.len() < 8 {
         return Err(CoreError::InvalidPayload(
             "请输入有效的 Google 回调链接（含 code= 参数）或授权码。".to_string(),
         ));
@@ -3196,7 +3237,9 @@ async fn handle_android_loopback_connection(
 
     let Ok(parsed) = Url::parse(&format!("http://127.0.0.1{path_and_query}")) else {
         let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         let _ = stream.flush().await;
         let _ = stream.shutdown().await;
@@ -3217,7 +3260,9 @@ async fn handle_android_loopback_connection(
 
     if state.as_deref() != Some(expected_state) {
         let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         let _ = stream.flush().await;
         let _ = stream.shutdown().await;
@@ -3274,10 +3319,7 @@ fn build_android_loopback_html(success: bool, return_uri: &str) -> String {
             "正在自动返回 Charkle 完成连接。如未自动跳转，请点击下方按钮。",
         )
     } else {
-        (
-            "Google Drive 登录未完成",
-            "请返回 Charkle 检查凭据后重试。",
-        )
+        ("Google Drive 登录未完成", "请返回 Charkle 检查凭据后重试。")
     };
     format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"0;url={return_uri}\"><title>{title} - Charkle</title><style>:root{{color-scheme:light dark}}body{{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#f6f6f5;color:#1b1c20;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:24px;box-sizing:border-box}}@media(prefers-color-scheme:dark){{body{{background:#141517;color:#f3f3f3}}.card{{background:#232428;border-color:rgba(255,255,255,.1)}}p{{color:#b4b8c2}}}}.card{{max-width:360px;width:100%;background:#fff;border:1px solid rgba(0,0,0,.08);border-radius:10px;padding:28px 24px;text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.08)}}h2{{margin:0 0 10px;font-size:18px;font-weight:600}}p{{margin:0 0 20px;font-size:14px;line-height:1.5;color:#5a606c}}.btn{{display:inline-block;background:#2a60e0;color:#fff;text-decoration:none;font-size:14px;font-weight:600;padding:10px 22px;border-radius:6px}}</style></head><body><div class=\"card\"><h2>{title}</h2><p>{body}</p><a class=\"btn\" href=\"{return_uri}\">返回 Charkle</a></div></body></html>"
@@ -3343,7 +3385,11 @@ fn ensure_google_drive_backend_enabled(
                 .backends
                 .iter()
                 .position(|b| is_google_drive_mode(b.mode) && b.is_primary)
-                .or_else(|| cfg.backends.iter().position(|b| is_google_drive_mode(b.mode)))
+                .or_else(|| {
+                    cfg.backends
+                        .iter()
+                        .position(|b| is_google_drive_mode(b.mode))
+                })
             {
                 cfg.backends[target_idx].is_enabled = true;
                 changed = true;
@@ -3425,8 +3471,7 @@ async fn apply_google_account_to_backend_statuses(
             }
         }
     }
-    let clear_top_error =
-        account.is_some() && !statuses.iter().any(|st| st.last_error.is_some());
+    let clear_top_error = account.is_some() && !statuses.iter().any(|st| st.last_error.is_some());
     let _ = engine
         .database()
         .set_state("backendSyncStatuses", Some(&statuses));
@@ -3485,7 +3530,9 @@ async fn clear_signed_in_google_account(engine: &LiveCharkleEngine) {
 
 fn sanitize_header_value(raw: &str) -> String {
     raw.chars()
-        .filter(|&c| c != '\r' && c != '\n' && c != '\0' && (c == ' ' || c == '\t' || (c as u32) >= 0x20))
+        .filter(|&c| {
+            c != '\r' && c != '\n' && c != '\0' && (c == ' ' || c == '\t' || (c as u32) >= 0x20)
+        })
         .collect::<String>()
         .trim()
         .to_string()
@@ -3497,8 +3544,20 @@ fn is_valid_cookie_name(name: &str) -> bool {
             b.is_ascii_alphanumeric()
                 || matches!(
                     b,
-                    b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^'
-                        | b'_' | b'`' | b'|' | b'~'
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
                 )
         })
 }
@@ -3602,7 +3661,10 @@ async fn pinterest_fetch_resource_raw(
         .header("X-Requested-With", "XMLHttpRequest")
         .header("X-Pinterest-AppState", "active")
         .header("X-Pinterest-Source-Url", &normalized_source)
-        .header("Referer", format!("https://www.pinterest.com{normalized_source}"));
+        .header(
+            "Referer",
+            format!("https://www.pinterest.com{normalized_source}"),
+        );
 
     if !clean_cookie.is_empty() {
         req = req.header("Cookie", &clean_cookie);
@@ -3799,7 +3861,10 @@ async fn pinterest_fetch_board_feed_inner(
     options.insert("board_url".to_string(), json!(board_url));
     options.insert("currentFilter".to_string(), json!(-1));
     options.insert("field_set_key".to_string(), json!("react_grid_pin"));
-    options.insert("filter_section_pins".to_string(), json!(filter_section_pins));
+    options.insert(
+        "filter_section_pins".to_string(),
+        json!(filter_section_pins),
+    );
     options.insert("sort".to_string(), json!("default"));
     options.insert("layout".to_string(), json!("default"));
     options.insert("page_size".to_string(), json!(page_size));
@@ -4092,7 +4157,8 @@ async fn pinterest_fetch_pin_detail_inner(
         }
     }
 
-    let similar_page = pinterest_fetch_similar_inner(http, cookie_header, &detailed, None, 28).await?;
+    let similar_page =
+        pinterest_fetch_similar_inner(http, cookie_header, &detailed, None, 28).await?;
     let filtered = similar_page
         .pins
         .into_iter()
@@ -4156,11 +4222,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("Library.sqlite3");
         std::fs::write(&path, [0xab; 4096]).unwrap();
-        let open = || AndroidEngineHandle::open(
-            dir.path().to_string_lossy().into_owned(),
-            Box::new(TestVault::default()),
-            None,
-        );
+        let open = || {
+            AndroidEngineHandle::open(
+                dir.path().to_string_lossy().into_owned(),
+                Box::new(TestVault::default()),
+                None,
+            )
+        };
         assert!(open().is_err());
         assert_eq!(std::fs::read(&path).unwrap(), vec![0xab; 4096]);
         std::fs::remove_file(path).unwrap();
@@ -4174,7 +4242,8 @@ mod tests {
             dir.path().to_string_lossy().into_owned(),
             Box::new(TestVault::default()),
             None,
-        ).unwrap();
+        )
+        .unwrap();
         let mut item = AssetRecord::new("Image", "image.png");
         handle.engine.database().put_asset(&item).unwrap();
         let id = item.id.to_string();
@@ -4186,7 +4255,9 @@ mod tests {
         item.is_trashed = true;
         handle.engine.database().put_asset(&item).unwrap();
         assert_eq!(handle.library_asset_count().unwrap(), 1);
-        let deleted = handle.permanently_delete_assets(vec![id, Uuid::new_v4().to_string()]).unwrap();
+        let deleted = handle
+            .permanently_delete_assets(vec![id, Uuid::new_v4().to_string()])
+            .unwrap();
         assert_eq!(deleted.deleted_count, 1);
         assert_eq!(deleted.not_found_count, 1);
         assert_eq!(deleted.skipped_count, 1);
@@ -4254,25 +4325,26 @@ mod tests {
         let board_json = handle
             .create_board_json("建筑光影情绪板".to_string())
             .expect("create board");
-        let mut board: MoodboardDocument =
-            serde_json::from_str(&board_json).expect("decode board");
-        board.nodes.push(charkle_core::models::moodboard::BoardNode {
-            id: Uuid::new_v4(),
-            kind: charkle_core::models::moodboard::BoardNodeKind::AssetRef {
-                asset_id: first.id,
-                crop: None,
-                weight: 2,
-                autoplay_loop: false,
-            },
-            frame: charkle_core::models::moodboard::BoardRect::new(40.0, 40.0, 260.0, 320.0),
-            z_index: 1,
-            rotation_degrees: 0.0,
-            flip_horizontal: false,
-            flip_vertical: false,
-            is_locked: false,
-            editorial_order: 0,
-            updated_at: Utc::now(),
-        });
+        let mut board: MoodboardDocument = serde_json::from_str(&board_json).expect("decode board");
+        board
+            .nodes
+            .push(charkle_core::models::moodboard::BoardNode {
+                id: Uuid::new_v4(),
+                kind: charkle_core::models::moodboard::BoardNodeKind::AssetRef {
+                    asset_id: first.id,
+                    crop: None,
+                    weight: 2,
+                    autoplay_loop: false,
+                },
+                frame: charkle_core::models::moodboard::BoardRect::new(40.0, 40.0, 260.0, 320.0),
+                z_index: 1,
+                rotation_degrees: 0.0,
+                flip_horizontal: false,
+                flip_vertical: false,
+                is_locked: false,
+                editorial_order: 0,
+                updated_at: Utc::now(),
+            });
         let saved_board_json = handle
             .save_board_json(serde_json::to_string(&board).expect("encode board"))
             .expect("save board");
@@ -4345,6 +4417,157 @@ mod tests {
         assert!(spatial_json.contains("123456789"));
     }
 
+    #[test]
+    fn save_board_edit_json_three_way_merges_concurrent_remote_edits_on_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let handle = AndroidEngineHandle::open(
+            dir.path().to_string_lossy().into_owned(),
+            Box::new(TestVault::default()),
+            None,
+        )
+        .expect("open handle");
+
+        let created_json = handle
+            .create_board_json("初始标题".to_string())
+            .expect("create board");
+        let mut initial: MoodboardDocument =
+            serde_json::from_str(&created_json).expect("decode initial");
+        initial.subtitle = "初始副标题".to_string();
+        let initial_node_id = Uuid::new_v4();
+        initial
+            .nodes
+            .push(charkle_core::models::moodboard::BoardNode {
+                id: initial_node_id,
+                kind: charkle_core::models::moodboard::BoardNodeKind::Note {
+                    title: Some("初始便签".to_string()),
+                    text: "seed".to_string(),
+                    style: charkle_core::models::moodboard::NoteStyle::Warm,
+                    font_size: 14.0,
+                },
+                frame: charkle_core::models::moodboard::BoardRect::new(10.0, 10.0, 200.0, 120.0),
+                z_index: 1,
+                rotation_degrees: 0.0,
+                flip_horizontal: false,
+                flip_vertical: false,
+                is_locked: false,
+                editorial_order: 0,
+                updated_at: Utc::now(),
+            });
+        let base_json = handle
+            .save_board_json(serde_json::to_string(&initial).expect("encode initial"))
+            .expect("save initial");
+        let base: MoodboardDocument = serde_json::from_str(&base_json).expect("decode base");
+
+        // Local Android draft modifies subtitle + adds a local node (leaves title unchanged),
+        // simulating a failed initial write held for retry.
+        let mut local_draft = base.clone();
+        local_draft.subtitle = "本机重试副标题".to_string();
+        let local_node_id = Uuid::new_v4();
+        local_draft
+            .nodes
+            .push(charkle_core::models::moodboard::BoardNode {
+                id: local_node_id,
+                kind: charkle_core::models::moodboard::BoardNodeKind::Note {
+                    title: Some("本机便签".to_string()),
+                    text: "local".to_string(),
+                    style: charkle_core::models::moodboard::NoteStyle::Sage,
+                    font_size: 14.0,
+                },
+                frame: charkle_core::models::moodboard::BoardRect::new(260.0, 10.0, 200.0, 120.0),
+                z_index: 2,
+                rotation_degrees: 0.0,
+                flip_horizontal: false,
+                flip_vertical: false,
+                is_locked: false,
+                editorial_order: 1,
+                updated_at: Utc::now(),
+            });
+
+        // Concurrent remote sync updates title + adds a remote node before Android retry fires.
+        let mut remote_update = base.clone();
+        remote_update.title = "另一端已同步标题".to_string();
+        let remote_node_id = Uuid::new_v4();
+        remote_update
+            .nodes
+            .push(charkle_core::models::moodboard::BoardNode {
+                id: remote_node_id,
+                kind: charkle_core::models::moodboard::BoardNodeKind::Note {
+                    title: Some("远端便签".to_string()),
+                    text: "remote".to_string(),
+                    style: charkle_core::models::moodboard::NoteStyle::Slate,
+                    font_size: 14.0,
+                },
+                frame: charkle_core::models::moodboard::BoardRect::new(520.0, 10.0, 200.0, 120.0),
+                z_index: 3,
+                rotation_degrees: 0.0,
+                flip_horizontal: false,
+                flip_vertical: false,
+                is_locked: false,
+                editorial_order: 2,
+                updated_at: Utc::now(),
+            });
+        let _ = handle
+            .save_board_edit_json(
+                serde_json::to_string(&remote_update).expect("encode remote"),
+                base_json.clone(),
+            )
+            .expect("apply remote concurrent edit");
+
+        // Retry saving the local draft using its original baseline: must preserve remote title +
+        // remote node while applying local subtitle + local node!
+        let merged_json = handle
+            .save_board_edit_json(
+                serde_json::to_string(&local_draft).expect("encode local draft"),
+                base_json,
+            )
+            .expect("retry save board edit");
+        let merged: MoodboardDocument = serde_json::from_str(&merged_json).expect("decode merged");
+        assert_eq!(merged.title, "另一端已同步标题");
+        assert_eq!(merged.subtitle, "本机重试副标题");
+        let merged_node_ids: HashSet<Uuid> = merged.nodes.iter().map(|n| n.id).collect();
+        assert!(merged_node_ids.contains(&initial_node_id));
+        assert!(merged_node_ids.contains(&remote_node_id));
+        assert!(merged_node_ids.contains(&local_node_id));
+
+        // Follow-up edit derived from `local_draft` (in-flight edit scenario) using `local_draft`
+        // as baseline must NOT revert the remote title or delete the remote node.
+        let mut follow_up = local_draft.clone();
+        follow_up.subtitle = "第二轮本机副标题".to_string();
+        let merged_second_json = handle
+            .save_board_edit_json(
+                serde_json::to_string(&follow_up).expect("encode follow_up"),
+                serde_json::to_string(&local_draft).expect("encode local_draft base"),
+            )
+            .expect("follow-up baseline edit");
+        let merged_second: MoodboardDocument =
+            serde_json::from_str(&merged_second_json).expect("decode merged_second");
+        assert_eq!(merged_second.title, "另一端已同步标题");
+        assert_eq!(merged_second.subtitle, "第二轮本机副标题");
+        assert_eq!(merged_second.nodes.len(), 3);
+
+        // Baseline ID mismatch must be rejected cleanly.
+        let mut wrong_base = base;
+        wrong_base.id = Uuid::new_v4();
+        assert!(handle
+            .save_board_edit_json(
+                serde_json::to_string(&follow_up).expect("encode follow_up"),
+                serde_json::to_string(&wrong_base).expect("encode wrong_base"),
+            )
+            .is_err());
+
+        // Persisted DB state matches merged_second.
+        let reloaded: MoodboardDocument = serde_json::from_str(
+            &handle
+                .fetch_board_json(merged_second.id.to_string())
+                .expect("fetch board")
+                .expect("board exists"),
+        )
+        .expect("decode reloaded");
+        assert_eq!(reloaded.title, "另一端已同步标题");
+        assert_eq!(reloaded.subtitle, "第二轮本机副标题");
+        assert_eq!(reloaded.nodes.len(), 3);
+    }
+
     #[tokio::test]
     async fn smart_folder_assets_filtering_and_security_guards() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4381,7 +4604,10 @@ mod tests {
             },
         );
         let sf_id = sf.id;
-        handle.engine.save_smart_folder(sf).expect("save smart folder");
+        handle
+            .engine
+            .save_smart_folder(sf)
+            .expect("save smart folder");
 
         let matched_json = handle
             .fetch_smart_folder_assets_json(sf_id.to_string().to_lowercase(), "{}".to_string())
@@ -4437,7 +4663,11 @@ mod tests {
             .await
             .is_err());
         assert!(handle
-            .complete_google_pkce_auth("".to_string(), "v".to_string(), "charkle-android://oauth/callback".to_string())
+            .complete_google_pkce_auth(
+                "".to_string(),
+                "v".to_string(),
+                "charkle-android://oauth/callback".to_string()
+            )
             .await
             .is_err());
     }
@@ -4455,7 +4685,10 @@ mod tests {
         .expect("open handle");
 
         // Starting loopback without credentials must fail with a clear configuration message
-        assert!(handle.start_google_loopback_auth(true, false).await.is_err());
+        assert!(handle
+            .start_google_loopback_auth(true, false)
+            .await
+            .is_err());
         assert!(handle
             .google_oauth_client_summary()
             .await
@@ -4524,7 +4757,9 @@ mod tests {
         let session_id = started.session_id.clone();
         let handle_for_await = Arc::clone(&handle);
         let await_task = tokio::spawn(async move {
-            handle_for_await.await_google_loopback_auth(session_id).await
+            handle_for_await
+                .await_google_loopback_auth(session_id)
+                .await
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
         handle
@@ -4600,7 +4835,9 @@ mod tests {
             "held preconnect socket must not stall real OAuth callback"
         );
         assert!(ok_text.starts_with("HTTP/1.1 302 Found"));
-        assert!(ok_text.contains(&format!("Location: {ANDROID_LOOPBACK_RETURN_URI}?status=ok")));
+        assert!(ok_text.contains(&format!(
+            "Location: {ANDROID_LOOPBACK_RETURN_URI}?status=ok"
+        )));
         assert!(ok_text.contains(ANDROID_LOOPBACK_RETURN_URI));
 
         let (code, state) = cb_rx.await.expect("recv callback").expect("callback ok");
@@ -4699,7 +4936,10 @@ mod tests {
         handle
             .engine
             .sync_engine()
-            .update_signed_in_account(Some(fake_account.clone()), DriveTransportMode::DirectApiWithGDirect)
+            .update_signed_in_account(
+                Some(fake_account.clone()),
+                DriveTransportMode::DirectApiWithGDirect,
+            )
             .await;
         apply_google_account_to_backend_statuses(&handle.engine, &cfg, Some(fake_account)).await;
         let before_out = handle.engine.sync_status().await;
@@ -4737,8 +4977,14 @@ mod tests {
         let stale_snapshot = handle.sync_config_json().unwrap();
         let materialized = ensure_google_drive_backend_enabled(&handle.engine).unwrap();
         assert_eq!(materialized.backends.len(), 1);
-        assert_eq!(materialized.backends[0].id, SyncBackendProfile::LEGACY_PRIMARY_ID);
-        assert_eq!(materialized.backends[0].mode, DriveTransportMode::DirectApiWithGDirect);
+        assert_eq!(
+            materialized.backends[0].id,
+            SyncBackendProfile::LEGACY_PRIMARY_ID
+        );
+        assert_eq!(
+            materialized.backends[0].mode,
+            DriveTransportMode::DirectApiWithGDirect
+        );
         assert!(materialized.backends[0].is_enabled);
         assert!(materialized.backends[0].is_primary);
 
@@ -4777,7 +5023,10 @@ mod tests {
         let from_local = ensure_google_drive_backend_enabled(&handle.engine).unwrap();
         assert_eq!(from_local.mode, DriveTransportMode::DirectApiWithGDirect);
         assert_eq!(from_local.backends.len(), 1);
-        assert_eq!(from_local.backends[0].id, SyncBackendProfile::LEGACY_PRIMARY_ID);
+        assert_eq!(
+            from_local.backends[0].id,
+            SyncBackendProfile::LEGACY_PRIMARY_ID
+        );
         assert!(from_local.backends[0].is_enabled);
 
         // 3) Disabled Google Drive backend is re-enabled upon sign-in
@@ -4812,7 +5061,10 @@ mod tests {
             .expect("save webdav only");
         let dual = ensure_google_drive_backend_enabled(&handle.engine).unwrap();
         assert_eq!(dual.backends.len(), 2);
-        assert!(dual.backends.iter().any(|b| b.id == webdav_id && b.is_primary && b.is_enabled));
+        assert!(dual
+            .backends
+            .iter()
+            .any(|b| b.id == webdav_id && b.is_primary && b.is_enabled));
         assert!(dual.backends.iter().any(|b| {
             b.mode == DriveTransportMode::DirectApiWithGDirect && b.is_enabled && !b.is_primary
         }));
@@ -4823,7 +5075,12 @@ mod tests {
             refresh_token: Some("1//test-refresh".to_string()),
             expires_at: Utc::now() + ChronoDuration::hours(1),
         };
-        handle.engine.oauth().save_token(&token).await.expect("save token");
+        handle
+            .engine
+            .oauth()
+            .save_token(&token)
+            .await
+            .expect("save token");
         let fake_acc = DriveAccountInfo {
             email: "sync-user@example.com".to_string(),
             display_name: Some("Sync User".to_string()),
@@ -4925,7 +5182,8 @@ mod tests {
                 author_handle: "UC0123456789012345678901".to_string(),
                 author_avatar_url: None,
                 published_at_text: Some("2026-10-01".to_string()),
-                body_text: "Official music video description.\n00:00 Intro\n01:02 Chorus".to_string(),
+                body_text: "Official music video description.\n00:00 Intro\n01:02 Chorus"
+                    .to_string(),
                 quoted_author: None,
                 quoted_text: None,
                 article_title: Some("Sample Vocaloid MV".to_string()),
@@ -4982,7 +5240,11 @@ mod tests {
             )
             .expect("upsert clip");
         let with_clip: AssetRecord = serde_json::from_str(&with_clip_json).unwrap();
-        let clips = &with_clip.rich_metadata.as_ref().unwrap().video_clip_annotations;
+        let clips = &with_clip
+            .rich_metadata
+            .as_ref()
+            .unwrap()
+            .video_clip_annotations;
         assert_eq!(clips.len(), 1);
         assert!(clips[0].has_thumbnail);
         let clip_thumb = handle
@@ -5068,11 +5330,7 @@ mod tests {
         .unwrap();
 
         let v1_assets_json = handle
-            .ingest_local_files_json(
-                vec![v1_path.to_string_lossy().into_owned()],
-                None,
-                None,
-            )
+            .ingest_local_files_json(vec![v1_path.to_string_lossy().into_owned()], None, None)
             .await
             .expect("ingest v1");
         let v1_assets: Vec<AssetRecord> = serde_json::from_str(&v1_assets_json).unwrap();
@@ -5095,11 +5353,7 @@ mod tests {
 
         // Ingest v2 and verify smart version candidate detection
         let v2_assets_json = handle
-            .ingest_local_files_json(
-                vec![v2_path.to_string_lossy().into_owned()],
-                None,
-                None,
-            )
+            .ingest_local_files_json(vec![v2_path.to_string_lossy().into_owned()], None, None)
             .await
             .expect("ingest v2");
         let v2_assets: Vec<AssetRecord> = serde_json::from_str(&v2_assets_json).unwrap();
@@ -5110,7 +5364,10 @@ mod tests {
             .detect_version_stack_candidate_json(None, None, None, Some(v2_id.clone()))
             .await
             .expect("detect version candidate");
-        assert!(cand_json.is_some(), "matching v1/v2 stem should detect version stack candidate");
+        assert!(
+            cand_json.is_some(),
+            "matching v1/v2 stem should detect version stack candidate"
+        );
 
         // 2) Join v2 into v1 stack, verify primary resolution & compare versions
         let join_mutation = json!({
@@ -5156,7 +5413,8 @@ mod tests {
             .await
             .expect("synthesize v3");
         let synth_val: Value = serde_json::from_str(&synth_json).unwrap();
-        let created_v3: AssetRecord = serde_json::from_value(synth_val["createdAsset"].clone()).unwrap();
+        let created_v3: AssetRecord =
+            serde_json::from_value(synth_val["createdAsset"].clone()).unwrap();
         let v3_meta = created_v3
             .rich_metadata
             .as_ref()
@@ -5165,7 +5423,12 @@ mod tests {
         assert_eq!(v3_meta.version_number, 3);
         assert!(v3_meta.is_pinned_primary);
         assert!(
-            v3_meta.change_note.as_deref().map(str::trim).unwrap_or("").is_empty(),
+            v3_meta
+                .change_note
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty(),
             "optional blank merge note must remain empty"
         );
 
@@ -5184,7 +5447,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_export_ffi_deduplicates_primaries_leases_cache_and_strictly_resolves_originals() {
+    async fn batch_export_ffi_deduplicates_primaries_leases_cache_and_strictly_resolves_originals()
+    {
         let tmp = tempfile::tempdir().expect("tempdir");
         let handle = AndroidEngineHandle::open(
             tmp.path().to_string_lossy().into_owned(),
@@ -5245,7 +5509,10 @@ mod tests {
             .deduplicate_export_asset_ids(selection.clone(), false)
             .expect("dedup primaries");
         assert_eq!(deduped.len(), 39);
-        assert_eq!(deduped[0], v1_id, "v2 should map to pinned primary v1 in first-seen position");
+        assert_eq!(
+            deduped[0], v1_id,
+            "v2 should map to pinned primary v1 in first-seen position"
+        );
 
         let exact = handle
             .deduplicate_export_asset_ids(selection, true)

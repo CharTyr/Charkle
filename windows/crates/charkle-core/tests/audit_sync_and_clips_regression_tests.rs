@@ -789,13 +789,13 @@ async fn c2_bookmark_video_attach_and_release_sync_in_place_preserving_web_bookm
         "no duplicate asset may be spawned on Device B"
     );
 
-    // Device A releases video back to stub -> replaces remote MP4 in-place with `.md` stub!
+    // Device A releases video back to stub -> replaces remote MP4 cleanly with `.md` stub!
     let (released, _) = dev_a
         .release_bookmark_local_video(bookmark.id, false)
         .unwrap();
     assert_eq!(
         released.drive_file_id.as_deref(),
-        Some(remote_id_before.as_str())
+        Some(inbox_after_attach[0].id.as_str())
     );
     sync_a
         .sync(cloud.as_ref(), &drive_cfg, false)

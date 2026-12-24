@@ -654,6 +654,7 @@ impl LiveCharkleEngine {
         let Some(file) = self.media.cached_original(&previous) else {
             return Ok(None);
         };
+        self.sync_healed_linked_original_path(&previous, &file);
         let file_state = OriginalFileState::read(&file)?;
         let candidate_verified = VerifiedOriginal {
             path: file.clone(),
@@ -2769,7 +2770,7 @@ impl LiveCharkleEngine {
                 .permanently_delete_assets_locally(ids, &root_prefix, scope, |asset| {
                     names.insert(asset.id, asset.file_name.clone());
                     let path = self.media.cached_original(asset)?;
-                    MediaPipeline::digests(&path).ok().map(|d| d.md5)
+                    MediaPipeline::digests(&path).ok()
                 })?;
         if !result.deleted_ids.is_empty() {
             let deleted = result.deleted_ids.iter().copied().collect();
@@ -4679,8 +4680,45 @@ impl LiveCharkleEngine {
         self.media.clip_thumbnail_url(asset_id, clip_id)
     }
 
+    fn sync_healed_linked_original_path(&self, asset: &AssetRecord, resolved: &Path) {
+        if asset.linked_original_path.is_none() || self.media.stored_original(asset).is_some() {
+            return;
+        }
+        let clean = MediaPipeline::strip_windows_verbatim_prefix(resolved);
+        let clean_str = clean.to_string_lossy();
+        if asset.linked_original_path.as_deref() != Some(clean_str.as_ref()) {
+            let _ = self
+                .db
+                .set_linked_original_path_locally(asset.id, clean_str.as_ref());
+        }
+    }
+
     pub fn cached_original_path(&self, asset: &AssetRecord) -> Option<PathBuf> {
-        self.media.cached_original(asset)
+        let resolved = self.media.cached_original(asset)?;
+        self.sync_healed_linked_original_path(asset, &resolved);
+        Some(resolved)
+    }
+
+    /// Checks whether a linked asset's external source is currently reachable and readable,
+    /// silently writing back any same-volume relocation healing to SQLite.
+    pub fn linked_original_available(&self, asset_id: Uuid) -> CoreResult<bool> {
+        let Some(asset) = self.db.asset(asset_id)? else {
+            return Ok(false);
+        };
+        let Some(path) = self.media.linked_original(&asset) else {
+            return Ok(false);
+        };
+        let readable = std::fs::File::open(&path).is_ok();
+        if readable {
+            let clean = MediaPipeline::strip_windows_verbatim_prefix(&path);
+            let clean_str = clean.to_string_lossy();
+            if asset.linked_original_path.as_deref() != Some(clean_str.as_ref()) {
+                let _ = self
+                    .db
+                    .set_linked_original_path_locally(asset.id, clean_str.as_ref());
+            }
+        }
+        Ok(readable)
     }
 
     /// Refreshes the in-memory active playback lease for `asset_id` so automatic LRU cache
@@ -4877,8 +4915,22 @@ impl LiveCharkleEngine {
     fn try_cached_original_fast_path(&self, asset_id: Uuid) -> CoreResult<Option<PathBuf>> {
         if let Some(mut asset) = self.db.asset(asset_id)? {
             if let Some(path) = self.media.cached_original(&asset) {
+                let mut dirty = false;
+                if asset.linked_original_path.is_some()
+                    && self.media.stored_original(&asset).is_none()
+                {
+                    let clean = MediaPipeline::strip_windows_verbatim_prefix(&path);
+                    let clean_str = clean.to_string_lossy().into_owned();
+                    if asset.linked_original_path.as_deref() != Some(clean_str.as_str()) {
+                        asset.linked_original_path = Some(clean_str);
+                        dirty = true;
+                    }
+                }
                 if !asset.is_local_original_cached {
                     asset.is_local_original_cached = true;
+                    dirty = true;
+                }
+                if dirty {
                     self.db.put_asset(&asset)?;
                 }
                 self.touch_active_original(asset_id);
@@ -4994,6 +5046,13 @@ impl LiveCharkleEngine {
         if let Some(path) = self.try_cached_original_fast_path(asset_id)? {
             return Ok(path);
         }
+        if let Some(asset) = self.db.asset(asset_id)? {
+            if asset.linked_original_path.is_some() && !self.has_remote_original_binding(&asset) {
+                return Err(CoreError::NotFound(
+                    "连接的原文件不可用，请确认原存放目录或外置磁盘已就绪。".to_string(),
+                ));
+            }
+        }
 
         let consumer_id = Uuid::new_v4();
         let transfer = loop {
@@ -5094,6 +5153,7 @@ impl LiveCharkleEngine {
                         let outcome: CoreResult<PathBuf> =
                             crate::sync::with_original_download_progress(hub_reporter, async {
                                 let mut last_err: Option<CoreError> = None;
+                                let mut attempted_remote_download = false;
                                 for profile in ordered {
                                     let allow_local = profile.mode == DriveTransportMode::LocalOnly
                                         && !profile.local_library_path.trim().is_empty();
@@ -5125,6 +5185,19 @@ impl LiveCharkleEngine {
                                     .await
                                     {
                                         Ok(transport) => {
+                                            if remote_override
+                                                .as_deref()
+                                                .is_some_and(|id| transport.accepts_remote_id(id))
+                                                || db.asset(asset_id).ok().flatten().is_some_and(
+                                                    |a| {
+                                                        a.drive_file_id.as_deref().is_some_and(
+                                                            |id| transport.accepts_remote_id(id),
+                                                        )
+                                                    },
+                                                )
+                                            {
+                                                attempted_remote_download = true;
+                                            }
                                             match sync
                                                 .download_original_with_override(
                                                     asset_id,
@@ -5202,8 +5275,22 @@ impl LiveCharkleEngine {
                                         Err(err) => last_err = Some(err),
                                     }
                                 }
-                                let err = last_err
-                                    .unwrap_or_else(|| CoreError::NotFound(asset_id_str.clone()));
+                                let is_unbacked_linked = !attempted_remote_download
+                                    && db
+                                        .asset(asset_id)
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|a| a.linked_original_path.is_some());
+                                let err = if is_unbacked_linked {
+                                    CoreError::NotFound(
+                                        "连接的原文件不可用，请确认原存放目录或外置磁盘已就绪。"
+                                            .to_string(),
+                                    )
+                                } else {
+                                    last_err.unwrap_or_else(|| {
+                                        CoreError::NotFound(asset_id_str.clone())
+                                    })
+                                };
                                 tracing::error!(
                                     target: "OriginalDownload",
                                     asset_id = %asset_id_str,
@@ -5574,6 +5661,7 @@ impl LiveCharkleEngine {
         config.auto_sync_interval_seconds = config.auto_sync_interval_seconds.max(0);
         let previous_mode = self.sync_config().mode;
         self.db.set_state("driveConfig", Some(&config))?;
+        self.sync.clear_fast_path_sessions();
 
         // Prevent a stale account from another backend (such as LocalFolderTransport's
         // local directory path) from leaking across mode switches.

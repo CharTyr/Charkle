@@ -370,12 +370,13 @@ fun MoodboardStudioScreen(
     LifecycleEventEffect(Lifecycle.Event.ON_START) { coordinator.onAppForegrounded() }
 
     fun persistDocument(updated: MoodboardDocumentDto, immediate: Boolean = false) {
+        val previous = document
         document = updated
-        coordinator.markEdited(updated, immediate)
+        coordinator.markEdited(updated, immediate, base = previous)
     }
 
     suspend fun saveLatestForExport(fallback: MoodboardDocumentDto): MoodboardDocumentDto? =
-        if (coordinator.flushNow()) document ?: fallback else null
+        if (coordinator.flushNow()) coordinator.uiState.value.committedDocument ?: document ?: fallback else null
 
     if (saveState.confirmLeave) {
         AlertDialog(
@@ -413,10 +414,14 @@ fun MoodboardStudioScreen(
 
     LaunchedEffect(boardId) {
         loadFailed = false
-        val loaded = coordinator.latestDraft ?: store.loadMoodboard(boardId)
+        val draft = coordinator.latestDraft
+        val loaded = draft ?: store.loadMoodboard(boardId)
         if (loaded == null) {
             loadFailed = true
             return@LaunchedEffect
+        }
+        if (draft == null) {
+            coordinator.setBaseline(loaded)
         }
         document = loaded
         val map = buildMap<String, AssetDto> {
@@ -430,6 +435,26 @@ fun MoodboardStudioScreen(
             }
         }
         assetsById = map
+    }
+
+    LaunchedEffect(saveState.committedRevision) {
+        val committed = saveState.committedDocument ?: return@LaunchedEffect
+        if (coordinator.latestDraft == null && committed.id.equals(boardId, ignoreCase = true)) {
+            document = committed
+            val missingIds = committed.nodes
+                .mapNotNull { it.referencedAssetId }
+                .filterNot { assetsById.containsKey(it.uppercase()) }
+            if (missingIds.isNotEmpty()) {
+                val additions = buildMap<String, AssetDto> {
+                    for (aid in missingIds) {
+                        store.repository.fetchAsset(aid)?.let { put(aid.uppercase(), it) }
+                    }
+                }
+                if (additions.isNotEmpty()) {
+                    assetsById = assetsById + additions
+                }
+            }
+        }
     }
 
     // Load all non-trashed library assets when asset picker opens (independent of current gallery filter)

@@ -21,7 +21,7 @@ pub mod web_snapshot;
 
 use std::backtrace::Backtrace;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicU8, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
@@ -57,13 +57,19 @@ use crate::desktop::{
 };
 use crate::web_snapshot::TauriWebViewSnapshotter;
 
-fn resolve_data_dir(app: &tauri::App) -> PathBuf {
-    app.path().app_data_dir().unwrap_or_else(|_| {
-        std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Charkle")
-    })
+fn resolve_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, Box<startup::StartupFailure>> {
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|err| startup::failure(Path::new(""), "dataDir", err))?;
+    if dir.as_os_str().is_empty() {
+        return Err(startup::failure(
+            Path::new(""),
+            "dataDir",
+            "无法解析正式素材库数据目录",
+        ));
+    }
+    Ok(dir)
 }
 
 fn crash_log_path() -> PathBuf {
@@ -221,8 +227,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
-            let data_dir = resolve_data_dir(app);
-            let startup = startup::StartupState::new(data_dir);
+            let startup = startup::StartupState::new();
             startup.open(app.handle());
             app.manage(startup);
             if let Some(main_win) = app.get_webview_window("main") {

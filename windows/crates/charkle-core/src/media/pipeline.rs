@@ -1,7 +1,7 @@
 //! Local originals, metadata, thumbnails and cache management.
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -768,10 +768,37 @@ impl MediaPipeline {
             .join(format!("{}.json", format_swift_uuid(&id)))
     }
 
+    /// Strips the Windows verbatim (`\\?\` / `\\?\UNC\`) path prefix returned by
+    /// `fs::canonicalize` or `GetFinalPathNameByHandleW`.
+    pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+        let raw = path.to_string_lossy();
+        if let Some(rest) = raw
+            .strip_prefix(r"\\?\UNC\")
+            .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+        {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+        path.to_path_buf()
+    }
+
+    pub(crate) fn is_trash_path(path: &Path) -> bool {
+        path.components().any(|c| {
+            let s = c.as_os_str();
+            s.eq_ignore_ascii_case("$Recycle.Bin")
+                || s.eq_ignore_ascii_case("RECYCLER")
+                || s.eq_ignore_ascii_case(".Trash")
+                || s.eq_ignore_ascii_case(".Trashes")
+        })
+    }
+
     fn save_linked_original(&self, id: Uuid, path: &Path) -> CoreResult<()> {
+        let clean = Self::strip_windows_verbatim_prefix(path);
         let descriptor = LinkedOriginalDescriptor {
-            path: path.to_owned(),
-            identity: self.link_resolver.as_ref().and_then(|r| r.identity(path)),
+            path: clean.clone(),
+            identity: self.link_resolver.as_ref().and_then(|r| r.identity(&clean)),
         };
         let bytes = serde_json::to_vec(&descriptor).map_err(|e| CoreError::Media(e.to_string()))?;
         write_atomic(&self.descriptor_path(id), &bytes)
@@ -779,37 +806,34 @@ impl MediaPipeline {
 
     /// Resolve the external source independently of any downloaded library copy.
     pub fn linked_original(&self, asset: &AssetRecord) -> Option<PathBuf> {
-        let path = PathBuf::from(asset.linked_original_path.as_deref()?);
-        let valid = |p: &Path| {
-            p.is_absolute()
-                && !p
-                    .components()
-                    .any(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
-                && p.is_file()
-        };
+        let path =
+            Self::strip_windows_verbatim_prefix(Path::new(asset.linked_original_path.as_deref()?));
+        let valid = |p: &Path| p.is_absolute() && !Self::is_trash_path(p) && p.is_file();
         let descriptor = fs::read(self.descriptor_path(asset.id))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<LinkedOriginalDescriptor>(&bytes).ok());
         let Some(d) = descriptor else {
             return valid(&path).then_some(path);
         };
+        let d_path = Self::strip_windows_verbatim_prefix(&d.path);
         let Some((r, id)) = self.link_resolver.as_ref().zip(d.identity.as_deref()) else {
-            return valid(&d.path).then_some(d.path);
+            return valid(&d_path).then_some(d_path);
         };
-        if valid(&d.path) && r.identity(&d.path).as_deref() == Some(id) {
-            return Some(d.path);
+        if valid(&d_path) && r.identity(&d_path).as_deref() == Some(id) {
+            return Some(d_path);
         }
         if let Some(new) = r.resolve(id) {
-            if !valid(&new) || r.identity(&new).as_deref() != Some(id) {
+            let clean_new = Self::strip_windows_verbatim_prefix(&new);
+            if !valid(&clean_new) || r.identity(&clean_new).as_deref() != Some(id) {
                 return None;
             }
-            let _ = self.save_linked_original(asset.id, &new);
-            return Some(new);
+            let _ = self.save_linked_original(asset.id, &clean_new);
+            return Some(clean_new);
         }
         // A save-by-replacement can allocate a new file ID at the original path.
-        if valid(&d.path) {
-            let _ = self.save_linked_original(asset.id, &d.path);
-            return Some(d.path);
+        if valid(&d_path) {
+            let _ = self.save_linked_original(asset.id, &d_path);
+            return Some(d_path);
         }
         None
     }
@@ -1068,6 +1092,27 @@ impl MediaPipeline {
         (moved, failed)
     }
 
+    /// Returns `true` only when `path` resides strictly inside this pipeline's `Originals/`
+    /// directory (either as a legacy flat file directly in `Originals/` or inside
+    /// `Originals/<UUID>/`), guaranteeing eviction/cleanup never touches external linked files.
+    pub(crate) fn is_inside_originals_dir(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return false;
+        };
+        let direct_child = parent == self.originals || is_same_file_entry(parent, &self.originals);
+        let nested_in_uuid_dir = Self::is_real_dir_no_follow(parent)
+            && parent
+                .parent()
+                .is_some_and(|gp| gp == self.originals || is_same_file_entry(gp, &self.originals));
+        if !direct_child && !nested_in_uuid_dir {
+            return false;
+        }
+        match (fs::canonicalize(path), fs::canonicalize(&self.originals)) {
+            (Ok(canon_path), Ok(canon_root)) => canon_path.starts_with(&canon_root),
+            _ => false,
+        }
+    }
+
     /// Removes a single evicted cached original. If candidate Save As sibling files coexist in
     /// `Originals/<UUID>/`, atomically records their lowercased names in `.charkle-preserved-siblings`
     /// before removing the original so later resolution never confuses them with the original.
@@ -1080,6 +1125,12 @@ impl MediaPipeline {
             return Err(CoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!("原文件不存在：{}", path.display()),
+            )));
+        }
+        if !self.is_inside_originals_dir(path) {
+            return Err(CoreError::InvalidOperation(format!(
+                "拒绝删除原件目录外的文件：{}",
+                path.display()
             )));
         }
         let parent = path.parent().ok_or_else(|| {
@@ -1446,6 +1497,39 @@ impl MediaPipeline {
         })
     }
 
+    /// Streams `source` into `destination` in a single read pass while computing `(sha256, md5, bytes)`
+    /// over the exact bytes written to `destination`, eliminating digest-vs-upload TOCTOU races.
+    pub fn snapshot_file_with_digests(
+        source: &Path,
+        destination: &Path,
+    ) -> CoreResult<FileDigests> {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut reader = File::open(source)?;
+        let mut writer = File::create(destination)?;
+        let mut sha = Sha256::new();
+        let mut md5 = Md5::new();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total: i64 = 0;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            sha.update(&buf[..n]);
+            md5.update(&buf[..n]);
+            total += n as i64;
+        }
+        writer.flush()?;
+        Ok(FileDigests {
+            sha256: hex::encode(sha.finalize()),
+            md5: hex::encode(md5.finalize()),
+            bytes: total,
+        })
+    }
+
     pub fn mime_type(file_name: &str) -> &'static str {
         let ext = Path::new(file_name)
             .extension()
@@ -1572,11 +1656,12 @@ impl MediaPipeline {
         let linked = matches!(&input, CaptureInput::LinkedFilePath(_));
         let staged_file: PathBuf = match input {
             CaptureInput::LinkedFilePath(path) => {
-                let resolved = fs::canonicalize(&path)?;
-                if !resolved.is_file() || resolved.starts_with(fs::canonicalize(&self.directory)?) {
+                let canonical = fs::canonicalize(&path)?;
+                let lib_canonical = fs::canonicalize(&self.directory)?;
+                if !canonical.is_file() || canonical.starts_with(&lib_canonical) {
                     return Err(CoreError::Media("无法连接此文件".into()));
                 }
-                resolved
+                Self::strip_windows_verbatim_prefix(&canonical)
             }
             CaptureInput::FilePath(path) => {
                 if !path.is_file() {

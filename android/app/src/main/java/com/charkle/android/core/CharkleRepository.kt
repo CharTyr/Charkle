@@ -181,6 +181,17 @@ class CharkleRepository(
         json.decodeFromString(raw)
     }
 
+    suspend fun saveBoardEdit(
+        document: MoodboardDocumentDto,
+        base: MoodboardDocumentDto
+    ): MoodboardDocumentDto = withContext(Dispatchers.IO) {
+        val raw = awaitEngine().saveBoardEditJson(
+            json.encodeToString(document),
+            json.encodeToString(base)
+        )
+        json.decodeFromString(raw)
+    }
+
     suspend fun deleteBoard(boardId: String) = withContext(Dispatchers.IO) {
         awaitEngine().deleteBoard(boardId)
     }

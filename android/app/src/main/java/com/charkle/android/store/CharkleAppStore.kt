@@ -1090,7 +1090,7 @@ class CharkleAppStore(
         scope.launch {
             runCatching {
                 val doc = repository.fetchBoard(boardId) ?: return@runCatching null
-                repository.saveBoard(doc.copy(title = clean))
+                repository.saveBoardEdit(doc.copy(title = clean), doc)
             }.onSuccess { saved ->
                 if (saved != null) {
                     reloadLibrary(quiet = true)
@@ -1146,9 +1146,14 @@ class CharkleAppStore(
 
     internal fun boardSaveCoordinator(boardId: String): MoodboardSaveCoordinator {
         activeBoardSave?.takeIf { it.boardId == boardId }?.let { return it }
-        return MoodboardSaveCoordinator(boardId, scope, ::saveMoodboard, { message, success ->
-            showToast(message, tone = if (success) AppToastTone.Success else AppToastTone.Error)
-        }).also { activeBoardSave = it }
+        return MoodboardSaveCoordinator(
+            boardId = boardId,
+            scope = scope,
+            save = { document, base -> saveMoodboard(document, base) },
+            notify = { message, success ->
+                showToast(message, tone = if (success) AppToastTone.Success else AppToastTone.Error)
+            }
+        ).also { activeBoardSave = it }
     }
 
     fun requestLeaveMoodboardThen(action: () -> Unit) {
@@ -1158,10 +1163,15 @@ class CharkleAppStore(
         } else action()
     }
 
-    suspend fun saveMoodboard(document: MoodboardDocumentDto): Result<MoodboardDocumentDto> {
+    suspend fun saveMoodboard(
+        document: MoodboardDocumentDto,
+        base: MoodboardDocumentDto? = null
+    ): Result<MoodboardDocumentDto> {
         if (!isLibraryReady()) return Result.failure(LibraryNotOpenException())
-        return runCatching { repository.saveBoard(document) }
-            .onSuccess { reloadLibrary(quiet = true) }
+        return runCatching {
+            if (base != null) repository.saveBoardEdit(document, base)
+            else repository.saveBoard(document)
+        }.onSuccess { reloadLibrary(quiet = true) }
     }
 
     suspend fun solveEditorialLayout(

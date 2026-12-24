@@ -33,13 +33,15 @@ export function LibraryRecoveryView({ children }: { children: React.ReactNode })
           <h1 className="text-xl font-semibold">无法打开素材库</h1>
           <p>{failure?.summary ?? '无法读取启动状态，请重试。'}</p>
           {failure && <>
-            <div className="flex gap-2 items-center bg-[var(--bg-subtle)] rounded-[var(--win-radius-control)] p-2">
-              <code className="flex-1 min-w-0 select-text [overflow-wrap:anywhere]">{failure.databasePath}</code>
-              <Button variant="subtle" aria-label="复制路径" onClick={() => void run(async () => {
-                await navigator.clipboard.writeText(failure.databasePath);
-                setMessage('已复制素材库路径');
-              })}><Copy16Regular /></Button>
-            </div>
+            {failure.databasePath && (
+              <div className="flex gap-2 items-center bg-[var(--bg-subtle)] rounded-[var(--win-radius-control)] p-2">
+                <code className="flex-1 min-w-0 select-text [overflow-wrap:anywhere]">{failure.databasePath}</code>
+                <Button variant="subtle" aria-label="复制路径" onClick={() => void run(async () => {
+                  await navigator.clipboard.writeText(failure.databasePath);
+                  setMessage('已复制素材库路径');
+                })}><Copy16Regular /></Button>
+              </div>
+            )}
             <CharkleDisclosureGroup label="技术详情">
               <p className="select-text [overflow-wrap:anywhere] text-[var(--text-secondary)]">{failure.technicalDetail}</p>
             </CharkleDisclosureGroup>
@@ -47,7 +49,7 @@ export function LibraryRecoveryView({ children }: { children: React.ReactNode })
           {message && <p role="status" className="text-[var(--text-secondary)]">{message}</p>}
           <div className="flex gap-2 justify-end">
             <Button variant="subtle" onClick={() => void run(() => transport.quitFromRecovery())}>退出</Button>
-            <Button variant="standard" disabled={busy} onClick={() => void run(() => transport.openLibraryLocation())}>打开所在位置</Button>
+            <Button variant="standard" disabled={busy || !failure?.libraryDir} onClick={() => void run(() => transport.openLibraryLocation())}>打开所在位置</Button>
             <Button variant="accent" disabled={busy} onClick={() => void run(async () => {
               setStatus(await transport.retryOpenLibrary());
             })}>{busy ? '请稍候…' : '重试'}</Button>

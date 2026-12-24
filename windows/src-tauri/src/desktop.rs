@@ -268,11 +268,13 @@ async fn execute_background_local_move_if_needed(
     }
     let protected = engine.local_import_protected_roots();
     let movable = LocalImportTransfer::movable_sources(sources, &protected);
+    let linkable = LocalImportTransfer::linkable_sources(sources, &protected);
     let resolution = LocalImportTransfer::resolve_mode(
         preference,
         LocalImportSurface::Background,
         override_mode,
         !movable.is_empty(),
+        !linkable.is_empty(),
     );
     if resolution != Some(LocalImportMode::Move) || movable.is_empty() {
         return None;

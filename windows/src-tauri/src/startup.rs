@@ -60,14 +60,22 @@ pub fn failure(
     } else {
         ("unknown", "读取素材库时遇到问题。请检查素材库文件后重试。")
     };
+    let (library_dir, database_path) = if dir.as_os_str().is_empty() {
+        (String::new(), String::new())
+    } else {
+        (
+            dir.display().to_string(),
+            dir.join("Library.sqlite3").display().to_string(),
+        )
+    };
     Box::new(StartupFailure {
         stage,
         reason_code,
         title: "无法打开素材库",
         summary,
         technical_detail,
-        library_dir: dir.display().to_string(),
-        database_path: dir.join("Library.sqlite3").display().to_string(),
+        library_dir,
+        database_path,
     })
 }
 #[derive(Clone, Serialize)]
@@ -78,26 +86,45 @@ pub enum StartupMode {
 }
 
 pub struct StartupState {
-    dir: PathBuf,
+    dir: Mutex<Option<PathBuf>>,
     mode: Mutex<Option<StartupMode>>,
     retry_lock: Mutex<()>,
 }
+impl Default for StartupState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StartupState {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new() -> Self {
         Self {
-            dir,
+            dir: Mutex::new(None),
             mode: Mutex::new(None),
             retry_lock: Mutex::default(),
         }
     }
-    fn open_with(&self, start: impl FnOnce() -> Result<(), Box<StartupFailure>>) -> StartupMode {
+    fn open_with(
+        &self,
+        resolve_dir: impl FnOnce() -> Result<PathBuf, Box<StartupFailure>>,
+        start: impl FnOnce(PathBuf) -> Result<(), Box<StartupFailure>>,
+    ) -> StartupMode {
         let _lock = self.retry_lock.lock().unwrap_or_else(|e| e.into_inner());
         if matches!(self.current(), Some(StartupMode::Ready)) {
             return StartupMode::Ready;
         }
-        let mode = match start() {
-            Ok(()) => StartupMode::Ready,
-            Err(failure) => StartupMode::Recovery { failure },
+        let mode = match resolve_dir() {
+            Ok(resolved) => {
+                *self.dir.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolved.clone());
+                match start(resolved) {
+                    Ok(()) => StartupMode::Ready,
+                    Err(failure) => StartupMode::Recovery { failure },
+                }
+            }
+            Err(failure) => {
+                *self.dir.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                StartupMode::Recovery { failure }
+            }
         };
         *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = Some(mode.clone());
         mode
@@ -106,7 +133,10 @@ impl StartupState {
         self.mode.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
     pub fn open(&self, app: &AppHandle) -> StartupMode {
-        self.open_with(|| crate::bootstrap_app_runtime(app, self.dir.clone()))
+        self.open_with(
+            || crate::resolve_data_dir(app),
+            |dir| crate::bootstrap_app_runtime(app, dir),
+        )
     }
 }
 #[tauri::command]
@@ -132,12 +162,20 @@ pub fn open_library_location(state: State<'_, StartupState>) -> Result<(), Strin
     #[cfg(target_os = "windows")]
     {
         use crate::commands::media::{spawn_explorer_select, strip_windows_verbatim_prefix};
-        let db = state.dir.join("Library.sqlite3");
+        let Some(base_dir) = state
+            .dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|p| !p.as_os_str().is_empty())
+        else {
+            return Err("无法定位正式素材库文件夹".into());
+        };
+        let db = base_dir.join("Library.sqlite3");
         if db.is_file() {
             return spawn_explorer_select(&db).map_err(|e| e.to_string());
         }
-        let dir = state
-            .dir
+        let dir = base_dir
             .ancestors()
             .find(|dir| dir.is_dir())
             .ok_or("未找到可打开的文件夹")?;
@@ -160,17 +198,73 @@ mod tests {
     fn failed_open_can_recover_without_starting_twice() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("library");
-        let state = StartupState::new(dir.clone());
+        let state = StartupState::new();
         std::fs::write(&dir, "occupied").unwrap();
-        let attempt = || std::fs::create_dir_all(&dir).map_err(|err| failure(&dir, "dataDir", err));
+        let resolve = || Ok(dir.clone());
+        let attempt = |path: PathBuf| {
+            std::fs::create_dir_all(&path).map_err(|err| failure(&path, "dataDir", err))
+        };
         assert!(matches!(
-            state.open_with(attempt),
+            state.open_with(resolve, attempt),
             StartupMode::Recovery { .. }
         ));
         std::fs::remove_file(&dir).unwrap();
-        assert!(matches!(state.open_with(attempt), StartupMode::Ready));
-        state.open_with(|| panic!("runtime already started"));
+        assert!(matches!(
+            state.open_with(resolve, attempt),
+            StartupMode::Ready
+        ));
+        state.open_with(
+            || panic!("directory resolver should not rerun after Ready"),
+            |_| panic!("runtime already started"),
+        );
     }
+
+    #[test]
+    fn data_dir_resolution_failure_isolates_without_fallback_and_retries_resolution() {
+        let temp = tempfile::tempdir().unwrap();
+        let official = temp.path().join("official-library");
+        let state = StartupState::new();
+
+        // First launch: resolving app_data_dir fails -> must enter Recovery with zero writes
+        // and must NEVER create a fallback database in LOCALAPPDATA or TEMP.
+        let first = state.open_with(
+            || {
+                Err(failure(
+                    Path::new(""),
+                    "dataDir",
+                    "app_data_dir unavailable",
+                ))
+            },
+            |_| panic!("must not bootstrap runtime when official data_dir fails to resolve"),
+        );
+        match first {
+            StartupMode::Recovery { failure } => {
+                assert_eq!(failure.stage, "dataDir");
+                assert_eq!(failure.reason_code, "ioError");
+                assert!(failure.library_dir.is_empty());
+                assert!(failure.database_path.is_empty());
+            }
+            StartupMode::Ready => panic!("expected Recovery when dataDir resolution fails"),
+        }
+        assert!(state.dir.lock().unwrap().is_none());
+        assert!(!official.exists());
+
+        // Retry: official data_dir resolution succeeds -> opens official library cleanly.
+        let second = state.open_with(
+            || Ok(official.clone()),
+            |resolved| {
+                assert_eq!(resolved, official);
+                std::fs::create_dir_all(&resolved).map_err(|e| failure(&resolved, "dataDir", e))
+            },
+        );
+        assert!(matches!(second, StartupMode::Ready));
+        assert_eq!(
+            state.dir.lock().unwrap().as_deref(),
+            Some(official.as_path())
+        );
+        assert!(official.is_dir());
+    }
+
     #[test]
     fn corrupt_library_is_reported_and_preserved() {
         let temp = tempfile::tempdir().unwrap();
