@@ -58,6 +58,6 @@ pub use charkle_media::{
     WAVEFORM_BARS, XIAOHONGSHU_REFERER,
 };
 pub use pipeline::{
-    FileDigests, MediaImportResult, MediaPipeline, OriginalEntry, SampleLibrarySeeder,
+    FileDigests, LinkedOriginalResolver, MediaImportResult, MediaPipeline, OriginalEntry,
     MAX_CACHE_BUDGET_BYTES, MIN_CACHE_BUDGET_BYTES,
 };

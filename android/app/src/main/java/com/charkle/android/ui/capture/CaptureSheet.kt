@@ -88,6 +88,8 @@ import java.io.File
 fun CaptureSheetContent(
     state: CharkleUiState,
     store: CharkleAppStore,
+    pasteOnOpen: Boolean = false,
+    onPasteConsumed: () -> Unit = {},
     onDone: () -> Unit
 ) {
     val c = LocalCharkleFluentColors.current
@@ -112,6 +114,15 @@ fun CaptureSheetContent(
         val current = targetFolderId
         if (current != null && state.folders.none { it.id == current }) {
             targetFolderId = null
+        }
+    }
+
+    LaunchedEffect(pasteOnOpen) {
+        if (pasteOnOpen) {
+            val clipboard = context.getSystemService(ClipboardManager::class.java)?.primaryClip
+            rawLink = clipboard?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+            if (rawLink.isEmpty()) store.showToast("剪贴板暂无链接，请在下方输入")
+            onPasteConsumed()
         }
     }
 

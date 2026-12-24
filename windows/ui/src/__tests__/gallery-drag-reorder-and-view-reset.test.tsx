@@ -390,12 +390,17 @@ describe('Gallery drag-to-reorder (全部素材 -> 自定义排序) & View popov
       useCoordinatorStore.setState({ destination: { type: 'trash' } });
     });
     rerender(<GalleryView />);
+    // Prior folder rows must never be actionable during an in-flight Trash query.
+    expect(container.querySelector('[data-asset-id="asset-1"]')).toBeNull();
+    expect(container.querySelector('[data-testid="trash-action-bar"]')).toBeNull();
+    act(() => { useLibraryStore.setState({ assets: assets.map((a) => ({ ...a, isTrashed: true })) }); });
     const trashCard1 = container.querySelector('[data-asset-id="asset-1"]') as HTMLDivElement;
     expect(trashCard1.getAttribute('data-reorder-asset-id')).toBeNull();
 
     // 3. Back in 全部素材: dropping onto a sidebar folder takes priority over reorder and keeps sortBy = newest
     act(() => {
       useCoordinatorStore.setState({ destination: { type: 'allItems' } });
+      useLibraryStore.setState({ assets });
     });
     rerender(<GalleryView />);
 

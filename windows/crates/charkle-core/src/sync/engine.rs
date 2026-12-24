@@ -653,7 +653,13 @@ impl DriveSyncEngine {
             .as_ref()
             .is_some_and(|s| s.verified_at.elapsed() >= FAST_PATH_VERIFY_INTERVAL);
 
-        if options.allow_fast_path_no_op
+        let linked = if config.mode.is_cloud_backed() {
+            self.db.unbound_linked_ids()?
+        } else {
+            Vec::new()
+        };
+        if linked.is_empty()
+            && options.allow_fast_path_no_op
             && shared_root_id.is_none()
             && transport.supports_global_change_feed_fast_path()
             && !verify_inventory
@@ -878,7 +884,7 @@ impl DriveSyncEngine {
         }
 
         options.ensure_active()?;
-        if !pending.is_empty() {
+        if !pending.is_empty() || !linked.is_empty() {
             self.reveal_progress_if_silent().await;
             self.update_progress(
                 Some(SyncPhase::Uploading {
@@ -892,8 +898,15 @@ impl DriveSyncEngine {
 
             let ops_only: Vec<SyncOperation> = pending.iter().map(|(_, op)| op.clone()).collect();
             let (removed_by_upload, removed_folders_by_upload, renamed_prefixes, moved_files) =
-                self.upload_physical(&ops_only, &layout, transport, &scope, options)
-                    .await?;
+                self.upload_physical(
+                    &ops_only,
+                    &layout,
+                    transport,
+                    &scope,
+                    options,
+                    config.mode.is_cloud_backed().then_some(linked),
+                )
+                .await?;
             if !removed_by_upload.is_empty()
                 || !removed_folders_by_upload.is_empty()
                 || !renamed_prefixes.is_empty()
@@ -1503,6 +1516,9 @@ impl DriveSyncEngine {
                         .and_then(|b| b.content_hash.as_ref())
                         .is_none()
                         || changed_content.contains(&a.id))
+                        && (config.mode.is_cloud_backed()
+                            || a.linked_original_path.is_none()
+                            || self.media.stored_original(a).is_some())
                         && self.media.cached_original(a).is_some()
                 })
                 .collect();
@@ -3927,6 +3943,7 @@ impl DriveSyncEngine {
         transport: &dyn DriveTransport,
         scope: &str,
         options: &SyncExecutionOptions,
+        cloud_links: Option<Vec<Uuid>>,
     ) -> CoreResult<(
         HashSet<String>,
         HashSet<String>,
@@ -3937,7 +3954,8 @@ impl DriveSyncEngine {
         let mut changed_folders = HashSet::new();
         let mut moved_assets = HashSet::new();
         let mut changed_content = HashSet::new();
-        let mut visited_assets = HashSet::new();
+        let is_cloud = cloud_links.is_some();
+        let mut visited_assets: HashSet<_> = cloud_links.unwrap_or_default().into_iter().collect();
         let mut removed_files = HashSet::new();
         let mut removed_folders = HashSet::new();
         let mut renamed_prefixes: Vec<(String, String)> = Vec::new();
@@ -4031,6 +4049,11 @@ impl DriveSyncEngine {
             let Some(asset) = self.db.asset(asset_id)? else {
                 continue;
             };
+            if asset.linked_original_path.is_some()
+                && (asset.is_trashed || (!is_cloud && self.media.stored_original(&asset).is_none()))
+            {
+                continue;
+            }
             let remote = asset
                 .drive_file_id
                 .as_deref()
@@ -4073,7 +4096,7 @@ impl DriveSyncEngine {
                     .replace_original(&asset, &local_path, remote_file, &parent, transport)
                     .await?;
                 let deleted = self
-                    .bind_uploaded_asset_with_rename(&asset, &uploaded, transport, false)
+                    .bind_uploaded_asset_with_rename(&asset, &uploaded, transport, false, None)
                     .await?;
                 if !deleted {
                     moved_files.push((remote_file.id.clone(), uploaded.clone()));
@@ -4153,7 +4176,7 @@ impl DriveSyncEngine {
                         Ok(uploaded) => {
                             let deleted = self
                                 .bind_uploaded_asset_with_rename(
-                                    &asset, &uploaded, transport, false,
+                                    &asset, &uploaded, transport, false, None,
                                 )
                                 .await?;
                             if !deleted {
@@ -4308,7 +4331,9 @@ impl DriveSyncEngine {
                 match res {
                     Ok(Some(moved)) => {
                         match self
-                            .bind_uploaded_asset_with_rename(&job.asset, &moved, transport, true)
+                            .bind_uploaded_asset_with_rename(
+                                &job.asset, &moved, transport, true, None,
+                            )
                             .await
                         {
                             Ok(deleted) => {
@@ -4410,7 +4435,7 @@ impl DriveSyncEngine {
 
             if let Some(cand) = matched_remote.filter(|_| unbound) {
                 let deleted = self
-                    .bind_uploaded_asset_with_rename(&asset, &cand, transport, false)
+                    .bind_uploaded_asset_with_rename(&asset, &cand, transport, false, Some(&hash))
                     .await?;
                 if !deleted {
                     moved_files.push((cand.id.clone(), cand));
@@ -4436,7 +4461,7 @@ impl DriveSyncEngine {
                 )
                 .await?;
             let deleted_in_flight = self
-                .bind_uploaded_asset_with_rename(&asset, &uploaded, transport, false)
+                .bind_uploaded_asset_with_rename(&asset, &uploaded, transport, false, Some(&hash))
                 .await?;
             if !deleted_in_flight {
                 listings
@@ -4528,6 +4553,7 @@ impl DriveSyncEngine {
         uploaded: &RemoteDriveFile,
         transport: &dyn DriveTransport,
         rename_cached_original: bool,
+        digest: Option<&crate::media::FileDigests>,
     ) -> CoreResult<bool> {
         let uploaded_name = if rename_cached_original {
             original_name(uploaded)
@@ -4540,6 +4566,7 @@ impl DriveSyncEngine {
                 &asset.file_name,
                 &uploaded.id,
                 &uploaded_name,
+                None,
                 Some(|before: &AssetRecord, current: &AssetRecord| {
                     self.media.rename_cached_original(before, current)
                 }),
@@ -4550,6 +4577,7 @@ impl DriveSyncEngine {
                 &asset.file_name,
                 &uploaded.id,
                 &uploaded_name,
+                digest.map(|d| (asset.content_hash.as_str(), d.sha256.as_str(), d.bytes)),
                 None::<fn(&AssetRecord, &AssetRecord) -> CoreResult<()>>,
             )?
         };

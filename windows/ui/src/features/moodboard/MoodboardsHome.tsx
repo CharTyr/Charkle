@@ -300,7 +300,6 @@ export const MoodboardsHome: React.FC = () => {
                         durationMs: 4200,
                       });
                       if (first?.createdBoardID) {
-                        await openBoard(first.createdBoardID);
                         setDestination({ type: 'moodboard', id: first.createdBoardID });
                       }
                     } catch (err) {

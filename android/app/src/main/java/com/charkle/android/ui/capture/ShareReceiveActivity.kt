@@ -74,6 +74,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import com.charkle.android.CharkleApplication
+import com.charkle.android.core.LibraryOpenState
+import com.charkle.android.ui.shell.LibraryRecoveryScreen
 import com.charkle.android.core.extensionFromMimeFallback
 import com.charkle.android.designsystem.CharkleM3Theme
 import com.charkle.android.designsystem.FluentBrandMark
@@ -190,6 +192,10 @@ class ShareReceiveActivity : ComponentActivity() {
                 followSystemAccentOnControls = state.followSystemAccentOnControls,
                 useWallpaperWorkspaceTint = state.useWallpaperWorkspaceTint
             ) {
+                if (state.libraryOpenState != LibraryOpenState.Ready || !state.isBootstrapped) {
+                    LibraryRecoveryScreen(state.libraryOpenState, store::retryBootstrap, { finish() }, receivingShare = true)
+                    return@CharkleM3Theme
+                }
                 val c = LocalCharkleFluentColors.current
                 val reduceMotion = LocalCharkleReduceMotion.current
                 val importPlayback = rememberImportProgressPlayback(

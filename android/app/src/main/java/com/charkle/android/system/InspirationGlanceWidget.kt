@@ -96,8 +96,9 @@ class InspirationGlanceWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val app = context.applicationContext as? CharkleApplication
+        val ready = app?.repository?.ensureOpen()?.isSuccess == true
         val widgetKey = id.toString()
-        val featured: Pair<AssetDto, Bitmap?>? = if (app != null) {
+        val featured: Pair<AssetDto, Bitmap?>? = if (app != null && ready) {
             withContext(Dispatchers.IO) {
                 runCatching {
                     val assets = app.repository.fetchAssets(FilterCriteriaDto(includeTrashed = false))
@@ -126,7 +127,7 @@ class InspirationGlanceWidget : GlanceAppWidget() {
 
         provideContent {
             GlanceTheme {
-                WidgetBody(context = context, featured = featured)
+                WidgetBody(context = context, featured = featured, ready = ready)
             }
         }
     }
@@ -134,7 +135,8 @@ class InspirationGlanceWidget : GlanceAppWidget() {
     @Composable
     private fun WidgetBody(
         context: Context,
-        featured: Pair<AssetDto, Bitmap?>?
+        featured: Pair<AssetDto, Bitmap?>?,
+        ready: Boolean
     ) {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -180,12 +182,12 @@ class InspirationGlanceWidget : GlanceAppWidget() {
                     )
                     Spacer(GlanceModifier.height(4.dp))
                     Text(
-                        text = "暂无素材，点按进入收藏",
+                        text = if (ready) "暂无素材，点按进入收藏" else "素材库暂时无法打开，点按查看",
                         style = TextStyle(
                             color = GlanceTheme.colors.onSurfaceVariant,
-                            fontSize = 11.sp
+                            fontSize = 12.sp
                         ),
-                        maxLines = 1
+                        maxLines = 2
                     )
                 }
             }

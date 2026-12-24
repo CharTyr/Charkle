@@ -222,7 +222,6 @@ async function seedMockAssets(
   count: number,
   opts?: { trashed?: boolean },
 ): Promise<AssetRecord[]> {
-  await transport.seedSampleLibraryIfEmpty();
   const initial = await transport.fetchAssets(createDefaultFilterCriteria({ includeTrashed: true }));
   const picked = initial.slice(0, count);
   if (picked.length < count) {
@@ -230,6 +229,7 @@ async function seedMockAssets(
   }
   const extraIds = initial.slice(count).map((a) => a.id);
   if (extraIds.length > 0) {
+    await transport.updateAssets({ assetIDs: extraIds, isTrashed: true });
     await transport.permanentlyDeleteAssets(extraIds);
   }
   if (opts?.trashed) {

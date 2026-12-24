@@ -286,7 +286,6 @@ describe('Pre-Launch Comprehensive Bug Hunt & Polish Regressions (#148-#154)', (
   describe('InspectorView', () => {
     it('flushes Asset A edited notes to Asset A on rapid A->B switch without clobbering Asset B', async () => {
       const transport = new InMemoryMockTransport();
-      await transport.seedSampleLibraryIfEmpty();
       const seeded = await transport.fetchAssets(createDefaultFilterCriteria());
       const [rawA, rawB] = seeded;
       await transport.updateAssets({ assetIDs: [rawA.id], notes: 'Initial A note' });
@@ -669,7 +668,6 @@ describe('Pre-Launch Comprehensive Bug Hunt & Polish Regressions (#148-#154)', (
 
     it('TopEdgeDropShelf renders left/right docked edges with edge-flush hit-rects and expands sideways to waterfall on clicking 全部', async () => {
       const transport = new InMemoryMockTransport();
-      await transport.seedSampleLibraryIfEmpty();
       const hitRectSpy = vi.spyOn(transport, 'setShelfHitRect');
       setTransport(transport);
 

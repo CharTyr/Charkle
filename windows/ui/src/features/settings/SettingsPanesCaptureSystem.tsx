@@ -1302,7 +1302,7 @@ export const AdvancedAboutSettingsPane: React.FC = () => {
 
         <SettingsRow
           title="快速上手引导"
-          subtitle="重新打开 6 步交互式引导，逐项核对素材库存储、悬浮窗、AI 与外观设置"
+          subtitle="重新查看素材库位置、文件存储方式和悬浮托盘"
         >
           <SettingsButton variant="standard" onClick={openOnboarding}>
             <ArrowReset20Regular className="w-3.5 h-3.5 shrink-0" />

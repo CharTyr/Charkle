@@ -1012,12 +1012,13 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
         !typing &&
         !e.repeat &&
         (e.ctrlKey || e.metaKey) &&
-        !e.shiftKey &&
+        !e.isComposing && e.keyCode !== 229 &&
+        (!e.shiftKey || e.altKey) &&
         e.key.toLowerCase() === 'v' &&
         !e.getModifierState?.('AltGraph')
       ) {
         e.preventDefault();
-        const overrideMode: LocalImportMode | null = e.altKey ? 'move' : null;
+        const overrideMode: LocalImportMode | null = e.altKey ? (e.shiftKey ? 'link' : 'move') : null;
         void handleCollectClipboardRef.current(overrideMode);
       }
     };
@@ -1037,8 +1038,8 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
       const moveSummary = result.moveReport
         ? formatLocalImportMoveSummary(result.moveReport)
         : null;
-      const baseMsg =
-        result.count > 0 ? `已采集 ${result.count} 项剪贴板内容` : '剪贴板暂无可采集内容';
+      const baseMsg = result.linkSummary ?? (
+        result.count > 0 ? `已采集 ${result.count} 项剪贴板内容` : '剪贴板暂无可采集内容');
       showBanner(moveSummary ? `${baseMsg} · ${moveSummary}` : baseMsg);
       void refreshData();
     } catch (err) {

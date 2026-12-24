@@ -85,7 +85,12 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -156,12 +161,7 @@ import com.charkle.android.designsystem.fluentFlyoutBorder
 import com.charkle.android.designsystem.parseHexColor
 import com.charkle.android.store.CharkleAppStore
 import com.charkle.android.store.CharkleUiState
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -364,89 +364,35 @@ fun MoodboardStudioScreen(
 
     var showTopMenu by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
-    var isClosing by remember(boardId) { mutableStateOf(false) }
-    var saveDebounceJob by remember(boardId) { mutableStateOf<Job?>(null) }
-    var pendingUnsavedDoc by remember(boardId) { mutableStateOf<MoodboardDocumentDto?>(null) }
+    val coordinator = remember(boardId, store) { store.boardSaveCoordinator(boardId) }
+    val saveState by coordinator.uiState.collectAsState()
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { coordinator.onAppBackgrounded() }
+    LifecycleEventEffect(Lifecycle.Event.ON_START) { coordinator.onAppForegrounded() }
 
     fun persistDocument(updated: MoodboardDocumentDto, immediate: Boolean = false) {
         document = updated
-        pendingUnsavedDoc = updated
-        saveDebounceJob?.cancel()
-        saveDebounceJob = scope.launch {
-            if (!immediate) delay(280)
-            withContext(NonCancellable) {
-                store.saveMoodboard(updated)
-            }
-            if (pendingUnsavedDoc === updated) {
-                pendingUnsavedDoc = null
-            }
-        }
+        coordinator.markEdited(updated, immediate)
     }
 
-    suspend fun saveLatestForExport(fallback: MoodboardDocumentDto): MoodboardDocumentDto? {
-        saveDebounceJob?.cancel()
-        saveDebounceJob = null
-        val toSave = pendingUnsavedDoc ?: document ?: fallback
-        pendingUnsavedDoc = null
-        return withContext(NonCancellable) {
-            store.saveMoodboard(toSave)
-        }
-    }
+    suspend fun saveLatestForExport(fallback: MoodboardDocumentDto): MoodboardDocumentDto? =
+        if (coordinator.flushNow()) document ?: fallback else null
 
-    fun closeWithFlush() {
-        if (isClosing) return
-        isClosing = true
-        val pending = pendingUnsavedDoc
-        saveDebounceJob?.cancel()
-        saveDebounceJob = null
-        if (pending != null) {
-            pendingUnsavedDoc = null
-            scope.launch {
-                try {
-                    withContext(NonCancellable) {
-                        store.saveMoodboard(pending)
-                    }
-                    onClose()
-                } finally {
-                    isClosing = false
+    if (saveState.confirmLeave) {
+        AlertDialog(
+            properties = DialogProperties(dismissOnClickOutside = false),
+            onDismissRequest = coordinator::stay,
+            title = { Text("情绪板尚未保存") },
+            text = { Text("最新修改未能写入本地素材库。" + saveState.error.orEmpty() + "离开将丢失这些修改。") },
+            confirmButton = {
+                TextButton(onClick = coordinator::retry, enabled = !saveState.saving) { Text("重试保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = coordinator::discardAndLeave, enabled = !saveState.saving) {
+                    Text("放弃修改", color = MaterialTheme.colorScheme.error)
                 }
+                TextButton(onClick = coordinator::stay, enabled = !saveState.saving) { Text("留在此处") }
             }
-        } else {
-            onClose()
-            isClosing = false
-        }
-    }
-
-    fun revealWithFlush(assetId: String) {
-        val pending = pendingUnsavedDoc
-        saveDebounceJob?.cancel()
-        saveDebounceJob = null
-        if (pending != null) {
-            pendingUnsavedDoc = null
-            scope.launch {
-                withContext(NonCancellable) {
-                    store.saveMoodboard(pending)
-                }
-                onRevealAssetInLibrary(assetId)
-            }
-        } else {
-            onRevealAssetInLibrary(assetId)
-        }
-    }
-
-    // Reliable fallback flush if the composable leaves composition unexpectedly
-    DisposableEffect(boardId) {
-        onDispose {
-            saveDebounceJob?.cancel()
-            saveDebounceJob = null
-            val remaining = pendingUnsavedDoc
-            if (remaining != null) {
-                pendingUnsavedDoc = null
-                CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
-                    store.saveMoodboard(remaining)
-                }
-            }
-        }
+        )
     }
 
     BackHandler {
@@ -461,13 +407,13 @@ fun MoodboardStudioScreen(
             selectedNodeId != null -> {
                 selectedNodeId = null
             }
-            else -> closeWithFlush()
+            else -> onClose()
         }
     }
 
     LaunchedEffect(boardId) {
         loadFailed = false
-        val loaded = store.loadMoodboard(boardId)
+        val loaded = coordinator.latestDraft ?: store.loadMoodboard(boardId)
         if (loaded == null) {
             loadFailed = true
             return@LaunchedEffect
@@ -689,7 +635,7 @@ fun MoodboardStudioScreen(
                             color = fc.textSecondary
                         )
                         FluentButton(
-                            onClick = { closeWithFlush() },
+                            onClick = { onClose() },
                             variant = FluentButtonVariant.Accent,
                             size = FluentButtonSize.Md
                         ) {
@@ -729,7 +675,7 @@ fun MoodboardStudioScreen(
                         FluentIconButton(
                             icon = Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "返回情绪板列表",
-                            onClick = { closeWithFlush() },
+                            onClick = { onClose() },
                             variant = FluentButtonVariant.Subtle
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -758,6 +704,19 @@ fun MoodboardStudioScreen(
                             )
                         }
 
+                        if (saveState.error != null) {
+                            Surface(
+                                onClick = coordinator::retry,
+                                enabled = !saveState.saving,
+                                shape = androidx.compose.foundation.shape.CircleShape,
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                contentColor = MaterialTheme.colorScheme.onErrorContainer
+                            ) {
+                                Text(if (saveState.saving) "正在重试" else "未保存  重试",
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
                         if (isExporting) {
                             FluentSpinner(size = 20.dp, strokeWidth = 2.dp)
                         }
@@ -774,6 +733,12 @@ fun MoodboardStudioScreen(
                                 onDismissRequest = { showTopMenu = false },
                                 containerColor = fc.elevatedSurface
                             ) {
+                                saveState.error?.let { reason ->
+                                    Text(reason + "\n" + saveState.detail.orEmpty(),
+                                        modifier = Modifier.padding(16.dp),
+                                        color = MaterialTheme.colorScheme.error,
+                                        style = MaterialTheme.typography.bodySmall)
+                                }
                                 DropdownMenuItem(
                                     text = { Text(if (!doc.mode.isAutoEditorial) "自由画布  ✓" else "切换为自由画布") },
                                     leadingIcon = { Icon(Icons.Rounded.OpenInFull, null) },
@@ -836,7 +801,7 @@ fun MoodboardStudioScreen(
                                             try {
                                                 val saved = saveLatestForExport(latest)
                                                 if (saved == null) {
-                                                    store.showToast("保存情绪板失败，无法导出 PNG")
+                                                    store.showToast("保存情绪板失败，暂无法导出，草稿已保留")
                                                     return@launch
                                                 }
                                                 val file = store.exportBoardPngFile(saved.id, saved.title)
@@ -870,7 +835,7 @@ fun MoodboardStudioScreen(
                                             try {
                                                 val saved = saveLatestForExport(latest)
                                                 if (saved == null) {
-                                                    store.showToast("保存情绪板失败，无法打包 .charkleboard")
+                                                    store.showToast("保存情绪板失败，暂无法导出，草稿已保留")
                                                     return@launch
                                                 }
                                                 val res = store.exportBoardFigmaBridgeFile(saved.id, saved.title)
@@ -1222,7 +1187,7 @@ fun MoodboardStudioScreen(
                                         node.referencedAssetId?.let { aid -> assetsById[aid.uppercase()]?.let(onOpenAsset) }
                                     },
                                     onRevealInLibrary = {
-                                        node.referencedAssetId?.let { aid -> revealWithFlush(aid) }
+                                        node.referencedAssetId?.let { aid -> onRevealAssetInLibrary(aid) }
                                     },
                                     onEditNote = {
                                         if (node.isLocked) {

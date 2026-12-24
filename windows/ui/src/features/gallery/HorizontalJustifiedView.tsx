@@ -1,3 +1,4 @@
+import { pasteLocalFiles } from '../capture/pasteLocalFiles';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ClipboardPaste16Regular } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
@@ -754,29 +755,20 @@ export const HorizontalJustifiedView: React.FC<HorizontalJustifiedViewProps> = (
           shortcut="Ctrl+Alt+V"
           onSelect={() => {
             setEmptyMenuPoint(null);
-            const targetFolderId = destination.type === 'folder' ? destination.id : null;
-            void (async () => {
-              try {
-                const filePaths = await getTransport()
-                  .readClipboardFilePaths()
-                  .catch(() => []);
-                if (filePaths.length > 0) {
-                  await useLibraryStore.getState().importLocalFilesWithMode(filePaths, {
-                    targetFolderId,
-                    destination,
-                    surface: 'mainWindow',
-                    overrideMode: 'move',
-                  });
-                } else {
-                  pushToast({ message: '剪贴板中没有可移动的本地文件', tone: 'info' });
-                }
-              } catch {
-                pushToast({ message: '无法读取系统剪贴板', tone: 'error' });
-              }
-            })();
+            void pasteLocalFiles('move');
           }}
         >
           粘贴并移动
+        </MenuItem>
+        <MenuItem
+          icon={<ClipboardPaste16Regular className="w-4 h-4" />}
+          shortcut="Ctrl+Shift+Alt+V"
+          onSelect={() => {
+            setEmptyMenuPoint(null);
+            void pasteLocalFiles('link');
+          }}
+        >
+          粘贴并连接
         </MenuItem>
       </ContextMenu>
     </>

@@ -1,3 +1,4 @@
+import { requestBoardLeave } from './moodboardStore';
 import { create } from 'zustand';
 import { getTransport } from '../api/transport';
 import { useCoordinatorStore } from './coordinatorStore';
@@ -335,6 +336,7 @@ export const useAppUpdateStore = create<AppUpdateStoreState>((set, get) => ({
     if (current.status !== 'readyToInstall' && current.status !== 'manualInstallRequired') {
       return;
     }
+    if (!(await requestBoardLeave())) return;
     const { update, installer } = current;
     set({ state: { status: 'installing', update, installer } });
 

@@ -147,6 +147,33 @@ class AndroidBatchExportShareAndDownloadActivityTest {
         }
 
     @Test
+    fun rejectedChooserReleasesTheActiveLeaseOnce() = runBlocking {
+        val root = Files.createTempDirectory("share-rejected").toFile()
+        try {
+            val file = File(root, "photo.png").apply { writeText("original") }
+            val asset = makeAsset("A", file.name)
+            var releases = 0
+            val outcome = executeUnifiedOriginalShare(
+                selectedAssetIds = listOf(asset.id),
+                exactVersion = true,
+                deduplicateIds = { ids, _ -> ids },
+                fetchAssetsById = { mapOf(asset.id to asset) },
+                acquireLease = { "active" },
+                retainLease = { _, _ -> fail("rejected share cannot retain a lease") },
+                releaseLease = { releases++ },
+                lookupCachedOriginals = { mapOf(asset.id to file.absolutePath) },
+                touchCachedOriginals = {},
+                downloadMissingOriginals = { error("cached original") },
+                dispatchShare = { false }
+            )
+            assertTrue(outcome is BatchOriginalShareOutcome.DispatchFailed)
+            assertEquals(1, releases)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun batchShare_supportsOver50ItemsWithoutCap_preservesSelectionOrder_leases5Min_andBuildsClipData() =
         runBlocking {
             val root = Files.createTempDirectory("charkle-batch-55-test").toFile()

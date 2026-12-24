@@ -1,7 +1,7 @@
 //! Comprehensive `MediaPipeline` tests: 8-kind detection (incl. APNG), thumbnails,
 //! SVG rasterization (`resvg`), CIELAB dominant colors, EXIF + AI prompt extraction,
 //! `symphonia` 48-bar audio waveforms, URL parsers, LRU eviction with `pinnedOffline`
-//! protection (assets + Moodboards), and `SampleLibrarySeeder`.
+//! protection (assets + Moodboards).
 
 use std::collections::HashSet;
 use std::fs;
@@ -14,7 +14,7 @@ use charkle_core::media::metadata::ImageMetadataExtractor;
 use charkle_core::media::resolvers::{
     GitHubRepoURLParser, SocialPostReference, SocialPostURLParser, WebBookmarkResolver,
 };
-use charkle_core::media::{MediaPipeline, SampleLibrarySeeder};
+use charkle_core::media::MediaPipeline;
 use charkle_core::models::core::{AssetRecord, MediaKind, SocialPlatform};
 use charkle_core::models::media::{CaptureInput, ThumbnailTier};
 use charkle_core::models::moodboard::{BoardNode, BoardNodeKind, BoardRect, MoodboardDocument};
@@ -778,32 +778,4 @@ async fn lru_cache_eviction_protects_pinned_assets_pinned_boards_and_local_only_
     assert!(pipeline.cached_original(&pinned_asset).is_some());
     assert!(pipeline.cached_original(&board_protected).is_some());
     assert!(pipeline.cached_original(&local_unbacked).is_some());
-}
-
-#[tokio::test]
-async fn sample_library_seeder_populates_empty_db_and_is_idempotent() {
-    let tmp = tempdir().unwrap();
-    let db = LibraryDatabase::open_in_memory().unwrap();
-    let pipeline = MediaPipeline::new(tmp.path().join("media")).unwrap();
-
-    let first = SampleLibrarySeeder::seed_if_empty(&db, &pipeline)
-        .await
-        .unwrap();
-    assert!(first);
-    assert_eq!(db.fetch_folders().unwrap().len(), 4);
-    assert_eq!(
-        db.fetch_assets(&Default::default(), None).unwrap().len(),
-        10
-    );
-    assert_eq!(db.fetch_boards().unwrap().len(), 1);
-
-    // Second invocation must be a strict no-op
-    let second = SampleLibrarySeeder::seed_if_empty(&db, &pipeline)
-        .await
-        .unwrap();
-    assert!(!second);
-    assert_eq!(
-        db.fetch_assets(&Default::default(), None).unwrap().len(),
-        10
-    );
 }

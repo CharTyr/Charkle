@@ -1,3 +1,4 @@
+import { EmptyLibraryGuide } from '../onboarding/Quickstart';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUndo16Regular,
@@ -67,7 +68,9 @@ export const GalleryView: React.FC = () => {
   const setMoodboardGeneratorOpen = useCoordinatorStore((s) => s.setMoodboardGeneratorOpen);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
-  const assets = useLibraryStore((s) => s.assets);
+  const rows = useLibraryStore((s) => s.assets);
+  const assets = useMemo(() => destination.type === 'trash'
+    ? rows.filter((a) => a.isTrashed) : rows, [rows, destination.type]);
   const folders = useLibraryStore((s) => s.folders);
   const smartFolders = useLibraryStore((s) => s.smartFolders);
   const criteria = useLibraryStore((s) => s.criteria);
@@ -190,6 +193,8 @@ export const GalleryView: React.FC = () => {
     htmlDragHovering || (osFileDrop.active && osFileDrop.target?.kind === 'gallery');
   const showSkeleton = useDelayedFlag(loading && assets.length === 0, 300, 500);
   const hasFilters = countActiveVisualFilters(criteria) > 0;
+  const libraryEmpty = useLibraryStore((s) => s.bootstrapped && !s.error && !s.allAssets.length);
+  const showGuide = libraryEmpty && destination.type === 'allItems' && !criteria.searchQuery.trim() && !hasFilters && !assets.length;
 
   const isInbox = destination.type === 'inbox';
   const isTrash = destination.type === 'trash';
@@ -377,7 +382,8 @@ export const GalleryView: React.FC = () => {
         transition={stageTransition}
         className="relative flex-1 min-h-0 flex flex-col overflow-hidden"
       >
-        {showSkeleton ? (
+        <EmptyLibraryGuide visible={showGuide} top={topInset} collect={handleCollectClipboard} />
+        {showGuide ? null : showSkeleton ? (
           <GallerySkeleton columns={4} topInset={topInset} />
         ) : isInboxZero ? (
           <div
@@ -496,7 +502,7 @@ export const GalleryView: React.FC = () => {
             {isInbox && assets.length > 0 && <InboxTriageBar assets={assets} />}
 
             {/* Single-row Fluent Trash Action Strip */}
-            {isTrash && assets.length > 0 && (
+            {isTrash && !loading && assets.length > 0 && (
               <div
                 data-testid="trash-action-bar"
                 className="pointer-events-auto charkle-reveal-top win-acrylic-bar min-h-[38px] px-3 py-1 rounded-[var(--win-radius-card)] flex items-center justify-between gap-2"
@@ -658,7 +664,6 @@ export const GalleryView: React.FC = () => {
               variant="danger"
               onClick={async () => {
                 const allIds = emptyTrashIds ?? [];
-                clearSelection();
                 setEmptyTrashIds(null);
                 if (allIds.length > 0) {
                   await permanentlyDeleteAssets(allIds, destination);

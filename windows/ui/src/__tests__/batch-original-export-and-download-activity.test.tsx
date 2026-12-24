@@ -165,6 +165,8 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
       sourceLabel: '拖出到其他应用',
       startedAtMs: now - 5_000,
       isActive: true,
+      awaitingDelivery: true,
+      hasPendingDownloads: true,
       completedCount: 1,
       failedCount: 0,
       items: [
@@ -173,6 +175,9 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
           name: 'completed-hero.png',
           size: 5_000_000,
           status: 'completed',
+          deliveryStatus: null,
+          canRetryDownload: false,
+          hasIssue: false,
           bytes: 5_000_000,
           expected: 5_000_000,
           receivedByteProgress: true,
@@ -184,6 +189,9 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
           name: 'downloading-keyvisual.psd',
           size: 5_000_000,
           status: 'downloading',
+          deliveryStatus: null,
+          canRetryDownload: false,
+          hasIssue: false,
           bytes: 2_000_000,
           expected: 5_000_000,
           receivedByteProgress: true,
@@ -195,6 +203,9 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
           name: 'queued-poster.png',
           size: 5_000_000,
           status: 'waiting',
+          deliveryStatus: null,
+          canRetryDownload: false,
+          hasIssue: false,
           bytes: 0,
           expected: 5_000_000,
           receivedByteProgress: false,
@@ -206,6 +217,9 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
           name: 'cancelled-draft.png',
           size: 5_000_000,
           status: 'cancelled',
+          deliveryStatus: null,
+          canRetryDownload: false,
+          hasIssue: false,
           bytes: 0,
           expected: 5_000_000,
           receivedByteProgress: false,
@@ -238,7 +252,7 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
     // Full-row expandable 下载明细 reveals fixed Chinese status labels
     const disclosureBtn = screen.getByRole('button', { name: /下载明细/ });
     fireEvent.click(disclosureBtn);
-    expect(screen.getByText('完成')).toBeInTheDocument();
+    expect(screen.getByText('已下载')).toBeInTheDocument();
     expect(screen.getByText('下载中')).toBeInTheDocument();
     expect(screen.getByText('等待')).toBeInTheDocument();
     expect(screen.getByText('已取消')).toBeInTheDocument();
@@ -248,6 +262,36 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
     await waitFor(() => {
       expect(cancelSpy).toHaveBeenCalledWith('batch-active-1');
     });
+  });
+
+  it('keeps delivery visible, enables retry only for timeouts and preserves write errors', () => {
+    const item = {
+      id: 'drag-a', name: 'a.png', status: 'completed' as const, size: 12, bytes: 12,
+      startedAtMs: null, expected: 12, failureReason: null, receivedByteProgress: true,
+      canRetryDownload: false, hasIssue: false, deliveryStatus: null,
+    };
+    const batch: OriginalDownloadBatchSnapshot = {
+      id: 'delivery', source: 'drag', sourceLabel: '拖出到其他应用', startedAtMs: Date.now(),
+      isActive: true, hasPendingDownloads: false, awaitingDelivery: true, completedCount: 1,
+      failedCount: 0, items: [item],
+    };
+    useOriginalDownloadStore.setState({ batches: [batch] });
+    render(<OriginalDownloadActivityPanel />);
+    expect(screen.getByText('正在交付原文件…')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /取消|关闭下载活动/ })).toBeNull();
+    const failed = { ...item, hasIssue: true };
+    const showFailure = (items: OriginalDownloadBatchSnapshot['items']) => {
+      act(() => {
+        useOriginalDownloadStore.setState({ batches: [{ ...batch, items, isActive: false, awaitingDelivery: false }] });
+      });
+    };
+    showFailure([{ ...failed, deliveryStatus: { kind: 'writeFailed', detail: '磁盘已满' } }]);
+    expect(screen.getByText('写入失败（磁盘已满）')).toBeInTheDocument();
+    expect(screen.queryByText('重试失败项')).toBeNull();
+    expect(screen.getByText('在画廊中选中失败项')).toBeInTheDocument();
+    showFailure([{ ...failed, canRetryDownload: true, deliveryStatus: { kind: 'timedOut' } }]);
+    expect(screen.getByText('交付超时')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试失败项' })).toBeEnabled();
   });
 
   it('retains failed batch with 重试失败项, 在画廊中选中失败项, and 关闭下载活动', async () => {
@@ -270,6 +314,8 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
       sourceLabel: '拷贝到剪贴板',
       startedAtMs: Date.now() - 8_000,
       isActive: false,
+      awaitingDelivery: false,
+      hasPendingDownloads: false,
       completedCount: 1,
       failedCount: 2,
       items: [
@@ -278,6 +324,9 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
           name: 'ok.png',
           size: 2_000_000,
           status: 'completed',
+          deliveryStatus: null,
+          canRetryDownload: false,
+          hasIssue: false,
           bytes: 2_000_000,
           expected: 2_000_000,
           receivedByteProgress: true,
@@ -289,6 +338,9 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
           name: '云端海报A.png',
           size: 0,
           status: 'failed',
+          deliveryStatus: null,
+          canRetryDownload: true,
+          hasIssue: true,
           bytes: 0,
           expected: null,
           receivedByteProgress: false,
@@ -300,6 +352,9 @@ describe('Batch Original Export, Unified Clipboard Receipts & Download Activity 
           name: '云端海报B.png',
           size: 0,
           status: 'failed',
+          deliveryStatus: null,
+          canRetryDownload: true,
+          hasIssue: true,
           bytes: 0,
           expected: null,
           receivedByteProgress: false,

@@ -3,6 +3,8 @@
 //!
 //! Mirrors `Sources/CharkleCore/LiveCharkleEngine.swift`.
 
+use crate::db::library_db::PermanentDeleteScope;
+use crate::models::core::PermanentDeleteResult;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -39,9 +41,9 @@ use crate::media::{
     DeduplicationScanReport, DeduplicationScanScope, DeduplicationSensitivity,
     DuplicateDisposalMode, EaglePackImporter, IndexedMediaAsset, LocalVisualDescriptor,
     MaterialPackageImportResult, MediaPipeline, ParsedEagleFolder, PureRefAssetInput, PureRefCodec,
-    PureRefExportReport, PureRefImportResult, SampleLibrarySeeder, SmartDeduplicator,
-    StagingDirGuard, VideoAuthPlatform, VideoAuthVaultStore, VideoDownloadPreference,
-    VideoDownloadProbeResult, VideoPlatformResolver, VideoPlatformURLParser,
+    PureRefExportReport, PureRefImportResult, SmartDeduplicator, StagingDirGuard,
+    VideoAuthPlatform, VideoAuthVaultStore, VideoDownloadPreference, VideoDownloadProbeResult,
+    VideoPlatformResolver, VideoPlatformURLParser,
 };
 use crate::models::core::{
     AssetBatchPatch, AssetRecord, FilterCriteria, FolderRecord, FolderSuggestion, LabColor,
@@ -1882,6 +1884,47 @@ impl LiveCharkleEngine {
         target_folder_id: Option<Uuid>,
         target_board_id: Option<Uuid>,
     ) -> CoreResult<IngestPathsReport> {
+        self.ingest_paths_with_mode(raw_paths, target_folder_id, target_board_id, false)
+            .await
+    }
+
+    pub async fn ingest_linked_local_paths(
+        &self,
+        raw_paths: Vec<PathBuf>,
+        target_folder_id: Option<Uuid>,
+        target_board_id: Option<Uuid>,
+    ) -> CoreResult<IngestPathsReport> {
+        self.ingest_paths_with_mode(raw_paths, target_folder_id, target_board_id, true)
+            .await
+    }
+
+    async fn ingest_paths_with_mode(
+        &self,
+        raw_paths: Vec<PathBuf>,
+        target_folder_id: Option<Uuid>,
+        target_board_id: Option<Uuid>,
+        link: bool,
+    ) -> CoreResult<IngestPathsReport> {
+        let roots = self.local_import_protected_roots();
+        let eligible = if link {
+            crate::import::LocalImportTransfer::linkable_sources(&raw_paths, &roots)
+        } else {
+            Vec::new()
+        };
+        let as_input = |p: PathBuf| {
+            if link
+                && eligible.iter().any(|r| p.starts_with(r))
+                && !crate::import::LocalImportTransfer::linkable_sources(
+                    std::slice::from_ref(&p),
+                    &roots,
+                )
+                .is_empty()
+            {
+                CaptureInput::LinkedFilePath(p)
+            } else {
+                CaptureInput::FilePath(p)
+            }
+        };
         if let Some(fid) = target_folder_id {
             if self.db.folder(fid)?.is_none() {
                 return Err(CoreError::NotFound(format_swift_uuid(&fid)));
@@ -2030,7 +2073,7 @@ impl LiveCharkleEngine {
                 // Single loose file: preserve strict error propagation.
                 let created = self
                     .ingest(
-                        files.into_iter().map(CaptureInput::FilePath).collect(),
+                        files.into_iter().map(&as_input).collect(),
                         group_folder_id,
                         target_board_id,
                     )
@@ -2044,7 +2087,7 @@ impl LiveCharkleEngine {
             for file_path in files {
                 match self
                     .ingest(
-                        vec![CaptureInput::FilePath(file_path.clone())],
+                        vec![as_input(file_path.clone())],
                         group_folder_id,
                         target_board_id,
                     )
@@ -2698,7 +2741,15 @@ impl LiveCharkleEngine {
 
     /// Permanently deletes assets, records tombstones + anti-respawn content fingerprints,
     /// and removes cached original + thumbnail files.
-    pub fn permanently_delete_assets(&self, ids: &[Uuid]) -> CoreResult<()> {
+    pub fn permanently_delete_assets(&self, ids: &[Uuid]) -> CoreResult<PermanentDeleteResult> {
+        self.delete_with_scope(ids, PermanentDeleteScope::TrashedOnly)
+    }
+
+    fn delete_with_scope(
+        &self,
+        ids: &[Uuid],
+        scope: PermanentDeleteScope,
+    ) -> CoreResult<PermanentDeleteResult> {
         let config = self.sync_config();
         let root_segments: Vec<&str> = config
             .root_folder_name
@@ -2712,32 +2763,23 @@ impl LiveCharkleEngine {
             root_segments.join("/")
         };
 
-        let unique_ids: HashSet<Uuid> = ids.iter().copied().collect();
-        let mut precomputed_md5: HashMap<Uuid, String> = HashMap::new();
-        let mut precomputed_names: HashMap<Uuid, String> = HashMap::new();
-        for &id in &unique_ids {
-            if let Some(asset) = self.db.asset(id)? {
-                precomputed_names.insert(id, asset.file_name.clone());
-                if let Some(cached) = self.media.cached_original(&asset) {
-                    if let Ok(digest) = MediaPipeline::digests(&cached) {
-                        precomputed_md5.insert(id, digest.md5);
-                    }
-                }
-            }
-        }
-
-        let deleted =
+        let mut names = HashMap::new();
+        let result =
             self.db
-                .permanently_delete_assets_locally(ids, &root_prefix, &precomputed_md5)?;
-
-        let _ = self
-            .media
-            .remove_files_for_ids_with_names(&unique_ids, Some(&precomputed_names));
-        let _ = self.media.cleanup_deleted_media(&self.db);
-        if deleted > 0 {
+                .permanently_delete_assets_locally(ids, &root_prefix, scope, |asset| {
+                    names.insert(asset.id, asset.file_name.clone());
+                    let path = self.media.cached_original(asset)?;
+                    MediaPipeline::digests(&path).ok().map(|d| d.md5)
+                })?;
+        if !result.deleted_ids.is_empty() {
+            let deleted = result.deleted_ids.iter().copied().collect();
+            let _ = self
+                .media
+                .remove_files_for_ids_with_names(&deleted, Some(&names));
+            let _ = self.media.cleanup_deleted_media(&self.db);
             self.emit(EngineEvent::LibraryChanged);
         }
-        Ok(())
+        Ok(result)
     }
 
     /// Updates `last_opened_at` locally without emitting a cloud sync operation, and refreshes
@@ -3029,7 +3071,7 @@ impl LiveCharkleEngine {
 
         if disposal == DuplicateDisposalMode::PermanentlyDelete && !permanent_delete_ids.is_empty()
         {
-            self.permanently_delete_assets(&permanent_delete_ids)?;
+            self.delete_with_scope(&permanent_delete_ids, PermanentDeleteScope::Deduplication)?;
             let mut cache_map = self.load_dedup_cache_snapshot();
             let mut changed = false;
             for rid in &permanent_delete_ids {
@@ -5492,14 +5534,6 @@ impl LiveCharkleEngine {
             .map(|item| item.asset_id)
             .collect();
         self.release_bookmark_local_videos(&ids, include_pinned)
-    }
-
-    pub async fn seed_sample_library_if_empty(&self) -> CoreResult<bool> {
-        let seeded = SampleLibrarySeeder::seed_if_empty(&self.db, &self.media).await?;
-        if seeded {
-            self.emit(EngineEvent::LibraryChanged);
-        }
-        Ok(seeded)
     }
 
     // =========================================================================

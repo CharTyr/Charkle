@@ -1166,6 +1166,7 @@ impl AssetChanges {
         "id",
         "tags",
         "isLocalOriginalCached",
+        "linkedOriginalPath",
         "updatedAt",
         "updatedHLC",
     ];

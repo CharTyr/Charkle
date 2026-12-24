@@ -122,6 +122,7 @@ import {
   type ICloudDriveAvailability,
   type InboxTriageRecommendation,
   type LocalImportMode,
+  formatLinkedImportSummary,
   type LocalImportMoveReport,
   type MaterialPackageImportResult,
   type MediaKind,
@@ -235,6 +236,7 @@ export interface CharkleEventHandlers {
   onShelfSettings?: (settings: ShelfSettings) => void;
   onShelfDragHover?: (payload: { active: boolean; count: number }) => void;
   onShelfDropStatus?: (payload: { phase: 'processing' | 'done' | 'error'; message: string }) => void;
+  onLeaveCheck?: (kind: GuardedExitKind) => void;
   onMainOpenAsset?: (payload: { assetId: string; openQuickLook: boolean }) => void | Promise<void>;
   onDeepLinkNavigate?: (payload: DeepLinkPayload) => void;
   onMoodboardAgentStep?: (step: MoodboardAgentStep) => void;
@@ -252,10 +254,23 @@ export interface CharkleEventHandlers {
   onSyncContentConflictsResolved?: (payload: { count: number }) => void;
   onAppPreferencesChanged?: (prefs: AppPreferences) => void;
   onLocalImportMoveReport?: (report: LocalImportMoveReport) => void;
+  onLinkedOriginalFocus?: () => string[];
   onOriginalDownloadBatches?: (batches: OriginalDownloadBatchSnapshot[]) => void;
   onOriginalDownloadSummary?: (event: OriginalDownloadSummaryEvent) => void;
   onOriginalDownloadBackgroundStatus?: (event: OriginalDownloadBackgroundStatusEvent) => void;
 }
+
+export type GuardedExitKind = 'windowClose' | 'minimalMode' | 'appQuit';
+export interface StartupFailure {
+  title: string;
+  stage: string;
+  reasonCode: string;
+  summary: string;
+  technicalDetail: string;
+  libraryDir: string;
+  databasePath: string;
+}
+export type StartupMode = { mode: 'ready' } | { mode: 'recovery'; failure: StartupFailure };
 
 export interface CharkleTransport {
   readonly kind: 'tauri' | 'mock';
@@ -273,13 +288,13 @@ export interface CharkleTransport {
   // Assets
   fetchAssets(criteria: FilterCriteria): Promise<AssetRecord[]>;
   fetchAsset(id: string): Promise<AssetRecord | null>;
-  ingestFiles(paths: string[], targetFolderId?: string | null, targetBoardId?: string | null): Promise<AssetRecord[]>;
+  ingestFiles(paths: string[], targetFolderId?: string | null, targetBoardId?: string | null, importMode?: LocalImportMode): Promise<AssetRecord[]>;
   ingestUrl(url: string, title?: string | null, notes?: string | null, targetFolderId?: string | null, targetBoardId?: string | null): Promise<AssetRecord[]>;
   ingestText(title: string, text: string, sourceUrl?: string | null, targetFolderId?: string | null, targetBoardId?: string | null): Promise<AssetRecord[]>;
   ingestSwatch(hex: string, title?: string | null, targetFolderId?: string | null, targetBoardId?: string | null): Promise<AssetRecord[]>;
   ingestImageBase64(dataBase64: string, suggestedName: string, sourceUrl?: string | null, targetFolderId?: string | null, targetBoardId?: string | null): Promise<AssetRecord[]>;
   updateAssets(patch: AssetBatchPatch): Promise<AssetRecord[]>;
-  permanentlyDeleteAssets(ids: string[]): Promise<void>;
+  permanentlyDeleteAssets(ids: string[]): Promise<PermanentDeleteResult>;
   markAssetOpened(id: string): Promise<AssetRecord | null>;
   similarAssets(assetId: string, limit?: number): Promise<ScoredAsset[]>;
   suggestFolder(assetId: string): Promise<FolderSuggestion | null>;
@@ -369,7 +384,12 @@ export interface CharkleTransport {
   saveBoard(doc: MoodboardDocument, base?: MoodboardDocument): Promise<MoodboardDocument>;
   deleteBoard(id: string): Promise<void>;
   setBoardPinnedOffline(id: string, pinned: boolean): Promise<MoodboardDocument>;
-  seedSampleLibraryIfEmpty(): Promise<boolean>;
+  getStartupState(): Promise<StartupMode>;
+  retryOpenLibrary(): Promise<StartupMode>;
+  openLibraryLocation(): Promise<void>;
+  quitFromRecovery(): Promise<void>;
+  setMoodboardDirty(dirty: boolean): Promise<void>;
+  completeGuardedExit(kind: GuardedExitKind): Promise<void>;
 
   // Media Cache & System Actions
   cacheStats(): Promise<CacheStats>;
@@ -495,7 +515,8 @@ export interface CharkleTransport {
   setAppPreferences(preferences: AppPreferences): Promise<AppPreferences>;
   readClipboardFilePaths(): Promise<string[]>;
   takeMainDropModifierOverride(): Promise<LocalImportMode | null>;
-  filterMovableImportSources(paths: string[]): Promise<string[]>;
+  linkedOriginalAvailable(id: string): Promise<boolean>;
+  inspectLocalImportSources(paths: string[]): Promise<{ movable: string[]; linkable: string[] }>;
   trashVerifiedImportSources(
     sources: string[],
     importedHashes: string[],
@@ -681,8 +702,8 @@ export class TauriTransport implements CharkleTransport {
     return invoke('fetch_asset', { id });
   }
 
-  ingestFiles(paths: string[], targetFolderId?: string | null, targetBoardId?: string | null): Promise<AssetRecord[]> {
-    return invoke('ingest_files', { paths, targetFolderId: targetFolderId ?? null, targetBoardId: targetBoardId ?? null });
+  ingestFiles(paths: string[], targetFolderId?: string | null, targetBoardId?: string | null, importMode?: LocalImportMode): Promise<AssetRecord[]> {
+    return invoke('ingest_files', { paths, importMode: importMode ?? null, targetFolderId: targetFolderId ?? null, targetBoardId: targetBoardId ?? null });
   }
 
   ingestUrl(url: string, title?: string | null, notes?: string | null, targetFolderId?: string | null, targetBoardId?: string | null): Promise<AssetRecord[]> {
@@ -705,7 +726,7 @@ export class TauriTransport implements CharkleTransport {
     return invoke('update_assets', { patch });
   }
 
-  permanentlyDeleteAssets(ids: string[]): Promise<void> {
+  permanentlyDeleteAssets(ids: string[]): Promise<PermanentDeleteResult> {
     return invoke('permanently_delete_assets', { ids });
   }
 
@@ -983,9 +1004,12 @@ export class TauriTransport implements CharkleTransport {
     return invoke('set_board_pinned_offline', { id, pinned });
   }
 
-  seedSampleLibraryIfEmpty(): Promise<boolean> {
-    return invoke('seed_sample_library_if_empty');
-  }
+  getStartupState(): Promise<StartupMode> { return invoke('get_startup_state'); }
+  retryOpenLibrary(): Promise<StartupMode> { return invoke('retry_open_library'); }
+  openLibraryLocation(): Promise<void> { return invoke('open_library_location'); }
+  quitFromRecovery(): Promise<void> { return invoke('quit_from_recovery'); }
+  setMoodboardDirty(dirty: boolean): Promise<void> { return invoke('set_moodboard_dirty', { dirty }); }
+  completeGuardedExit(kind: GuardedExitKind): Promise<void> { return invoke('complete_guarded_exit', { kind }); }
 
   cacheStats(): Promise<CacheStats> {
     return invoke('cache_stats');
@@ -1409,8 +1433,12 @@ export class TauriTransport implements CharkleTransport {
     return invoke('take_main_drop_modifier_override');
   }
 
-  filterMovableImportSources(paths: string[]): Promise<string[]> {
-    return invoke('filter_movable_import_sources', { paths });
+  linkedOriginalAvailable(id: string): Promise<boolean> {
+    return invoke('linked_original_available', { id });
+  }
+
+  inspectLocalImportSources(paths: string[]): Promise<{ movable: string[]; linkable: string[] }> {
+    return invoke('inspect_local_import_sources', { paths });
   }
 
   trashVerifiedImportSources(
@@ -1800,6 +1828,15 @@ export class TauriTransport implements CharkleTransport {
     if (receivesMainActions) {
       registrations.push(() => listen('main:actions-available', drainMainActions));
     }
+    if (handlers.onLeaveCheck) {
+      registrations.push(() =>
+        listen<{ kind: GuardedExitKind; nonce: number }>('app:request-leave-check', ({ payload }) => {
+          if (disposed) return;
+          void invoke('ack_leave_check', { nonce: payload.nonce });
+          handlers.onLeaveCheck?.(payload.kind);
+        }),
+      );
+    }
     if (handlers.onLibraryChanged) {
       registrations.push(() =>
         listen('library:changed', () => {
@@ -1832,6 +1869,15 @@ export class TauriTransport implements CharkleTransport {
       registrations.push(() =>
         listen<LocalImportMoveReport>('local-import:move-report', (e) => {
           if (!disposed) handlers.onLocalImportMoveReport?.(e.payload);
+        }),
+      );
+    }
+    if (handlers.onLinkedOriginalFocus) {
+      registrations.push(() =>
+        listen('linked-original:focus', () => {
+          if (disposed) return;
+          const selected = handlers.onLinkedOriginalFocus?.() ?? [];
+          void invoke('refresh_linked_originals', { selected }).catch(() => {});
         }),
       );
     }
@@ -2065,7 +2111,7 @@ function makeUuid(): string {
   );
 }
 
-function makeSvgDataUrl(bg: string, accent: string, title: string, w = 480, h = 360): string {
+export function makeSvgDataUrl(bg: string, accent: string, title: string, w = 480, h = 360): string {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="100%" height="100%" fill="${bg}"/><circle cx="${Math.round(w * 0.65)}" cy="${Math.round(h * 0.38)}" r="${Math.round(Math.min(w, h) * 0.25)}" fill="${accent}" opacity="0.85"/><text x="24" y="${h - 28}" fill="#ffffff" font-family="sans-serif" font-size="16" opacity="0.72">${title.replace(/[<>&]/g, '')}</text></svg>`;
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
@@ -2121,228 +2167,19 @@ export class InMemoryMockTransport implements CharkleTransport {
     syncEmbeddings: true,
   };
 
+  static testLibrary?: () => {
+    assets: AssetRecord[];
+    folders: FolderRecord[];
+    smartFolders: SmartFolderRecord[];
+    boards: MoodboardDocument[];
+    thumbs: Map<string, string>;
+    textContent: Map<string, string>;
+  };
+
   constructor(seed = true) {
-    if (seed) {
-      this.seedSync();
+    if (seed && InMemoryMockTransport.testLibrary) {
+      Object.assign(this, InMemoryMockTransport.testLibrary());
     }
-  }
-
-  private seedSync() {
-    const now = msToCocoaSeconds(Date.now());
-    const fUi: FolderRecord = {
-      id: '10000000-0000-4000-8000-000000000001',
-      name: 'UI Inspiration',
-      parentID: null,
-      sortOrder: 0,
-      assetCount: 2,
-      colorHex: '#2A60E0',
-      customSymbol: 'sf:paintbrush.fill',
-      createdAt: now,
-      updatedAt: now,
-    };
-    const fTypo: FolderRecord = {
-      id: '10000000-0000-4000-8000-000000000002',
-      name: 'Typography',
-      parentID: fUi.id,
-      sortOrder: 0,
-      assetCount: 1,
-      colorHex: '#E04F44',
-      customSymbol: null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.folders = [fUi, fTypo];
-
-    const a1: AssetRecord = {
-      id: '20000000-0000-4000-8000-000000000001',
-      contentHash: 'hash1',
-      folderID: null,
-      mediaKind: 'image',
-      mimeType: 'image/png',
-      title: '暖调建筑海报参考',
-      fileName: 'warm-poster.png',
-      notes: '低角度自然光阴影与瑞士排版节奏',
-      tags: ['海报', '暖色调', '建筑'],
-      suggestedTags: ['editorial'],
-      rating: 5,
-      pixelWidth: 1200,
-      pixelHeight: 1600,
-      fileSizeBytes: 245_000,
-      dominantColors: [
-        { hex: '#BA6B55', l: 55, a: 28, b: 22, proportion: 0.55 },
-        { hex: '#F2ECE3', l: 93, a: 1, b: 5, proportion: 0.45 },
-      ],
-      waveformPeaks: [],
-      richMetadata: {
-        photoExif: {
-          cameraMake: 'Fujifilm',
-          cameraModel: 'X-T5',
-          lensModel: 'XF35mmF1.4 R',
-          exposureTime: '1/250s',
-          fNumber: 2.0,
-          iso: 160,
-          focalLengthMM: 35,
-        },
-        aiGeneration: {
-          generator: 'ComfyUI',
-          prompt: 'warm limestone courtyard, morning shadow, minimalist architecture',
-          negativePrompt: 'blurry, oversaturated',
-          modelName: 'flux1-dev',
-          sampler: 'euler',
-          steps: 24,
-          cfgScale: 6.5,
-          seed: '424242',
-          loras: ['arch_light_v2'],
-          extraParameters: {},
-        },
-      },
-      pinnedOffline: true,
-      isLocalOriginalCached: true,
-      isTrashed: false,
-      createdAt: now - 3600,
-      updatedAt: now - 3600,
-      updatedHLC: 1,
-    };
-    const a2: AssetRecord = {
-      id: '20000000-0000-4000-8000-000000000002',
-      contentHash: 'hash2',
-      folderID: fUi.id,
-      mediaKind: 'webBookmark',
-      mimeType: 'text/uri-list',
-      title: 'tauri-apps/tauri',
-      fileName: 'tauri-apps-tauri.url',
-      notes: 'Build smaller, faster, and more secure desktop applications',
-      tags: ['GitHub', 'Rust'],
-      suggestedTags: [],
-      rating: 4,
-      pixelWidth: 1280,
-      pixelHeight: 640,
-      fileSizeBytes: 120,
-      dominantColors: [{ hex: '#2A60E0', l: 44, a: 18, b: -58, proportion: 1.0 }],
-      waveformPeaks: [],
-      sourceURL: 'https://github.com/tauri-apps/tauri',
-      sourceDomain: 'github.com',
-      richMetadata: {
-        githubRepo: {
-          owner: 'tauri-apps',
-          repo: 'tauri',
-          fullName: 'tauri-apps/tauri',
-          description: 'Build smaller, faster, and more secure desktop applications.',
-          language: 'Rust',
-          stars: 92000,
-          forks: 2800,
-          openIssues: 420,
-          license: 'MIT / Apache-2.0',
-          topics: ['rust', 'webview', 'desktop'],
-          readmeMarkdown: '# Tauri\n\nBuild native Windows desktop applications with Rust + WebView2.',
-        },
-      },
-      pinnedOffline: false,
-      isLocalOriginalCached: true,
-      isTrashed: false,
-      createdAt: now - 1800,
-      updatedAt: now - 1800,
-      updatedHLC: 2,
-    };
-    const a3: AssetRecord = {
-      id: '20000000-0000-4000-8000-000000000003',
-      contentHash: 'hash3',
-      folderID: fTypo.id,
-      mediaKind: 'document',
-      mimeType: 'text/markdown',
-      title: '设计系统笔记',
-      fileName: 'design-notes.md',
-      notes: '中英文排版与中性画布原则',
-      tags: ['排版'],
-      suggestedTags: [],
-      rating: 4,
-      pixelWidth: 800,
-      pixelHeight: 1000,
-      fileSizeBytes: 1024,
-      dominantColors: [{ hex: '#1E2024', l: 13, a: 0, b: -2, proportion: 1.0 }],
-      waveformPeaks: [],
-      richMetadata: {
-        isMarkdown: true,
-        textExcerpt: '# Charkle\n\n90–95% 中性画布，作品绝对主角。',
-      },
-      pinnedOffline: false,
-      isLocalOriginalCached: true,
-      isTrashed: false,
-      createdAt: now - 900,
-      updatedAt: now - 900,
-      updatedHLC: 3,
-    };
-    const a4: AssetRecord = {
-      id: '20000000-0000-4000-8000-000000000004',
-      contentHash: 'hash4',
-      folderID: fUi.id,
-      mediaKind: 'image',
-      mimeType: 'image/png',
-      title: '超长信息图预览',
-      fileName: 'long-strip-ui.png',
-      notes: '长条形网页落地页截图',
-      tags: ['landing-page'],
-      suggestedTags: [],
-      rating: 5,
-      pixelWidth: 800,
-      pixelHeight: 2800,
-      fileSizeBytes: 620_000,
-      dominantColors: [{ hex: '#3D5A80', l: 38, a: -2, b: -24, proportion: 1.0 }],
-      waveformPeaks: [],
-      pinnedOffline: false,
-      isLocalOriginalCached: true,
-      isTrashed: false,
-      createdAt: now - 300,
-      updatedAt: now - 300,
-      updatedHLC: 4,
-    };
-
-    this.assets = [a1, a2, a3, a4];
-    this.textContent.set(a3.id, '# Charkle 设计系统笔记\n\n- 90–95% 中性画布\n- 严禁紫罗兰渐变\n- 4pt 网格与同心圆角');
-    this.thumbs.set(a1.id, makeSvgDataUrl('#BA6B55', '#F2ECE3', a1.title, 400, 533));
-    this.thumbs.set(a2.id, makeSvgDataUrl('#141824', '#2A60E0', a2.title, 520, 260));
-    this.thumbs.set(a3.id, makeSvgDataUrl('#1E2024', '#5B8DEF', a3.title, 400, 500));
-    this.thumbs.set(a4.id, makeSvgDataUrl('#192438', '#4E7D96', a4.title, 400, 1400));
-
-    this.smartFolders = [
-      {
-        id: '30000000-0000-4000-8000-000000000001',
-        name: '高分精选',
-        colorHex: '#2A60E0',
-        rule: {
-          matchMode: 'all',
-          tags: [],
-          descriptionQuery: '',
-          colorHexes: [],
-          colorTolerance: 24,
-          mediaKinds: [],
-          minRating: 5,
-        },
-        sortOrder: 0,
-        createdAt: now,
-        updatedAt: now,
-      },
-    ];
-
-    this.boards = [
-      {
-        id: '40000000-0000-4000-8000-000000000001',
-        title: '光、纸与泥 · Light, Paper & Clay',
-        subtitle: '材质与构图参考',
-        mode: { freeform: {} },
-        nodes: [],
-        connectors: [],
-        inkStrokes: [],
-        extractedPalette: a1.dominantColors,
-        candidateAssetIDs: [a1.id],
-        pinnedOffline: false,
-        viewportCenter: { x: 480, y: 320 },
-        viewportZoom: 1,
-        createdAt: now,
-        updatedAt: now,
-        updatedHLC: 1,
-      },
-    ];
   }
 
   thumbnailUrl(assetId: string): string {
@@ -2448,7 +2285,8 @@ export class InMemoryMockTransport implements CharkleTransport {
     return this.assets.find((a) => a.id === id) ?? null;
   }
 
-  async ingestFiles(paths: string[], targetFolderId?: string | null): Promise<AssetRecord[]> {
+  async ingestFiles(paths: string[], targetFolderId?: string | null, _boardId?: string | null, importMode?: LocalImportMode): Promise<AssetRecord[]> {
+    const eligible = importMode === 'link' ? (await this.inspectLocalImportSources(paths)).linkable : [];
     const now = msToCocoaSeconds(Date.now());
     const created = paths.map((p) => {
       const name = p.split(/[\\/]/).pop() ?? 'Untitled.png';
@@ -2456,6 +2294,7 @@ export class InMemoryMockTransport implements CharkleTransport {
       const asset: AssetRecord = {
         id,
         contentHash: id,
+        linkedOriginalPath: eligible.includes(p) ? p : null,
         folderID: targetFolderId ?? null,
         mediaKind: 'image',
         mimeType: 'image/png',
@@ -2754,9 +2593,14 @@ export class InMemoryMockTransport implements CharkleTransport {
     return changed;
   }
 
-  async permanentlyDeleteAssets(ids: string[]): Promise<void> {
-    const del = new Set(ids);
-    this.assets = this.assets.filter((a) => !del.has(a.id));
+  async permanentlyDeleteAssets(ids: string[]): Promise<PermanentDeleteResult> {
+    const requested = new Set(ids);
+    const matched = this.assets.filter((a) => requested.has(a.id));
+    const deletedIds = matched.filter((a) => a.isTrashed).map((a) => a.id);
+    const skippedNonTrashedIds = matched.filter((a) => !a.isTrashed).map((a) => a.id);
+    this.assets = this.assets.filter((a) => !a.isTrashed || !requested.has(a.id));
+    return { deletedIds, deletedCount: deletedIds.length, skippedNonTrashedIds,
+      skippedNonTrashedCount: skippedNonTrashedIds.length, notFoundCount: requested.size - matched.length };
   }
 
   async markAssetOpened(id: string): Promise<AssetRecord | null> {
@@ -3073,9 +2917,12 @@ export class InMemoryMockTransport implements CharkleTransport {
     return { ...b };
   }
 
-  async seedSampleLibraryIfEmpty(): Promise<boolean> {
-    return false;
-  }
+  async getStartupState(): Promise<StartupMode> { return { mode: 'ready' }; }
+  async retryOpenLibrary(): Promise<StartupMode> { return { mode: 'ready' }; }
+  async openLibraryLocation(): Promise<void> {}
+  async quitFromRecovery(): Promise<void> {}
+  async setMoodboardDirty(): Promise<void> {}
+  async completeGuardedExit(): Promise<void> {}
 
   async cacheStats(): Promise<CacheStats> {
     const downloadedVideos = this.assets.filter(
@@ -5192,6 +5039,7 @@ export class InMemoryMockTransport implements CharkleTransport {
     | ((assetIds: string[]) => OpenWithDefaultAppResult | Promise<OpenWithDefaultAppResult>)
     | null = null;
   public mockRenameOriginalFileError: string | null = null;
+  public mockLinkableSourceFilter: ((paths: string[]) => string[]) | null = null;
   public mockMovableSourceFilter: ((paths: string[]) => string[]) | null = null;
   public mockTrashVerifiedHandler:
     | ((sources: string[], importedHashes: string[]) => LocalImportMoveReport)
@@ -5283,11 +5131,15 @@ export class InMemoryMockTransport implements CharkleTransport {
     return val;
   }
 
-  async filterMovableImportSources(paths: string[]): Promise<string[]> {
-    if (this.mockMovableSourceFilter) {
-      return this.mockMovableSourceFilter(paths);
-    }
-    return [...paths];
+  async linkedOriginalAvailable(id: string): Promise<boolean> {
+    return Boolean((await this.fetchAsset(id))?.isLocalOriginalCached);
+  }
+
+  async inspectLocalImportSources(paths: string[]): Promise<{ movable: string[]; linkable: string[] }> {
+    return {
+      movable: this.mockMovableSourceFilter?.(paths) ?? [...paths],
+      linkable: this.mockLinkableSourceFilter?.(paths) ?? paths.filter((p) => !/\.(pur|eaglepack|library)$/i.test(p)),
+    };
   }
 
   async trashVerifiedImportSources(
@@ -5318,6 +5170,8 @@ export class InMemoryMockTransport implements CharkleTransport {
       const created = await this.ingestFiles(
         this.mockClipboardFilePaths,
         targetFolderId ?? null,
+        targetBoardId,
+        overrideMode ?? this.mockAppPreferences.localImportMode,
       );
       const shouldMove =
         overrideMode === 'move' ||
@@ -5329,7 +5183,7 @@ export class InMemoryMockTransport implements CharkleTransport {
               created.map((a) => a.contentHash),
             )
           : null;
-      return { count: created.length, moveReport };
+      return { count: created.length, moveReport, linkSummary: formatLinkedImportSummary(created) };
     }
     const count = await this.collectClipboardNow(targetFolderId ?? null);
     return { count, moveReport: null };
@@ -7025,7 +6879,7 @@ export class InMemoryMockTransport implements CharkleTransport {
 
 let activeTransport: CharkleTransport = isTauriRuntime()
   ? new TauriTransport()
-  : new InMemoryMockTransport(true);
+  : new InMemoryMockTransport(false);
 
 export function getTransport(): CharkleTransport {
   return activeTransport;
@@ -7033,4 +6887,12 @@ export function getTransport(): CharkleTransport {
 
 export function setTransport(transport: CharkleTransport): void {
   activeTransport = transport;
+}
+
+export interface PermanentDeleteResult {
+  deletedIds: string[];
+  deletedCount: number;
+  skippedNonTrashedIds: string[];
+  skippedNonTrashedCount: number;
+  notFoundCount: number;
 }

@@ -210,6 +210,7 @@ impl AppPreferences {
 pub struct CollectClipboardResult {
     pub count: usize,
     pub move_report: Option<LocalImportMoveReport>,
+    pub link_summary: Option<String>,
 }
 
 /// Formats the canonical move-result summary copy (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.6).
@@ -234,6 +235,24 @@ pub fn format_local_import_move_summary(report: &LocalImportMoveReport) -> Optio
     }
 }
 
+fn link_summary(assets: &[AssetRecord]) -> Option<String> {
+    let linked = assets
+        .iter()
+        .filter(|a| a.linked_original_path.is_some())
+        .count();
+    if linked == 0 {
+        return None;
+    }
+    Some(if linked == assets.len() {
+        format!("已连接导入 {linked} 项素材，原文件保留在原目录")
+    } else {
+        format!(
+            "已连接导入 {linked} 项素材，其余 {} 项已复制入库",
+            assets.len() - linked
+        )
+    })
+}
+
 async fn execute_background_local_move_if_needed(
     engine: &Arc<LiveCharkleEngine>,
     sources: &[PathBuf],
@@ -241,7 +260,10 @@ async fn execute_background_local_move_if_needed(
     preference: LocalImportMode,
     override_mode: Option<LocalImportMode>,
 ) -> Option<LocalImportMoveReport> {
-    if sources.is_empty() || created.is_empty() {
+    if override_mode.unwrap_or(preference) != LocalImportMode::Move
+        || sources.is_empty()
+        || created.is_empty()
+    {
         return None;
     }
     let protected = engine.local_import_protected_roots();
@@ -488,8 +510,6 @@ fn resolve_shelf_target(state: &AppState) -> (Option<Uuid>, Option<Uuid>, String
 /// and the Minimal Background Shelf Mode close-request hook onto the `"main"` window.
 pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
-    crate::original_media_win::install(main_win);
-    #[cfg(target_os = "windows")]
     if let Ok(hwnd) = main_win.hwnd() {
         let raw = hwnd.0 as isize;
         // Install the Win32 subclass BEFORE apply_window_chrome so SWP_FRAMECHANGED,
@@ -513,6 +533,9 @@ pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
 
     let app_for_events = app.clone();
     main_win.on_window_event(move |event| match event {
+        tauri::WindowEvent::Focused(true) => {
+            let _ = app_for_events.emit_to("main", "linked-original:focus", ());
+        }
         tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { .. }) => {
             let modifier_override = sample_async_drop_modifier_override();
             if let Some(state) = app_for_events.try_state::<AppState>() {
@@ -537,14 +560,20 @@ pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
             }
         }
         tauri::WindowEvent::CloseRequested { api, .. } => {
-            let state = app_for_events.state::<AppState>();
+            let Some(state) = app_for_events.try_state::<AppState>() else {
+                return;
+            };
             let explicit = state.explicit_quit.load(Ordering::SeqCst);
             let auto_minimal = state
                 .shelf_settings
                 .lock()
                 .map(|cfg| cfg.minimal_mode)
                 .unwrap_or(false);
-            if auto_minimal && !explicit {
+            if !explicit
+                && request_leave_check(&app_for_events, &state, GuardedExitKind::WindowClose)
+            {
+                api.prevent_close();
+            } else if auto_minimal && !explicit {
                 api.prevent_close();
                 enter_minimal_mode_session(&app_for_events);
             } else {
@@ -559,6 +588,93 @@ pub fn configure_main_window(app: &AppHandle, main_win: &tauri::WebviewWindow) {
         }
         _ => {}
     });
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GuardedExitKind {
+    WindowClose,
+    MinimalMode,
+    AppQuit,
+}
+
+#[derive(Default)]
+pub struct LeaveCheck {
+    nonce: u64,
+    awaiting_ack: Option<Instant>,
+}
+#[tauri::command]
+pub fn set_moodboard_dirty(state: tauri::State<'_, AppState>, dirty: bool) {
+    state.moodboard_dirty.store(dirty, Ordering::SeqCst);
+    if !dirty {
+        state
+            .leave_check
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .awaiting_ack = None;
+    }
+}
+#[tauri::command]
+pub fn ack_leave_check(state: tauri::State<'_, AppState>, nonce: u64) {
+    let mut check = state.leave_check.lock().unwrap_or_else(|e| e.into_inner());
+    if check.nonce == nonce {
+        check.awaiting_ack = None;
+    }
+}
+fn request_leave_check(app: &AppHandle, state: &AppState, kind: GuardedExitKind) -> bool {
+    if !state.moodboard_dirty.load(Ordering::SeqCst) || app.get_webview_window("main").is_none() {
+        return false;
+    }
+    let mut check = state.leave_check.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sent) = check.awaiting_ack {
+        // A second explicit attempt can close a hung WebView, never a timer by itself.
+        if sent.elapsed() >= Duration::from_secs(2) {
+            check.awaiting_ack = None;
+            state.moodboard_dirty.store(false, Ordering::SeqCst);
+            return false;
+        }
+        return true;
+    }
+    check.nonce += 1;
+    let nonce = check.nonce;
+    check.awaiting_ack = Some(Instant::now());
+    drop(check);
+    show_or_focus_main_window(app);
+    let _ = app.emit_to(
+        "main",
+        "app:request-leave-check",
+        serde_json::json!({"kind":kind,"nonce":nonce}),
+    );
+    true
+}
+fn request_app_quit(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if !request_leave_check(app, &state, GuardedExitKind::AppQuit) {
+        state.explicit_quit.store(true, Ordering::SeqCst);
+        app.exit(0);
+    }
+}
+#[tauri::command]
+pub fn complete_guarded_exit(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    kind: GuardedExitKind,
+) -> Result<(), String> {
+    if request_leave_check(&app, &state, kind) {
+        return Ok(());
+    }
+    match kind {
+        GuardedExitKind::WindowClose => {
+            if let Some(win) = app.get_webview_window("main") {
+                win.close().map_err(|e| e.to_string())?;
+            }
+        }
+        GuardedExitKind::MinimalMode => {
+            set_minimal_mode_state(&app, true)?;
+        }
+        GuardedExitKind::AppQuit => request_app_quit(&app),
+    }
+    Ok(())
 }
 
 pub fn current_shelf_dock_edge(state: &AppState) -> ShelfDockEdge {
@@ -616,6 +732,12 @@ pub fn enter_minimal_mode_session(app: &AppHandle) {
         let _ = ensure_shelf_window_async(&handle).await;
         let ui_handle = handle.clone();
         let _ = handle.run_on_main_thread(move || {
+            let state = ui_handle.state::<AppState>();
+            if !state.shelf_minimal_mode.load(Ordering::SeqCst)
+                || request_leave_check(&ui_handle, &state, GuardedExitKind::MinimalMode)
+            {
+                return;
+            }
             if let Some(main_win) = ui_handle.get_webview_window("main") {
                 let _ = main_win.destroy();
                 tracing::info!("Entered Minimal Background Shelf Mode (destroyed main window)");
@@ -628,6 +750,14 @@ pub fn enter_minimal_mode_session(app: &AppHandle) {
 
 /// Persists `ShelfSettings.minimal_mode` and transitions immediately into or out of Minimal Mode.
 pub fn set_minimal_mode_state(app: &AppHandle, enabled: bool) -> Result<ShelfSettings, String> {
+    let state = app.state::<AppState>();
+    if enabled && request_leave_check(app, &state, GuardedExitKind::MinimalMode) {
+        return Ok(state
+            .shelf_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone());
+    }
     let updated = {
         let state = app.state::<AppState>();
         let mut cfg = state
@@ -713,7 +843,14 @@ pub fn show_or_focus_main_window(app: &AppHandle) {
 
 /// Queues navigation before focusing or recreating the main window.
 pub fn show_or_focus_main_window_with_action(app: &AppHandle, action: Option<MainWindowAction>) {
-    let state = app.state::<AppState>();
+    let Some(state) = app.try_state::<AppState>() else {
+        if let Some(main) = app.get_webview_window("main") {
+            let _ = main.unminimize();
+            let _ = main.show();
+            let _ = main.set_focus();
+        }
+        return;
+    };
     state.shelf_minimal_mode.store(false, Ordering::SeqCst);
     if let Some(action) = action {
         let mut actions = state
@@ -775,6 +912,8 @@ pub fn show_or_focus_main_window_with_action(app: &AppHandle, action: Option<Mai
             Ok(main_win) => {
                 let ui_handle = handle.clone();
                 let _ = handle.run_on_main_thread(move || {
+                    #[cfg(target_os = "windows")]
+                    crate::original_media_win::install(&main_win);
                     configure_main_window(&ui_handle, &main_win);
                     crate::commands::window::attach_surface_change_emitter(&main_win);
                     let _ = main_win.show();
@@ -972,10 +1111,17 @@ fn ingest_shelf_dropped_files(
             .unwrap_or_default();
         let original_paths = paths.clone();
 
-        let res = state
-            .engine
-            .ingest_local_paths(paths, target_folder_id, target_board_id)
-            .await;
+        let res = if modifier_override.unwrap_or(preference) == LocalImportMode::Link {
+            state
+                .engine
+                .ingest_linked_local_paths(paths, target_folder_id, target_board_id)
+                .await
+        } else {
+            state
+                .engine
+                .ingest_local_paths(paths, target_folder_id, target_board_id)
+                .await
+        };
 
         let move_report = match &res {
             Ok(report) if !report.assets.is_empty() => {
@@ -1053,6 +1199,9 @@ fn ingest_shelf_dropped_files(
                 } else {
                     format!("已收入「{dest_label}」({count} 项)")
                 };
+                if let Some(summary) = link_summary(&report.assets) {
+                    message = summary;
+                }
                 if let Some(move_summary) = move_report
                     .as_ref()
                     .and_then(format_local_import_move_summary)
@@ -1868,6 +2017,7 @@ pub async fn collect_clipboard_into_library_with_mode(
         return Ok(CollectClipboardResult {
             count: 0,
             move_report: None,
+            link_summary: None,
         });
     };
 
@@ -1885,6 +2035,7 @@ pub async fn collect_clipboard_into_library_with_mode(
                 return Ok(CollectClipboardResult {
                     count: 0,
                     move_report: None,
+                    link_summary: None,
                 });
             }
             let state = app.state::<AppState>();
@@ -1894,11 +2045,18 @@ pub async fn collect_clipboard_into_library_with_mode(
                 .map(|p| p.local_import_mode)
                 .unwrap_or_default();
             let original_paths = paths.clone();
-            let report = state
-                .engine
-                .ingest_local_paths(paths, target_folder_id, target_board_id)
-                .await
-                .map_err(|e| e.to_string())?;
+            let report = if override_mode.unwrap_or(preference) == LocalImportMode::Link {
+                state
+                    .engine
+                    .ingest_linked_local_paths(paths, target_folder_id, target_board_id)
+                    .await
+            } else {
+                state
+                    .engine
+                    .ingest_local_paths(paths, target_folder_id, target_board_id)
+                    .await
+            }
+            .map_err(|e| e.to_string())?;
             let move_report = execute_background_local_move_if_needed(
                 &state.engine,
                 &original_paths,
@@ -1912,7 +2070,11 @@ pub async fn collect_clipboard_into_library_with_mode(
             }
             let count = report.assets.len().max(report.created_folders.len());
             let _ = app.emit("clipboard:collected", count);
-            return Ok(CollectClipboardResult { count, move_report });
+            return Ok(CollectClipboardResult {
+                count,
+                move_report,
+                link_summary: link_summary(&report.assets),
+            });
         }
         ClipboardSnapshot::Url { url } => CaptureInput::WebUrl {
             url,
@@ -1947,6 +2109,7 @@ pub async fn collect_clipboard_into_library_with_mode(
     Ok(CollectClipboardResult {
         count,
         move_report: None,
+        link_summary: None,
     })
 }
 
@@ -1966,7 +2129,9 @@ pub async fn collect_clipboard_with_shelf_target(app: AppHandle) {
                 state
                     .shelf_hold_until_ms
                     .store(now_epoch_ms().saturating_add(2400), Ordering::SeqCst);
-                let mut msg = format!("已收入「{dest_label}」({} 项)", result.count);
+                let mut msg = result
+                    .link_summary
+                    .unwrap_or_else(|| format!("已收入「{dest_label}」({} 项)", result.count));
                 if let Some(move_summary) = result
                     .move_report
                     .as_ref()
@@ -2214,11 +2379,7 @@ pub fn setup_system_tray(app: &AppHandle) -> Result<(), String> {
                     Some(MainWindowAction::CheckUpdates),
                 );
             }
-            "tray:quit" => {
-                let state = app_handle.state::<AppState>();
-                state.explicit_quit.store(true, Ordering::SeqCst);
-                app_handle.exit(0);
-            }
+            "tray:quit" => request_app_quit(app_handle),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

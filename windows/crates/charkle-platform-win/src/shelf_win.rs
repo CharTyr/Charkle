@@ -1032,10 +1032,17 @@ pub fn is_external_drag_active() -> bool {
 
 /// The shelf copies file/text data and can collect browser links advertised as LINK.
 #[cfg(any(target_os = "windows", test))]
-const fn select_drop_effect(allowed_effects: u32, is_url: bool) -> u32 {
+const fn select_drop_effect(allowed_effects: u32, is_url: bool, modifiers: u32) -> u32 {
     const COPY: u32 = 1;
     const LINK: u32 = 4;
-    if allowed_effects & COPY != 0 {
+    if allowed_effects & LINK != 0
+        && matches!(
+            ole_drop_modifier_override(modifiers),
+            Some(charkle_types::models::core::LocalImportMode::Link)
+        )
+    {
+        LINK
+    } else if allowed_effects & COPY != 0 {
         COPY
     } else if is_url && allowed_effects & LINK != 0 {
         LINK
@@ -2077,7 +2084,7 @@ impl ShelfDropPayload {
 }
 
 /// Maps Win32 OLE `IDropTarget` `grfKeyState` flags (`MK_CONTROL = 0x0008`, `MK_SHIFT = 0x0004`)
-/// to an explicit local-import mode override (`Ctrl` -> Copy, `Shift` -> Move, `Ctrl+Shift` or
+/// to an explicit local-import mode override (`Ctrl` -> Copy, `Shift` -> Move, `Ctrl+Shift` -> Link,
 /// neither -> `None`). `MK_ALT` never acts as a move modifier.
 pub const fn ole_drop_modifier_override(
     grf_key_state: u32,
@@ -2453,7 +2460,7 @@ mod drop_target {
         fn DragEnter(
             &self,
             pdataobj: windows::core::Ref<'_, IDataObject>,
-            _grfkeystate: MODIFIERKEYS_FLAGS,
+            grfkeystate: MODIFIERKEYS_FLAGS,
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
         ) -> windows::core::Result<()> {
@@ -2469,7 +2476,7 @@ mod drop_target {
                     let count = payload.item_count();
                     let is_url = matches!(payload, ShelfDropPayload::Url(_));
                     self.entered_payload.set(Some((count, is_url)));
-                    let chosen = DROPEFFECT(select_drop_effect(allowed.0, is_url));
+                    let chosen = DROPEFFECT(select_drop_effect(allowed.0, is_url, grfkeystate.0));
                     if chosen != DROPEFFECT_NONE {
                         (self.callback)(ShelfDropEvent::Enter { count });
                         self.hovering.set(true);
@@ -2482,7 +2489,7 @@ mod drop_target {
 
         fn DragOver(
             &self,
-            _grfkeystate: MODIFIERKEYS_FLAGS,
+            grfkeystate: MODIFIERKEYS_FLAGS,
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
         ) -> windows::core::Result<()> {
@@ -2492,7 +2499,7 @@ mod drop_target {
                 };
                 let allowed = std::mem::replace(effect, DROPEFFECT_NONE);
                 if let Some((count, is_url)) = self.entered_payload.get() {
-                    let chosen = DROPEFFECT(select_drop_effect(allowed.0, is_url));
+                    let chosen = DROPEFFECT(select_drop_effect(allowed.0, is_url, grfkeystate.0));
                     let accepted = chosen != DROPEFFECT_NONE;
                     match (self.hovering.replace(accepted), accepted) {
                         (false, true) => (self.callback)(ShelfDropEvent::Enter { count }),
@@ -2543,7 +2550,7 @@ mod drop_target {
                         // Always report COPY (or LINK for URLs) back to the OLE drag source so
                         // Explorer never deletes files before Charkle finishes SHA-256 verification
                         // and recoverable Recycle Bin disposal.
-                        let chosen = DROPEFFECT(select_drop_effect(allowed, is_url));
+                        let chosen = DROPEFFECT(select_drop_effect(allowed, is_url, grfkeystate.0));
                         if chosen != DROPEFFECT_NONE {
                             let modifier_override = ole_drop_modifier_override(grfkeystate.0);
                             (self.callback)(ShelfDropEvent::Drop {
@@ -3235,12 +3242,15 @@ mod tests {
 
     #[test]
     fn select_drop_effect_requires_copy_for_files_and_allows_browser_links() {
-        assert_eq!(select_drop_effect(1 | 2 | 4, false), 1);
-        assert_eq!(select_drop_effect(2, false), 0);
-        assert_eq!(select_drop_effect(4, false), 0);
-        assert_eq!(select_drop_effect(4, true), 4);
-        assert_eq!(select_drop_effect(2, true), 0);
-        assert_eq!(select_drop_effect(0, false), 0);
+        assert_eq!(select_drop_effect(1 | 2 | 4, false, 0), 1);
+        assert_eq!(select_drop_effect(1 | 2 | 4, false, 0x0c), 4);
+        assert_eq!(select_drop_effect(1 | 2, false, 0x04), 1);
+        assert_eq!(select_drop_effect(2, false, 0x0c), 0);
+        assert_eq!(select_drop_effect(2, false, 0), 0);
+        assert_eq!(select_drop_effect(4, false, 0), 0);
+        assert_eq!(select_drop_effect(4, true, 0), 4);
+        assert_eq!(select_drop_effect(2, true, 0), 0);
+        assert_eq!(select_drop_effect(0, false, 0), 0);
     }
 
     #[test]
@@ -3788,6 +3798,9 @@ mod tests {
             ole_drop_modifier_override(MK_SHIFT | MK_ALT),
             Some(LocalImportMode::Move)
         );
-        assert_eq!(ole_drop_modifier_override(MK_CONTROL | MK_SHIFT), None);
+        assert_eq!(
+            ole_drop_modifier_override(MK_CONTROL | MK_SHIFT),
+            Some(LocalImportMode::Link)
+        );
     }
 }

@@ -1124,7 +1124,7 @@ pub fn read_clipboard_file_paths() -> Vec<PathBuf> {
 /// (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.1):
 /// - `Ctrl` only -> `Some(LocalImportMode::Copy)`
 /// - `Shift` only -> `Some(LocalImportMode::Move)`
-/// - `Ctrl+Shift` or neither -> `None` (follow preference; `Alt` is ignored).
+/// - `Ctrl+Shift` -> Link; neither -> `None` (follow preference; `Alt` is ignored).
 pub fn sample_async_drop_modifier_override() -> Option<charkle_types::models::core::LocalImportMode>
 {
     #[cfg(target_os = "windows")]
@@ -1142,7 +1142,7 @@ pub fn sample_async_drop_modifier_override() -> Option<charkle_types::models::co
     }
 }
 
-/// Pure Windows drop-modifier mapping helper (`Ctrl` -> Copy, `Shift` -> Move, both/neither -> None).
+/// Pure Windows drop-modifier mapping helper (`Ctrl` -> Copy, `Shift` -> Move, both -> Link, neither -> None).
 pub const fn map_windows_drop_modifiers(
     ctrl: bool,
     shift: bool,
@@ -1151,6 +1151,7 @@ pub const fn map_windows_drop_modifiers(
     match (ctrl, shift) {
         (true, false) => Some(LocalImportMode::Copy),
         (false, true) => Some(LocalImportMode::Move),
+        (true, true) => Some(LocalImportMode::Link),
         _ => None,
     }
 }
@@ -1305,7 +1306,10 @@ mod tests {
             map_windows_drop_modifiers(false, true),
             Some(LocalImportMode::Move)
         );
-        assert_eq!(map_windows_drop_modifiers(true, true), None);
+        assert_eq!(
+            map_windows_drop_modifiers(true, true),
+            Some(LocalImportMode::Link)
+        );
     }
 
     #[test]

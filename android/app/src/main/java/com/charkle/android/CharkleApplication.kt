@@ -15,18 +15,15 @@ import com.charkle.android.core.AndroidDocumentTreeBridgeImpl
 import com.charkle.android.core.CharkleRepository
 import com.charkle.android.store.CharkleAppStore
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import uniffi.charkle_android_ffi.AndroidEngineHandle
 import java.io.File
 
 class CharkleApplication : Application(), SingletonImageLoader.Factory {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
-    private lateinit var engineDeferred: Deferred<AndroidEngineHandle>
 
     lateinit var vault: AndroidSecretVaultImpl
         private set
@@ -42,7 +39,7 @@ class CharkleApplication : Application(), SingletonImageLoader.Factory {
         val libraryRoot = File(filesDir, "Charkle")
         vault = AndroidSecretVaultImpl(this)
         // Defer native library load, SQLite WAL init, Tokio runtime & TLS setup off the main thread.
-        engineDeferred = appScope.async(Dispatchers.IO) {
+        repository = CharkleRepository(libraryRoot.absolutePath) {
             libraryRoot.mkdirs()
             AndroidEngineHandle.openWithPlatformBridges(
                 dataDir = libraryRoot.absolutePath,
@@ -52,11 +49,9 @@ class CharkleApplication : Application(), SingletonImageLoader.Factory {
                 documentTree = AndroidDocumentTreeBridgeImpl(this@CharkleApplication)
             )
         }
-        repository = CharkleRepository(engineDeferred, appScope)
         store = CharkleAppStore(applicationContext, repository, vault)
+        appScope.launch { repository.ensureOpen() }
     }
-
-    suspend fun awaitEngine(): AndroidEngineHandle = engineDeferred.await()
 
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         return ImageLoader.Builder(context)

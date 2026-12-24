@@ -1,3 +1,4 @@
+import { LibraryRecoveryView } from './LibraryRecoveryView';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import './design-system/tokens.css';
@@ -13,7 +14,7 @@ const MainRoot: React.FC = () => {
     <FluentMotionProvider animationsDisabled={animationsDisabled}>
       <TooltipProvider>
         <ErrorBoundary>
-          <App />
+          <LibraryRecoveryView><App /></LibraryRecoveryView>
         </ErrorBoundary>
       </TooltipProvider>
     </FluentMotionProvider>

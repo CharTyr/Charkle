@@ -247,6 +247,13 @@ async fn two_devices_converge_tags_concurrent_board_edits_renames_and_permanent_
     assert_eq!(renamed_a.tags, vec!["approved", "blue", "editorial"]);
 
     // PERMANENT DELETION TOMBSTONE: prevents respawn across devices
+    dev_a
+        .update_assets(&charkle_core::models::core::AssetBatchPatch {
+            asset_ids: vec![asset_id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     dev_a.permanently_delete_assets(&[asset_id]).unwrap();
     dev_a.sync_now().await.unwrap();
     dev_b.sync_now().await.unwrap();
@@ -810,6 +817,13 @@ async fn fresh_install_never_resurrects_deleted_items() {
         })
         .unwrap();
     deleter
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![perm_del.id, leftover_asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    deleter
         .permanently_delete_assets(&[perm_del.id, leftover_asset.id])
         .unwrap();
     deleter.delete_folder(child.id, false).unwrap();
@@ -967,6 +981,13 @@ async fn fresh_install_handles_nil_drive_id_deletions_and_unbound_trashed() {
             folder_assignment: FolderAssignment::Inbox,
             is_trashed: Some(true),
             ..AssetBatchPatch::default()
+        })
+        .unwrap();
+    dev_a
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![del_asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
         })
         .unwrap();
     dev_a.permanently_delete_assets(&[del_asset.id]).unwrap();
@@ -1226,6 +1247,13 @@ async fn simultaneous_multi_backend_sync_local_primary_and_icloud_secondary() {
     );
 
     // Permanently delete asset & folder and sync again: verify BOTH primary AND secondary remove them cleanly!
+    engine
+        .update_assets(&charkle_core::models::core::AssetBatchPatch {
+            asset_ids: vec![imported[0].id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     engine.permanently_delete_assets(&[imported[0].id]).unwrap();
     engine.delete_folder(folder.id, false).unwrap();
     engine.sync_now().await.unwrap();
@@ -1279,6 +1307,13 @@ async fn icloud_reused_path_after_deletion_ingests_new_file_without_trashing_it(
     let old_id = initial_assets[0].id;
 
     // 2. Permanently delete old asset and sync (removes remote file & writes deleted.drive marker)
+    engine
+        .update_assets(&charkle_core::models::core::AssetBatchPatch {
+            asset_ids: vec![old_id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     engine.permanently_delete_assets(&[old_id]).unwrap();
     engine.sync_now().await.unwrap();
     assert!(

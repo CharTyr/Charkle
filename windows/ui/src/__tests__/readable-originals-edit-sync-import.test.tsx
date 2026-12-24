@@ -273,6 +273,40 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
     expect(screen.queryByTestId('inspector-rename-file-prompt')).not.toBeInTheDocument();
   });
 
+  it('lets read-only files link, remembers the choice and reports copied packages', async () => {
+    mock.mockMovableSourceFilter = () => [];
+    render(<LocalImportAskModal />);
+    const pending = useLibraryStore.getState().importLocalFilesWithMode(['readonly.png', 'pack.eaglepack']);
+    expect(await screen.findByRole('button', { name: '移动' })).toBeDisabled();
+    fireEvent.click(screen.getByLabelText('记住我的选择'));
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    const created = await pending;
+    expect(mock.mockAppPreferences.localImportMode).toBe('link');
+    expect(created.map((a) => a.linkedOriginalPath)).toEqual(['readonly.png', null]);
+    expect(mock.mockTrashedBatches).toHaveLength(0);
+    expect(useCoordinatorStore.getState().toasts.at(-1)?.message).toBe('已连接导入 1 项素材，其余 1 项已复制入库');
+  });
+
+  it('keeps the linked source name on title edits', async () => {
+    const linked = makeAsset({ linkedOriginalPath: 'linked.png', fileName: 'linked.png' });
+    mock.seedAssetsForTest([linked]);
+    useLibraryStore.setState({ assets: [linked], allAssets: [linked] });
+    useCoordinatorStore.setState({ selectedAssetIds: [linked.id], lastSelectedAssetId: linked.id });
+    render(<InspectorView active />);
+    const specs = screen.getByTestId('inspector-group-toggle-specsAndParams');
+    if (specs.getAttribute('aria-expanded') !== 'true') fireEvent.click(specs);
+    expect(await screen.findByText('已连接')).toBeInTheDocument();
+    vi.spyOn(mock, 'linkedOriginalAvailable').mockResolvedValueOnce(false);
+    fireEvent.focus(window);
+    expect(await screen.findByText('原文件未找到')).toBeInTheDocument();
+    const input = screen.getByLabelText('素材标题');
+    fireEvent.change(input, { target: { value: 'Updated title' } });
+    fireEvent.blur(input);
+    await waitFor(() => expect(useLibraryStore.getState().allAssets[0].title).toBe('Updated title'));
+    expect(screen.queryByTestId('inspector-rename-file-prompt')).toBeNull();
+    expect(useLibraryStore.getState().allAssets[0].fileName).toBe('linked.png');
+  });
+
   it('shows LocalImportAskModal on ask mode, aborts on cancel, remembers choice, and reports move warnings', async () => {
     render(<LocalImportAskModal />);
 
@@ -282,9 +316,9 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
       .importLocalFilesWithMode(['C:\\Temp\\a.png', 'C:\\Temp\\b.png'], {
         surface: 'mainWindow',
       });
-    expect(await screen.findByText('要复制还是移动这 2 项？')).toBeInTheDocument();
+    expect(await screen.findByText('要如何导入这 2 项本地素材？')).toBeInTheDocument();
     expect(
-      screen.getByText('移动会在导入成功并核对一致后，把原文件移到废纸篓。'),
+      screen.getByText('移动会在导入并核对一致后把原文件移到回收站；连接会将原文件保留在原目录，仅在云同步时上传原件。'),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     const cancelResult = await cancelPromise;
@@ -299,7 +333,7 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
       .importLocalFilesWithMode(['C:\\Temp\\c.png', 'C:\\Temp\\d.png'], {
         surface: 'mainWindow',
       });
-    expect(await screen.findByText('要复制还是移动这 2 项？')).toBeInTheDocument();
+    expect(await screen.findByText('要如何导入这 2 项本地素材？')).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText('记住我的选择'));
     fireEvent.click(screen.getByRole('button', { name: '移动' }));
     const movedAssets = await movePromise;
@@ -342,6 +376,11 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
       expect(mock.mockTrashedBatches).toHaveLength(1);
       expect(mock.mockTrashedBatches[0].sources).toEqual(['C:\\Temp\\pasted.png']);
     });
+
+    mock.mockClipboardFilePaths = ['link.png'];
+    fireEvent.keyDown(window, { key: 'V', ctrlKey: true, shiftKey: true, altKey: true });
+    await waitFor(() => expect(useLibraryStore.getState().allAssets.some((asset) => asset.linkedOriginalPath === 'link.png')).toBe(true));
+    expect(mock.mockTrashedBatches).toHaveLength(1);
 
     // 3. AltGraph does NOT trigger Ctrl+Alt+V paste-and-move
     const altGrEvent = new KeyboardEvent('keydown', {
@@ -410,9 +449,11 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
   it('persists localImportMode & renameFileWithTitle across LibrarySettingsPane and OnboardingStudio', async () => {
     const { unmount } = render(<LibrarySettingsPane />);
     expect(screen.getByText('本地文件导入方式')).toBeInTheDocument();
-    expect(screen.getByText('移动：导入成功后原文件移到废纸篓')).toBeInTheDocument();
+    expect(screen.getByText('移动：核对一致后把原文件移到回收站；连接：原文件保留在原处，仅云同步时上传')).toBeInTheDocument();
     expect(screen.getByText('改标题时同时重命名文件')).toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole('radio', { name: '连接' }));
+    await waitFor(() => expect(mock.mockAppPreferences.localImportMode).toBe('link'));
     fireEvent.click(screen.getByRole('radio', { name: '移动' }));
     fireEvent.click(screen.getByRole('radio', { name: '总是' }));
     await waitFor(() => {
@@ -423,9 +464,11 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
     });
     unmount();
 
-    useCoordinatorStore.setState({ onboardingOpen: true, onboardingStep: 2 });
+    useCoordinatorStore.setState({ onboardingOpen: true, onboardingStep: 0 });
     render(<OnboardingStudio />);
     expect(screen.getByText('拖入本地文件时')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: '连接' }));
+    await waitFor(() => expect(mock.mockAppPreferences.localImportMode).toBe('link'));
     fireEvent.click(screen.getByRole('radio', { name: '复制' }));
     await waitFor(() => {
       expect(mock.mockAppPreferences.localImportMode).toBe('copy');

@@ -195,6 +195,13 @@ async fn upsert_edit_delete_clip_annotations_with_thumbnails_and_cleanup() {
         .is_some());
 
     // Permanently deleting the asset cleans up remaining ClipThumbnails/<ASSET_UUID> directory
+    engine
+        .update_assets(&charkle_core::models::core::AssetBatchPatch {
+            asset_ids: vec![bound.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     engine.permanently_delete_assets(&[bound.id]).unwrap();
     assert!(engine
         .cached_clip_thumbnail_path(bound.id, second_clip_uuid)

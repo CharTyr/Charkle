@@ -142,11 +142,14 @@ impl LocalImportTransfer {
         has_movable_sources: bool,
     ) -> Option<LocalImportMode> {
         let effective = override_mode.unwrap_or(preference);
-        if effective == LocalImportMode::Copy || !has_movable_sources {
+        if effective == LocalImportMode::Copy
+            || (!has_movable_sources && effective != LocalImportMode::Link)
+        {
             return Some(LocalImportMode::Copy);
         }
         match effective {
             LocalImportMode::Copy => Some(LocalImportMode::Copy),
+            LocalImportMode::Link => Some(LocalImportMode::Link),
             LocalImportMode::Move => Some(LocalImportMode::Move),
             LocalImportMode::Ask => match surface {
                 LocalImportSurface::Background => Some(LocalImportMode::Copy),
@@ -158,12 +161,13 @@ impl LocalImportTransfer {
     /// Windows drop modifier mapping (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.1):
     /// - `Ctrl` only -> `Some(Copy)`
     /// - `Shift` only -> `Some(Move)`
-    /// - `Ctrl+Shift` or neither -> `None` (follow user preference)
+    /// - `Ctrl+Shift` -> Some(Link), neither -> `None` (follow user preference)
     /// - `Alt` is never used as a move modifier.
     pub fn windows_drop_modifier_override(ctrl: bool, shift: bool) -> Option<LocalImportMode> {
         match (ctrl, shift) {
             (true, false) => Some(LocalImportMode::Copy),
             (false, true) => Some(LocalImportMode::Move),
+            (true, true) => Some(LocalImportMode::Link),
             _ => None,
         }
     }
@@ -211,6 +215,39 @@ impl LocalImportTransfer {
             })
             .collect();
         Self::movable_sources(&paths, protected_roots)
+    }
+
+    /// Resolve junctions before checking both directions of the protected-root boundary.
+    pub fn linkable_sources(paths: &[PathBuf], protected_roots: &[PathBuf]) -> Vec<PathBuf> {
+        let roots: Vec<_> = protected_roots
+            .iter()
+            .filter_map(|p| canonical_comparison_key(p))
+            .collect();
+        let mut seen = HashSet::new();
+        paths
+            .iter()
+            .filter(|path| {
+                let Ok(real) = fs::canonicalize(path) else {
+                    return false;
+                };
+                let dir = real.is_dir();
+                if !(dir || real.is_file())
+                    || is_special_import(path)
+                    || is_special_import(&real)
+                    || (dir && (is_package_directory(path) || is_package_directory(&real)))
+                {
+                    return false;
+                }
+                let Some(key) = canonical_comparison_key(&real) else {
+                    return false;
+                };
+                !roots
+                    .iter()
+                    .any(|root| key.starts_with(root) || (dir && root.starts_with(&key)))
+                    && seen.insert(key)
+            })
+            .cloned()
+            .collect()
     }
 
     /// Filters local candidate paths down to deletable regular files and non-package directories,

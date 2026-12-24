@@ -1,3 +1,4 @@
+import { pasteLocalFiles } from '../capture/pasteLocalFiles';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -35,13 +36,13 @@ import {
   isPlainWebBookmark,
   useCoordinatorStore,
   useLibraryStore,
-  useMoodboardStore,
 } from '../../stores';
 import type { AssetRecord, QuickJumpKind, QuickJumpMatch } from '../../types/domain';
 
 type QuickCommandId =
   | 'newMoodboard'
   | 'importPackage'
+  | 'pasteLinked'
   | 'smartDedup'
   | 'openInbox'
   | 'toggleShelf'
@@ -82,6 +83,7 @@ const QUICK_COMMANDS: QuickCommandItem[] = [
     shortcut: 'Ctrl+Shift+D',
     keywords: ['去重', '重复', 'dedup', 'duplicate', '智能去重'],
   },
+  { id: 'pasteLinked', title: '粘贴并连接', shortcut: 'Ctrl+Shift+Alt+V', keywords: ['连接', '粘贴', 'link'] },
   { id: 'openInbox', title: '前往收件箱清理台', keywords: ['收件箱', 'inbox'] },
   { id: 'toggleShelf', title: '展开 / 收起悬浮窗', shortcut: 'Alt+Shift+S', keywords: ['悬浮窗', 'shelf'] },
   { id: 'captureArea', title: '交互式区域截图', shortcut: 'Alt+Shift+A', keywords: ['截图', 'capture'] },
@@ -123,6 +125,7 @@ const CommandIcon: React.FC<{ id: QuickCommandId; active: boolean }> = ({ id, ac
   switch (id) {
     case 'newMoodboard':
       return active ? <Board16Filled className={cls} /> : <Board16Regular className={cls} />;
+    case 'pasteLinked':
     case 'importPackage':
       return active ? <FolderOpen16Filled className={cls} /> : <FolderOpen16Regular className={cls} />;
     case 'smartDedup':
@@ -165,7 +168,6 @@ export const JumpAnywhereModal: React.FC = () => {
 
   const refreshAll = useLibraryStore((s) => s.refreshAll);
   const recordTouchedTags = useLibraryStore((s) => s.recordTouchedTags);
-  const openBoard = useMoodboardStore((s) => s.openBoard);
 
   const [query, setQuery] = useState('');
   const [matches, setMatches] = useState<QuickJumpMatch[]>([]);
@@ -304,6 +306,8 @@ export const JumpAnywhereModal: React.FC = () => {
     closeQuickLook();
     if (cmd === 'newMoodboard') {
       openMoodboardGenerator('prompt');
+    } else if (cmd === 'pasteLinked') {
+      void pasteLocalFiles('link');
     } else if (cmd === 'importPackage') {
       void runMaterialPackageImport('files');
     } else if (cmd === 'smartDedup') {
@@ -340,7 +344,6 @@ export const JumpAnywhereModal: React.FC = () => {
     } else if (match.kind === 'moodboard' && match.targetUUID) {
       closeQuickLook();
       setDestination({ type: 'moodboard', id: match.targetUUID });
-      void openBoard(match.targetUUID);
     } else if (match.kind === 'tag' && match.tagName) {
       closeQuickLook();
       recordTouchedTags([match.tagName]);

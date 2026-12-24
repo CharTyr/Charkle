@@ -1654,7 +1654,7 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
     );
     assert_eq!(
         LocalImportTransfer::windows_drop_modifier_override(true, true),
-        None
+        Some(LocalImportMode::Link)
     );
     assert_eq!(
         LocalImportTransfer::windows_drop_modifier_override(false, false),
@@ -1687,4 +1687,131 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
         ),
         None
     );
+}
+
+#[tokio::test]
+async fn remote_link_cleanup_forgets_local_path_without_touching_source() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let lib = dir.path().join("lib");
+    let file = dir.path().join("source.txt");
+    fs::write(&file, b"external").unwrap();
+    let engine = make_engine_with_transport(&lib, None);
+    let records = engine
+        .ingest_linked_local_paths(vec![file.clone()], None, None)
+        .await
+        .unwrap();
+    let id = records.assets[0].id;
+    let descriptors = lib.join("LinkedOriginals");
+    assert_eq!(fs::read_dir(&descriptors).unwrap().count(), 1);
+    let pending = engine
+        .media()
+        .remove_files_for_ids_best_effort(&[id].into());
+    assert!(pending.is_empty());
+    assert_eq!(fs::read_dir(descriptors).unwrap().count(), 0);
+    assert_eq!(fs::read(file).unwrap(), b"external");
+}
+
+#[tokio::test]
+async fn linked_folder_preserves_source_and_uploads_latest_bytes_without_local_path() {
+    // The system temporary directory is deliberately excluded from linked imports.
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let lib = dir.path().join("lib");
+    let src = dir.path().join("sources");
+    fs::create_dir_all(src.join("nested")).unwrap();
+    let file = src.join("nested/draft.txt");
+    fs::write(&file, b"original").unwrap();
+    let cloud = Arc::new(InMemoryDriveTransport::new("example", 50));
+    let engine = make_engine_with_transport(&lib, Some(cloud.clone()));
+    let records = engine
+        .ingest_linked_local_paths(vec![src], None, None)
+        .await
+        .unwrap();
+    assert_eq!(records.created_folders.len(), 2);
+    let asset = &records.assets[0];
+    assert!(asset.linked_original_path.is_some());
+    assert_eq!(fs::read_dir(lib.join("Originals")).unwrap().count(), 0);
+    let diff = charkle_core::models::sync::AssetChanges::diff(asset, None).unwrap();
+    assert!(!diff.fields.contains_key("linkedOriginalPath"));
+    fs::write(&file, b"first local edit").unwrap();
+    assert!(engine
+        .refresh_original_after_external_edit(asset.id)
+        .await
+        .unwrap()
+        .is_some());
+    fs::write(&file, b"updated before upload").unwrap();
+    engine.save_sync_config(cloud_sync_config()).unwrap();
+    engine.sync_now().await.unwrap();
+    let uploaded = engine.fetch_asset(asset.id).unwrap().unwrap();
+    assert_eq!(
+        uploaded.content_hash,
+        MediaPipeline::digests(&file).unwrap().sha256
+    );
+    assert_eq!(
+        cloud
+            .download_data(uploaded.drive_file_id.as_deref().unwrap())
+            .await
+            .unwrap(),
+        b"updated before upload"
+    );
+    assert_eq!(fs::read_dir(lib.join("Originals")).unwrap().count(), 0);
+    engine
+        .update_assets(&AssetBatchPatch {
+            asset_ids: vec![asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        engine
+            .permanently_delete_assets(&[asset.id])
+            .unwrap()
+            .deleted_count,
+        1
+    );
+    assert_eq!(fs::read(file).unwrap(), b"updated before upload");
+}
+
+#[tokio::test]
+async fn primary_download_rejects_wrong_bytes_before_installing() {
+    let dir = tempdir().unwrap();
+    let cloud = Arc::new(InMemoryDriveTransport::new("example", 50));
+    let engine = make_engine_with_transport(dir.path(), Some(cloud.clone()));
+    engine.save_sync_config(cloud_sync_config()).unwrap();
+    let id = engine
+        .ingest(
+            vec![CaptureInput::TextSnippet {
+                title: "Example".into(),
+                text: "valid".into(),
+                source_url: None,
+            }],
+            None,
+            None,
+        )
+        .await
+        .unwrap()[0]
+        .id;
+    engine.sync_now().await.unwrap();
+    let asset = engine.fetch_asset(id).unwrap().unwrap();
+    let root = cloud
+        .find_or_create_folder("Charkle", "root")
+        .await
+        .unwrap();
+    let inbox = cloud
+        .find_or_create_folder("Inbox", &root.id)
+        .await
+        .unwrap();
+    cloud
+        .upload_data(
+            b"different",
+            &asset.file_name,
+            &asset.mime_type,
+            &inbox.id,
+            Some(asset.drive_file_id.as_deref().unwrap()),
+        )
+        .await
+        .unwrap();
+    let path = engine.cached_original_path(&asset).unwrap();
+    fs::remove_file(&path).unwrap();
+    assert!(engine.original_path_or_download(id).await.is_err());
+    assert!(!path.exists());
 }

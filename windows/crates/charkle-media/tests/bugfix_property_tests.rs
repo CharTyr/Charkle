@@ -47,8 +47,7 @@ impl SplitMix64 {
     }
 
     fn ascii_string(&mut self, min_len: usize, max_len: usize) -> String {
-        const ALPHABET: &[u8] =
-            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
         let len = self.range_usize(min_len, max_len);
         let mut s = String::with_capacity(len);
         for _ in 0..len {
@@ -72,7 +71,7 @@ fn prop_social_and_xhs_proxy_ssrf_guards() {
             format!("https://127.0.0.1/{path}.jpg"),
             format!("https://169.254.169.254/{path}"),
             format!("https://user:pass@sns-webpic-qc.xhscdn.com/{path}.jpg"),
-            format!("file:///etc/passwd"),
+            "file:///etc/passwd".to_string(),
         ];
         for raw in bad_urls {
             assert!(
@@ -96,9 +95,13 @@ fn prop_canonical_dedup_key_collapses_social_tracking_noise() {
     let mut rng = SplitMix64::from_env_or(0xDED0_2002);
     for iter in 0..160 {
         let utm = rng.ascii_string(2, 8);
-        let tweet_id = format!("1{}", rng.next_u64() % 900_000_000_000_000_000 + 100_000_000_000_000_000);
+        let tweet_id = format!(
+            "1{}",
+            rng.next_u64() % 900_000_000_000_000_000 + 100_000_000_000_000_000
+        );
         let x_base = format!("https://x.com/user/status/{tweet_id}");
-        let x_noisy = format!("https://twitter.com/user/status/{tweet_id}?s=20&t={utm}&utm_source=share#top");
+        let x_noisy =
+            format!("https://twitter.com/user/status/{tweet_id}?s=20&t={utm}&utm_source=share#top");
         assert_eq!(
             canonical_dedup_key(&x_base),
             canonical_dedup_key(&x_noisy),
@@ -107,7 +110,10 @@ fn prop_canonical_dedup_key_collapses_social_tracking_noise() {
 
         let yt_id = rng.ascii_string(11, 11);
         let yt_base = format!("https://www.youtube.com/watch?v={yt_id}");
-        let yt_short = format!("https://youtu.be/{yt_id}?si={utm}&t={}", rng.range_usize(1, 900));
+        let yt_short = format!(
+            "https://youtu.be/{yt_id}?si={utm}&t={}",
+            rng.range_usize(1, 900)
+        );
         assert_eq!(
             canonical_dedup_key(&yt_base),
             canonical_dedup_key(&yt_short),
@@ -116,7 +122,8 @@ fn prop_canonical_dedup_key_collapses_social_tracking_noise() {
 
         let bv = format!("BV1{}", rng.ascii_string(9, 9).replace(['-', '_'], "A"));
         let bili_base = format!("https://www.bilibili.com/video/{bv}");
-        let bili_noisy = format!("https://www.bilibili.com/video/{bv}/?spm_id_from=333.1007&vd_source={utm}");
+        let bili_noisy =
+            format!("https://www.bilibili.com/video/{bv}/?spm_id_from=333.1007&vd_source={utm}");
         assert_eq!(
             canonical_dedup_key(&bili_base),
             canonical_dedup_key(&bili_noisy),
@@ -159,14 +166,27 @@ fn prop_video_cookie_header_strips_controls_and_scopes_hosts() {
         let header = build_http_cookie_header(&entries, "api.bilibili.com")
             .expect("expected bilibili cookie header");
         assert!(!header.contains('\r') && !header.contains('\n') && !header.contains('\0'));
-        assert!(!header.contains("LEAK="), "cross-domain cookie leaked on iter={iter}");
+        assert!(
+            !header.contains("LEAK="),
+            "cross-domain cookie leaked on iter={iter}"
+        );
 
         let unrelated = build_http_cookie_header(&entries, "api.attacker.com");
-        assert!(unrelated.is_none(), "cookie leaked to unrelated host on iter={iter}");
+        assert!(
+            unrelated.is_none(),
+            "cookie leaked to unrelated host on iter={iter}"
+        );
 
         let netscape = format_netscape_cookies_txt(&entries);
-        for line in netscape.lines().filter(|l| !l.starts_with('#') && !l.is_empty()) {
-            assert_eq!(line.split('\t').count(), 7, "malformed Netscape cookie line on iter={iter}");
+        for line in netscape
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+        {
+            assert_eq!(
+                line.split('\t').count(),
+                7,
+                "malformed Netscape cookie line on iter={iter}"
+            );
         }
     }
 }
@@ -184,7 +204,10 @@ fn prop_bounded_upstream_range_always_finite_and_capped() {
         let s: u64 = s_str.parse().expect("start u64");
         let e: u64 = e_str.parse().expect("end u64");
         assert_eq!(s, start);
-        assert!(e >= s && (e - s) <= 8 * 1024 * 1024, "unbounded window on iter={iter}");
+        assert!(
+            e >= s && (e - s) <= 8 * 1024 * 1024,
+            "unbounded window on iter={iter}"
+        );
 
         // Inverted ranges must always return None
         if start > 0 {
@@ -241,7 +264,8 @@ fn prop_iso8601_duration_stack_compat_hex_and_tokenizer() {
                 are_media_kinds_stack_compatible(b, a)
             );
             for &c in &all_kinds {
-                if are_media_kinds_stack_compatible(a, b) && are_media_kinds_stack_compatible(b, c) {
+                if are_media_kinds_stack_compatible(a, b) && are_media_kinds_stack_compatible(b, c)
+                {
                     assert!(are_media_kinds_stack_compatible(a, c));
                 }
             }
@@ -256,7 +280,10 @@ fn prop_iso8601_duration_stack_compat_hex_and_tokenizer() {
         let iso = format!("PT{h}H{m}M{s}S");
         let parsed = parse_iso8601_duration(&iso).expect("valid ISO-8601 duration");
         let expected = (h * 3600 + m * 60 + s) as f64;
-        assert!((parsed - expected).abs() < 1e-6, "duration mismatch on iter={iter}");
+        assert!(
+            (parsed - expected).abs() < 1e-6,
+            "duration mismatch on iter={iter}"
+        );
 
         // Hex RGB round-trip
         let r = rng.range_usize(0, 255) as u8;
@@ -274,6 +301,9 @@ fn prop_iso8601_duration_stack_compat_hex_and_tokenizer() {
             rng.range_usize(1, 9)
         );
         let joined = tokenize_inline_atoms(&sample).concat();
-        assert_eq!(joined, sample, "tokenize_inline_atoms lost characters on iter={iter}");
+        assert_eq!(
+            joined, sample,
+            "tokenize_inline_atoms lost characters on iter={iter}"
+        );
     }
 }

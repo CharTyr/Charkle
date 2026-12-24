@@ -301,14 +301,8 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
       expect(screen.getByTestId('onboarding-studio')).toBeInTheDocument();
     });
 
-    // Advance from Step 0 -> Step 1 (Library / Cloud Sync)
-    fireEvent.click(screen.getByRole('button', { name: /开始快速配置/ }));
-    expect(useCoordinatorStore.getState().onboardingStep).toBe(1);
-    expect(screen.getByText(/素材库保存在哪里？/)).toBeInTheDocument();
-
-    // Select Google Drive and jump to Settings -> Sync via non-destructive handoff
-    fireEvent.click(screen.getByText('Google Drive 云端直连'));
-    const goSyncBtn = await screen.findByRole('button', { name: /前往配置云同步/ });
+    expect(screen.getByText('素材库位置')).toBeInTheDocument();
+    const goSyncBtn = screen.getByRole('button', { name: '查看存储与同步设置' });
     fireEvent.click(goSyncBtn);
 
     await waitFor(() => {
@@ -320,7 +314,7 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
     // Onboarding MUST NOT be marked completed mid-flow
     expect(useCoordinatorStore.getState().onboardingDone).toBe(false);
     expect(useCoordinatorStore.getState().resumeOnboardingOnSettingsClose).toBe(true);
-    expect(useCoordinatorStore.getState().onboardingStep).toBe(1);
+    expect(useCoordinatorStore.getState().onboardingStep).toBe(0);
 
     // Open a nested sub-modal inside Settings and press Escape: ONLY the sub-modal closes!
     fireEvent.click(screen.getByRole('button', { name: /更改或转移…/ }));
@@ -333,13 +327,13 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
     });
     expect(screen.getByTestId('settings-overlay')).toBeInTheDocument();
 
-    // Click "返回继续引导" -> returns directly to Onboarding Step 1!
+    // Click "返回继续引导" -> returns directly to the library step
     fireEvent.click(screen.getByTestId('settings-return-onboarding'));
     await waitFor(() => {
       expect(screen.getByTestId('onboarding-studio')).toBeInTheDocument();
-      expect(screen.getByText(/素材库保存在哪里？/)).toBeInTheDocument();
+      expect(screen.getByText('素材库位置')).toBeInTheDocument();
     });
-    expect(useCoordinatorStore.getState().onboardingStep).toBe(1);
+    expect(useCoordinatorStore.getState().onboardingStep).toBe(0);
     expect(useCoordinatorStore.getState().onboardingDone).toBe(false);
   });
 

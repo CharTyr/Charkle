@@ -1,8 +1,4 @@
-//! 8-kind `MediaPipeline`, configurable LRU cache with `pinnedOffline` protection,
-//! and first-launch `SampleLibrarySeeder`.
-//!
-//! Mirrors `MediaPipeline.swift`, `MediaPipeline+Cache.swift`, and `SampleLibrarySeeder.swift`.
-
+//! Local originals, metadata, thumbnails and cache management.
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
@@ -11,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
-use image::{DynamicImage, Rgba, RgbaImage};
+use image::DynamicImage;
 use md5::Md5;
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -19,9 +15,7 @@ use uuid::Uuid;
 
 use crate::db::LibraryDatabase;
 use crate::error::{CoreError, CoreResult};
-use crate::media::artwork::{
-    draw_rect_outline, fill_circle, fill_rect, parse_hex_rgb, MediaArtwork,
-};
+use crate::media::artwork::MediaArtwork;
 use crate::media::audio::analyze_audio;
 use crate::media::color::ColorExtractor;
 use crate::media::document::DocumentTextFormat;
@@ -35,13 +29,11 @@ use crate::media::resolvers::{
 use crate::media::video_platform::{VideoPlatformResolver, VideoPlatformURLParser};
 use crate::media::xiaohongshu::XiaohongshuURLParser;
 use crate::models::core::{
-    AssetRecord, AssetRichMetadata, FolderRecord, LabColor, MediaKind, SocialMediaAttachmentKind,
-    SocialPlatform, WebPageRichMetadata,
+    AssetRecord, AssetRichMetadata, LabColor, MediaKind, SocialMediaAttachmentKind, SocialPlatform,
+    WebPageRichMetadata,
 };
 use crate::models::media::{CacheStats, CaptureInput, ThumbnailTier};
-use crate::models::moodboard::{
-    BoardLayoutMode, BoardNode, BoardNodeKind, BoardPoint, BoardRect, MoodboardDocument, NoteStyle,
-};
+
 use crate::traits::{
     LegacyDocumentTextProvider, NoopLegacyDocumentTextProvider, NoopShellThumbnailProvider,
     ShellThumbnailProvider, SiblingTrashProvider, WebPageSnapshotProvider,
@@ -114,6 +106,18 @@ struct StoredOriginalLocation {
     is_directory: bool,
 }
 
+/// Platform file identities are opaque to the cross-platform library.
+pub trait LinkedOriginalResolver: Send + Sync {
+    fn identity(&self, path: &Path) -> Option<String>;
+    fn resolve(&self, identity: &str) -> Option<PathBuf>;
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LinkedOriginalDescriptor {
+    path: PathBuf,
+    identity: Option<String>,
+}
+
 /// Manages local media storage (`Originals/`, `Thumbnails/`, `Previews/`, `ClipThumbnails/`,
 /// `Staging/`), thumbnail generation, metadata extraction, rich URL resolution, and LRU eviction.
 #[derive(Clone)]
@@ -131,6 +135,7 @@ pub struct MediaPipeline {
     recent_internal_writes: RecentInternalWrites,
     cache_leases: crate::media::OriginalCacheLeases,
     sibling_trash: SiblingTrashHook,
+    link_resolver: Option<Arc<dyn LinkedOriginalResolver>>,
 }
 
 impl MediaPipeline {
@@ -179,6 +184,7 @@ impl MediaPipeline {
             recent_internal_writes: RecentInternalWrites::default(),
             cache_leases: crate::media::OriginalCacheLeases::new(),
             sibling_trash: Arc::new(remove_if_present),
+            link_resolver: None,
         })
     }
 
@@ -744,6 +750,71 @@ impl MediaPipeline {
     /// 3) Valid candidate inside `Originals/<UUID>/` (newest by `(mtime, filename)`)
     /// 4) Legacy flat file whose stem matches `<UUID>`
     pub fn cached_original(&self, asset: &AssetRecord) -> Option<PathBuf> {
+        self.stored_original(asset)
+            .or_else(|| self.linked_original(asset))
+    }
+
+    pub fn with_linked_original_resolver(
+        mut self,
+        resolver: Arc<dyn LinkedOriginalResolver>,
+    ) -> Self {
+        self.link_resolver = Some(resolver);
+        self
+    }
+
+    fn descriptor_path(&self, id: Uuid) -> PathBuf {
+        self.directory
+            .join("LinkedOriginals")
+            .join(format!("{}.json", format_swift_uuid(&id)))
+    }
+
+    fn save_linked_original(&self, id: Uuid, path: &Path) -> CoreResult<()> {
+        let descriptor = LinkedOriginalDescriptor {
+            path: path.to_owned(),
+            identity: self.link_resolver.as_ref().and_then(|r| r.identity(path)),
+        };
+        let bytes = serde_json::to_vec(&descriptor).map_err(|e| CoreError::Media(e.to_string()))?;
+        write_atomic(&self.descriptor_path(id), &bytes)
+    }
+
+    /// Resolve the external source independently of any downloaded library copy.
+    pub fn linked_original(&self, asset: &AssetRecord) -> Option<PathBuf> {
+        let path = PathBuf::from(asset.linked_original_path.as_deref()?);
+        let valid = |p: &Path| {
+            p.is_absolute()
+                && !p
+                    .components()
+                    .any(|c| c.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
+                && p.is_file()
+        };
+        let descriptor = fs::read(self.descriptor_path(asset.id))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<LinkedOriginalDescriptor>(&bytes).ok());
+        let Some(d) = descriptor else {
+            return valid(&path).then_some(path);
+        };
+        let Some((r, id)) = self.link_resolver.as_ref().zip(d.identity.as_deref()) else {
+            return valid(&d.path).then_some(d.path);
+        };
+        if valid(&d.path) && r.identity(&d.path).as_deref() == Some(id) {
+            return Some(d.path);
+        }
+        if let Some(new) = r.resolve(id) {
+            if !valid(&new) || r.identity(&new).as_deref() != Some(id) {
+                return None;
+            }
+            let _ = self.save_linked_original(asset.id, &new);
+            return Some(new);
+        }
+        // A save-by-replacement can allocate a new file ID at the original path.
+        if valid(&d.path) {
+            let _ = self.save_linked_original(asset.id, &d.path);
+            return Some(d.path);
+        }
+        None
+    }
+
+    pub fn stored_original(&self, asset: &AssetRecord) -> Option<PathBuf> {
         let exact = self.original_path(asset);
         if Self::is_unpreserved_original(&exact) {
             return Some(exact);
@@ -771,7 +842,7 @@ impl MediaPipeline {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let original_name = self
-            .cached_original(asset)
+            .stored_original(asset)
             .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string));
         let dir = self.original_directory(asset.id);
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -825,7 +896,7 @@ impl MediaPipeline {
             .original_mutations
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let Some(source) = self.cached_original(from) else {
+        let Some(source) = self.stored_original(from) else {
             return Ok(());
         };
         let destination = self.original_path(to);
@@ -880,7 +951,7 @@ impl MediaPipeline {
                 .original_mutations
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let previous = self.cached_original(asset);
+            let previous = self.stored_original(asset);
             let directory = self.original_directory(asset.id);
             self.recent_internal_writes.stamp(asset.id);
 
@@ -1167,6 +1238,7 @@ impl MediaPipeline {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             self.recent_internal_writes.stamp(asset.id);
+            let _ = remove_if_present(&self.descriptor_path(asset.id));
             let legacy = self.legacy_original_path(asset.id, &asset.file_name);
             let flat = if Self::is_regular_file_no_follow(&legacy) {
                 Some(legacy)
@@ -1205,6 +1277,7 @@ impl MediaPipeline {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             for &id in ids {
+                let _ = remove_if_present(&self.descriptor_path(id));
                 self.recent_internal_writes.stamp(id);
             }
             match self.stored_original_locations() {
@@ -1304,6 +1377,11 @@ impl MediaPipeline {
         }
         for (id, file_name) in entries {
             let id = *id;
+            // Remote tombstones remove only the local reference, never its target.
+            if let Err(err) = remove_if_present(&self.descriptor_path(id)) {
+                tracing::warn!(asset_id = %id, error = %err, "Deferred linked descriptor cleanup");
+                retry_entries.entry(id).or_insert_with(|| file_name.clone());
+            }
             for tier in [ThumbnailTier::Grid520, ThumbnailTier::Preview1400] {
                 for path in [
                     self.thumbnail_path(id, tier),
@@ -1491,7 +1569,15 @@ impl MediaPipeline {
             other => other,
         };
 
+        let linked = matches!(&input, CaptureInput::LinkedFilePath(_));
         let staged_file: PathBuf = match input {
+            CaptureInput::LinkedFilePath(path) => {
+                let resolved = fs::canonicalize(&path)?;
+                if !resolved.is_file() || resolved.starts_with(fs::canonicalize(&self.directory)?) {
+                    return Err(CoreError::Media("无法连接此文件".into()));
+                }
+                resolved
+            }
             CaptureInput::FilePath(path) => {
                 if !path.is_file() {
                     return Err(CoreError::Media(format!(
@@ -2256,7 +2342,14 @@ impl MediaPipeline {
             pre_poster,
         )
         .await?;
-        let installed = self.install_original(&staged_file, &asset, false)?;
+        let installed = if linked {
+            self.save_linked_original(asset.id, &staged_file)?;
+            asset.linked_original_path = Some(staged_file.to_string_lossy().into_owned());
+            asset.is_local_original_cached = true;
+            staged_file
+        } else {
+            self.install_original(&staged_file, &asset, false)?
+        };
         Ok(MediaImportResult {
             asset,
             original_path: installed,
@@ -3109,7 +3202,7 @@ impl MediaPipeline {
             ));
         }
 
-        let old_video_path = self.cached_original(asset);
+        let old_video_path = self.stored_original(asset);
         let old_bytes = old_video_path
             .as_ref()
             .and_then(|p| fs::metadata(p).ok().map(|m| m.len() as i64))
@@ -3371,7 +3464,7 @@ impl MediaPipeline {
             db.evict_cache_candidates_tx(
                 &planned,
                 |asset, expected_path, is_bookmark_video, last_touched| {
-                    let Some(current) = self.cached_original(asset) else {
+                    let Some(current) = self.stored_original(asset) else {
                         return Ok(None);
                     };
                     if current != expected_path && !is_same_file_entry(&current, expected_path) {
@@ -3400,7 +3493,7 @@ impl MediaPipeline {
                                 self.remove_original_entry(&current).is_ok()
                             })
                             .unwrap_or(false);
-                        if removed || self.cached_original(asset).is_none() {
+                        if removed || self.stored_original(asset).is_none() {
                             Ok(Some(false))
                         } else {
                             Ok(None)
@@ -3661,300 +3754,6 @@ fn remove_if_present(path: &Path) -> CoreResult<()> {
 }
 
 // =============================================================================
-// First-Launch Curated Sample Library Seeder
-// =============================================================================
-
-struct SampleSpec {
-    title: &'static str,
-    file_name: &'static str,
-    folder_name: &'static str,
-    tags: &'static [&'static str],
-    rating: i32,
-    notes: &'static str,
-    width: u32,
-    height: u32,
-    bg_hex: &'static str,
-    accent_hex: &'static str,
-    secondary_hex: &'static str,
-}
-
-const SAMPLE_SPECS: &[SampleSpec] = &[
-    SampleSpec {
-        title: "Dark Admin Dashboard",
-        file_name: "Dark Admin Dashboard.png",
-        folder_name: "UI Inspiration",
-        tags: &["dashboard", "dark-ui", "analytics", "暗黑仪表盘"],
-        rating: 5,
-        notes:
-            "Clean dark obsidian surfaces with electric cobalt data series and hairline dividers.",
-        width: 1200,
-        height: 820,
-        bg_hex: "#0E1015",
-        accent_hex: "#2A60E0",
-        secondary_hex: "#1A1E2A",
-    },
-    SampleSpec {
-        title: "Serif Typography Poster — Zurich 2026",
-        file_name: "Serif Typography Poster.png",
-        folder_name: "Typography",
-        tags: &["serif", "poster", "typography", "瑞士排版", "海报"],
-        rating: 5,
-        notes: "High-contrast serif display type with asymmetric Swiss grid margins.",
-        width: 840,
-        height: 1180,
-        bg_hex: "#F4EFE6",
-        accent_hex: "#D93829",
-        secondary_hex: "#191816",
-    },
-    SampleSpec {
-        title: "Warm Financial Editorial Spread",
-        file_name: "Warm Editorial Spread.png",
-        folder_name: "Editorial",
-        tags: &["editorial", "warm", "magazine", "暖色调", "排版"],
-        rating: 4,
-        notes: "Paper cream background with warm amber highlights and structured metrics.",
-        width: 1160,
-        height: 860,
-        bg_hex: "#F7F1E5",
-        accent_hex: "#C46A34",
-        secondary_hex: "#E7C28D",
-    },
-    SampleSpec {
-        title: "Automation Hero Blue",
-        file_name: "Automation Hero Blue.png",
-        folder_name: "UI Inspiration",
-        tags: &["hero", "saas", "blue", "landing-page", "蓝色"],
-        rating: 5,
-        notes: "Deep cobalt radial lighting with crisp white typography and pill CTA.",
-        width: 1280,
-        height: 760,
-        bg_hex: "#0A1638",
-        accent_hex: "#2A60E0",
-        secondary_hex: "#4EA1FF",
-    },
-    SampleSpec {
-        title: "Bauhaus Form & Rhythm Study",
-        file_name: "Bauhaus Form Study.png",
-        folder_name: "Typography",
-        tags: &["bauhaus", "geometric", "poster", "包豪斯", "几何"],
-        rating: 4,
-        notes: "Primary vermilion, ochre, and cobalt shapes balanced on matte charcoal.",
-        width: 960,
-        height: 960,
-        bg_hex: "#1D1E22",
-        accent_hex: "#DC3E2B",
-        secondary_hex: "#E6A91A",
-    },
-    SampleSpec {
-        title: "Emerald Mobile Fintech Wallet",
-        file_name: "Emerald Fintech Mobile.png",
-        folder_name: "UI Inspiration",
-        tags: &["mobile", "fintech", "emerald", "ios", "金融App"],
-        rating: 4,
-        notes: "Portrait card hierarchy with translucent emerald card and tabular numbers.",
-        width: 760,
-        height: 1160,
-        bg_hex: "#111615",
-        accent_hex: "#10B981",
-        secondary_hex: "#1F2A27",
-    },
-    SampleSpec {
-        title: "Monospace Workflow Monitor",
-        file_name: "Monospace Workflow Monitor.png",
-        folder_name: "UI Inspiration",
-        tags: &["developer", "terminal", "dark-ui", "monospace", "工具"],
-        rating: 5,
-        notes: "High-density technical telemetry panel with crisp status pills.",
-        width: 1200,
-        height: 800,
-        bg_hex: "#141517",
-        accent_hex: "#5B8DEF",
-        secondary_hex: "#24272C",
-    },
-    SampleSpec {
-        title: "Terracotta Studio — Ceramic Glaze Studies",
-        file_name: "Terracotta Studio Identity.png",
-        folder_name: "",
-        tags: &["ceramic", "terracotta", "minimal", "品牌", "陶土色"],
-        rating: 4,
-        notes: "Earthy terracotta primary swatch paired with chalk off-white stationery.",
-        width: 900,
-        height: 1100,
-        bg_hex: "#F2ECE3",
-        accent_hex: "#BA6B55",
-        secondary_hex: "#D4A373",
-    },
-    SampleSpec {
-        title: "Limestone Courtyard — Study in Shadow",
-        file_name: "Limestone Courtyard.png",
-        folder_name: "Architecture",
-        tags: &["architecture", "limestone", "建筑", "午后"],
-        rating: 5,
-        notes: "A low sun cuts across three stone thresholds.",
-        width: 1200,
-        height: 900,
-        bg_hex: "#E8E2D6",
-        accent_hex: "#8C7D6B",
-        secondary_hex: "#C8B8A6",
-    },
-    SampleSpec {
-        title: "Herbarium — Silver Eucalyptus",
-        file_name: "Silver Eucalyptus.png",
-        folder_name: "",
-        tags: &["botanical", "sage", "植物", "叶片"],
-        rating: 4,
-        notes: "An archival plate studying stems and paired leaves.",
-        width: 900,
-        height: 1160,
-        bg_hex: "#F4F3EE",
-        accent_hex: "#6B8E76",
-        secondary_hex: "#A8BEB0",
-    },
-];
-
-pub struct SampleLibrarySeeder;
-
-impl SampleLibrarySeeder {
-    /// Seeds the 10 curated starter assets, folders, and starter Freeform Moodboard if DB is empty.
-    pub async fn seed_if_empty(db: &LibraryDatabase, media: &MediaPipeline) -> CoreResult<bool> {
-        if !db.is_empty()? {
-            return Ok(false);
-        }
-
-        let mut folder_ids: HashMap<&str, Uuid> = HashMap::new();
-        for (idx, name) in ["UI Inspiration", "Typography", "Editorial", "Architecture"]
-            .into_iter()
-            .enumerate()
-        {
-            let mut folder = FolderRecord::new(name, None);
-            folder.sort_order = idx as i32;
-            db.record(
-                crate::models::sync::SyncOperationChange::Folder(folder.clone()),
-                true,
-            )?;
-            folder_ids.insert(name, folder.id);
-        }
-
-        let mut seeded_assets = Vec::with_capacity(SAMPLE_SPECS.len());
-        for spec in SAMPLE_SPECS {
-            let png = Self::render_sample_png(spec)?;
-            let folder_id = if spec.folder_name.is_empty() {
-                None
-            } else {
-                folder_ids.get(spec.folder_name).copied()
-            };
-            let mut imported = media
-                .ingest(
-                    CaptureInput::ImageData {
-                        data: png,
-                        suggested_name: spec.file_name.to_string(),
-                        source_url: None,
-                    },
-                    folder_id,
-                    None,
-                )
-                .await?;
-            imported.asset.title = spec.title.to_string();
-            imported.asset.tags = spec.tags.iter().map(|t| (*t).to_string()).collect();
-            imported.asset.rating = spec.rating;
-            imported.asset.notes = spec.notes.to_string();
-            let saved = db.save_asset_locally(&imported.asset, true)?;
-            db.touch_original(saved.id, Utc::now())?;
-            seeded_assets.push(saved);
-        }
-
-        // Starter Freeform Moodboard matching DELTA_SYNC_SPEC.md §1.2
-        let mut board = MoodboardDocument::new("光、纸与泥 · Light, Paper & Clay");
-        board.subtitle = "自由画布示例情绪板 · 光影与材质参考".to_string();
-        board.mode = BoardLayoutMode::Freeform;
-        board.viewport_center = BoardPoint::new(540.0, 360.0);
-        board.viewport_zoom = 1.0;
-
-        let mut palette = Vec::new();
-        let starter_picks: Vec<&AssetRecord> = seeded_assets.iter().rev().take(4).collect();
-        for (idx, asset) in starter_picks.iter().enumerate() {
-            let col = (idx % 2) as f64;
-            let row = (idx / 2) as f64;
-            let w = 320.0;
-            let h = (w / asset.aspect_ratio().clamp(0.6, 1.8)).round();
-            board.nodes.push(BoardNode {
-                id: Uuid::new_v4(),
-                kind: BoardNodeKind::AssetRef {
-                    asset_id: asset.id,
-                    crop: None,
-                    weight: if idx == 0 { 2 } else { 1 },
-                    autoplay_loop: true,
-                },
-                frame: BoardRect::new(40.0 + col * 356.0, 40.0 + row * 380.0, w, h),
-                z_index: idx as i32,
-                rotation_degrees: 0.0,
-                flip_horizontal: false,
-                flip_vertical: false,
-                is_locked: false,
-                editorial_order: idx as i32,
-                updated_at: Utc::now(),
-            });
-            if let Some(first_color) = asset.dominant_colors.first() {
-                palette.push(first_color.clone());
-            }
-        }
-        board.nodes.push(BoardNode {
-            id: Uuid::new_v4(),
-            kind: BoardNodeKind::Note {
-                title: Some("方向说明".to_string()),
-                text: "克制中性画布上的材质光影与版式节奏参考。".to_string(),
-                style: NoteStyle::Warm,
-                font_size: 14.0,
-            },
-            frame: BoardRect::new(760.0, 40.0, 240.0, 150.0),
-            z_index: 10,
-            rotation_degrees: 0.0,
-            flip_horizontal: false,
-            flip_vertical: false,
-            is_locked: false,
-            editorial_order: 10,
-            updated_at: Utc::now(),
-        });
-        board.extracted_palette = palette;
-        let _ = db.save_board_locally(&board)?;
-        Ok(true)
-    }
-
-    fn render_sample_png(spec: &SampleSpec) -> CoreResult<Vec<u8>> {
-        let bg = parse_hex_rgb(spec.bg_hex).unwrap_or([246, 246, 245]);
-        let accent = parse_hex_rgb(spec.accent_hex).unwrap_or([42, 96, 224]);
-        let sec = parse_hex_rgb(spec.secondary_hex).unwrap_or([220, 220, 218]);
-
-        let (w, h) = (spec.width, spec.height);
-        let mut img = RgbaImage::from_pixel(w, h, Rgba([bg[0], bg[1], bg[2], 255]));
-        fill_rect(
-            &mut img,
-            w / 14,
-            h / 14,
-            w - (w / 7),
-            h - (h / 7),
-            Rgba([sec[0], sec[1], sec[2], 255]),
-        );
-        fill_circle(
-            &mut img,
-            (w * 2) / 3,
-            h / 3,
-            w.min(h) / 4,
-            Rgba([accent[0], accent[1], accent[2], 255]),
-        );
-        draw_rect_outline(
-            &mut img,
-            w / 14,
-            h / 14,
-            w - (w / 7),
-            h - (h / 7),
-            3,
-            Rgba([accent[0], accent[1], accent[2], 180]),
-        );
-        MediaArtwork::encode_png(&DynamicImage::ImageRgba8(img))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

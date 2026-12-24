@@ -58,12 +58,3 @@ pub fn set_board_pinned_offline(
         .set_board_pinned_offline(uuid, pinned)
         .map_err(Into::into)
 }
-
-#[tauri::command]
-pub async fn seed_sample_library_if_empty(state: State<'_, AppState>) -> IpcResult<bool> {
-    state
-        .engine
-        .seed_sample_library_if_empty()
-        .await
-        .map_err(Into::into)
-}

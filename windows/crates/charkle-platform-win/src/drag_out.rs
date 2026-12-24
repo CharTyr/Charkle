@@ -17,7 +17,7 @@
 //!      streams on its background worker thread with native progress UI and zero UI stall.
 //!    - `GetData(CF_HDROP)` NEVER blocks while `is_primary_mouse_down()` is true (hover probe).
 //!    - After release (`!is_primary_mouse_down()`), `GetData(CF_HDROP)` shares ONE 45-second
-//!      deadline per drag session with a re-entrancy guard (`is_pumping`) and a safe STA slice pump
+//!      deadline per drag session with a nested pump depth counter and a safe STA slice pump
 //!      (`MsgWaitForMultipleObjectsEx` processing sent/paint/timer/COM messages while filtering out
 //!      new mouse/keyboard input), and NEVER substitutes thumbnails for missing originals.
 
@@ -25,7 +25,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -86,8 +86,11 @@ pub struct OutboundDragItem {
 }
 
 /// Terminal delivery outcome reported per cloud item so the app can emit `dragIncompleteToast`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "camelCase")]
 pub enum OutboundItemOutcome {
+    WriteFailed(String),
+    SavedWithDifferentName(String),
     Delivered,
     Failed,
     TimedOut,
@@ -117,6 +120,12 @@ pub trait OutboundCloudResolver: Send + Sync + 'static {
     fn wait_any_change(&self, timeout: Duration);
     /// Marks an item as requested by the drop target (`CFSTR_FILECONTENTS` or drop-time `CF_HDROP`).
     fn mark_requested(&self, asset_id: Uuid);
+    fn begin_delivery(&self, asset_id: Uuid) {
+        self.mark_requested(asset_id);
+    }
+    fn end_delivery(&self, asset_id: Uuid, outcome: OutboundItemOutcome) {
+        self.record_outcome(asset_id, outcome);
+    }
     /// Records the delivery outcome for an item (drives `dragIncompleteToast`).
     fn record_outcome(&self, asset_id: Uuid, outcome: OutboundItemOutcome);
 }
@@ -184,8 +193,6 @@ fn split_filename_parts(name: &str) -> (&str, &str) {
 pub enum HdropResolveError {
     /// Mouse button is still held down (hover probe) and at least one cloud item is not yet ready.
     HoverPending,
-    /// A drop-time STA message pump is already running on this drag object (re-entrancy guard).
-    ReentrantPump,
     /// Drop completed/timed out with zero real original files available (never returns thumbnails).
     Unavailable,
 }
@@ -201,7 +208,7 @@ pub struct CompositeHdropCoordinator {
     resolver: Arc<dyn OutboundCloudResolver>,
     drop_timeout: Duration,
     shared_deadline: Mutex<Option<Instant>>,
-    is_pumping: AtomicBool,
+    pump_depth: AtomicUsize,
 }
 
 impl CompositeHdropCoordinator {
@@ -215,19 +222,19 @@ impl CompositeHdropCoordinator {
             resolver,
             drop_timeout,
             shared_deadline: Mutex::new(None),
-            is_pumping: AtomicBool::new(false),
+            pump_depth: AtomicUsize::new(0),
         }
     }
 
     pub fn is_pumping(&self) -> bool {
-        self.is_pumping.load(Ordering::SeqCst)
+        self.pump_depth.load(Ordering::SeqCst) > 0
     }
 
     /// Resolves `CF_HDROP` paths according to hover vs drop semantics:
     /// - Hover (`is_primary_mouse_down() == true`): NEVER blocks. Succeeds immediately ONLY if
     ///   every item in the batch is already locally available; otherwise returns `HoverPending`.
-    /// - Drop (`is_primary_mouse_down() == false`): marks cloud items requested, guards against
-    ///   re-entrant pumping, waits up to ONE shared deadline (`drop_timeout`, default 45s) via
+    /// - Drop (`is_primary_mouse_down() == false`): marks cloud items requested, allows nested
+    ///   requests and waits up to ONE shared deadline (`drop_timeout`, default 45s) via
     ///   `pump_slice(slice)`, and returns ONLY real original file paths (never thumbnails).
     pub fn resolve_hdrop<M, P>(
         &self,
@@ -260,25 +267,19 @@ impl CompositeHdropCoordinator {
             };
         }
 
-        // Drop phase: enforce re-entrancy guard before pumping STA messages.
-        if self
-            .is_pumping
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return Err(HdropResolveError::ReentrantPump);
-        }
-        struct PumpGuard<'a>(&'a AtomicBool);
+        // A nested GetData during message dispatch belongs to this same drop.
+        self.pump_depth.fetch_add(1, Ordering::SeqCst);
+        struct PumpGuard<'a>(&'a AtomicUsize);
         impl Drop for PumpGuard<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::SeqCst);
+                self.0.fetch_sub(1, Ordering::SeqCst);
             }
         }
-        let _pump_guard = PumpGuard(&self.is_pumping);
+        let _pump_guard = PumpGuard(&self.pump_depth);
 
         for item in &self.items {
             if item.cached_path.is_none() {
-                self.resolver.mark_requested(item.asset_id);
+                self.resolver.begin_delivery(item.asset_id);
             }
         }
 
@@ -305,33 +306,22 @@ impl CompositeHdropCoordinator {
             if let Some(ref local) = item.cached_path {
                 if local.is_file() {
                     resolved_paths.push(local.clone());
-                    continue;
                 }
+                continue;
             }
-            match self.resolver.poll_item(item.asset_id) {
+            let outcome = match self.resolver.poll_item(item.asset_id) {
                 OutboundResolveState::Ready(path) if path.is_file() => {
-                    self.resolver
-                        .record_outcome(item.asset_id, OutboundItemOutcome::Delivered);
                     resolved_paths.push(path);
+                    OutboundItemOutcome::Delivered
                 }
-                OutboundResolveState::Ready(_) | OutboundResolveState::Failed(_) => {
-                    self.resolver
-                        .record_outcome(item.asset_id, OutboundItemOutcome::Failed);
+                OutboundResolveState::Ready(_) => {
+                    OutboundItemOutcome::WriteFailed("已下载的原文件不可用".into())
                 }
-                OutboundResolveState::Cancelled => {
-                    self.resolver
-                        .record_outcome(item.asset_id, OutboundItemOutcome::Cancelled);
-                }
-                OutboundResolveState::Pending => {
-                    tracing::warn!(
-                        target: "OriginalDownload",
-                        asset_id = %item.asset_id,
-                        "Timed out waiting for cloud original during drop-time CF_HDROP"
-                    );
-                    self.resolver
-                        .record_outcome(item.asset_id, OutboundItemOutcome::TimedOut);
-                }
-            }
+                OutboundResolveState::Failed(_) => OutboundItemOutcome::Failed,
+                OutboundResolveState::Cancelled => OutboundItemOutcome::Cancelled,
+                OutboundResolveState::Pending => OutboundItemOutcome::TimedOut,
+            };
+            self.resolver.end_delivery(item.asset_id, outcome);
         }
 
         if resolved_paths.is_empty() {
@@ -569,7 +559,6 @@ mod win_ole {
         WM_USER, WS_EX_NOACTIVATE,
     };
 
-    const E_PENDING_HR: HRESULT = HRESULT(0x8000_000A_u32 as i32);
     const VARIANT_TRUE_BOOL: BOOL = BOOL(-1);
     const VARIANT_FALSE_BOOL: BOOL = BOOL(0);
 
@@ -810,9 +799,32 @@ mod win_ole {
         virtual_name: String,
         resolver: Arc<dyn OutboundCloudResolver>,
         state: Mutex<LazyStreamState>,
+        delivering: AtomicBool,
+    }
+
+    impl Drop for LazyOriginalStream {
+        fn drop(&mut self) {
+            if self.delivering.load(Ordering::SeqCst) {
+                self.finish(OutboundItemOutcome::WriteFailed("文件传输中断".into()));
+            }
+        }
     }
 
     impl LazyOriginalStream {
+        fn finish(&self, outcome: OutboundItemOutcome) {
+            if self.delivering.swap(false, Ordering::SeqCst) {
+                self.resolver.end_delivery(self.item.asset_id, outcome);
+            }
+        }
+
+        fn check_complete(&self, file: &mut File, eof: bool) {
+            if eof
+                || matches!((file.stream_position(), file.metadata()), (Ok(pos), Ok(meta)) if pos >= meta.len())
+            {
+                self.finish(OutboundItemOutcome::Delivered);
+            }
+        }
+
         fn ensure_opened(&self, guard: &mut LazyStreamState) -> Result<(), HRESULT> {
             match guard {
                 LazyStreamState::Opened(_) => return Ok(()),
@@ -833,31 +845,28 @@ mod win_ole {
                 }
             }
 
+            self.resolver.begin_delivery(self.item.asset_id);
+            self.delivering.store(true, Ordering::SeqCst);
             match self.resolver.wait_item_blocking(self.item.asset_id) {
                 OutboundResolveState::Ready(path) => match File::open(&path) {
                     Ok(file) => {
-                        self.resolver
-                            .record_outcome(self.item.asset_id, OutboundItemOutcome::Delivered);
                         *guard = LazyStreamState::Opened(file);
                         Ok(())
                     }
-                    Err(_) => {
-                        self.resolver
-                            .record_outcome(self.item.asset_id, OutboundItemOutcome::Failed);
+                    Err(error) => {
+                        self.finish(OutboundItemOutcome::WriteFailed(error.to_string()));
                         *guard = LazyStreamState::Terminal(STG_E_READFAULT);
                         Err(STG_E_READFAULT)
                     }
                 },
                 OutboundResolveState::Cancelled => {
-                    self.resolver
-                        .record_outcome(self.item.asset_id, OutboundItemOutcome::Cancelled);
+                    self.finish(OutboundItemOutcome::Cancelled);
                     let hr = HRESULT::from_win32(ERROR_CANCELLED.0);
                     *guard = LazyStreamState::Terminal(hr);
                     Err(hr)
                 }
                 OutboundResolveState::Failed(_) | OutboundResolveState::Pending => {
-                    self.resolver
-                        .record_outcome(self.item.asset_id, OutboundItemOutcome::Failed);
+                    self.finish(OutboundItemOutcome::Failed);
                     *guard = LazyStreamState::Terminal(STG_E_READFAULT);
                     Err(STG_E_READFAULT)
                 }
@@ -898,7 +907,10 @@ mod win_ole {
                         Ok(0) => break,
                         Ok(n) => total_read += n,
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return STG_E_READFAULT,
+                        Err(error) => {
+                            self.finish(OutboundItemOutcome::WriteFailed(error.to_string()));
+                            return STG_E_READFAULT;
+                        }
                     }
                 }
                 if !pcbread.is_null() {
@@ -906,6 +918,7 @@ mod win_ole {
                         *pcbread = total_read as u32;
                     }
                 }
+                self.check_complete(file, total_read < slice.len());
                 if total_read == slice.len() {
                     S_OK
                 } else {
@@ -987,7 +1000,10 @@ mod win_ole {
                         Ok(0) => break,
                         Ok(n) => n,
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => return Err(Error::from(STG_E_READFAULT)),
+                        Err(error) => {
+                            self.finish(OutboundItemOutcome::WriteFailed(error.to_string()));
+                            return Err(Error::from(STG_E_READFAULT));
+                        }
                     };
                     total_read += n as u64;
                     remaining -= n as u64;
@@ -995,11 +1011,18 @@ mod win_ole {
                     let hr = unsafe {
                         dest.Write(buf.as_ptr().cast::<c_void>(), n as u32, Some(&mut written))
                     };
-                    if hr.is_err() {
-                        return Err(Error::from(hr));
+                    if hr.is_err() || written != n as u32 {
+                        let reason = if hr.is_err() {
+                            Error::from(hr).to_string()
+                        } else {
+                            "目标程序未完整写入文件".into()
+                        };
+                        self.finish(OutboundItemOutcome::WriteFailed(reason));
+                        return Err(Error::from(if hr.is_err() { hr } else { STG_E_READFAULT }));
                     }
                     total_written += written as u64;
                 }
+                self.check_complete(file, remaining > 0);
                 if !pcbread.is_null() {
                     unsafe {
                         *pcbread = total_read;
@@ -1330,6 +1353,7 @@ mod win_ole {
                         virtual_name: name.clone(),
                         resolver: Arc::clone(&self.resolver),
                         state: Mutex::new(LazyStreamState::Unopened),
+                        delivering: AtomicBool::new(false),
                     }
                     .into();
                     return Ok(make_istream_medium(stream));
@@ -1359,7 +1383,6 @@ mod win_ole {
                             Ok(make_hglobal_medium(hmem))
                         }
                         Err(HdropResolveError::HoverPending) => Err(Error::from(DV_E_FORMATETC)),
-                        Err(HdropResolveError::ReentrantPump) => Err(Error::from(E_PENDING_HR)),
                         Err(HdropResolveError::Unavailable) => Err(Error::from(DV_E_FORMATETC)),
                     };
                 }
@@ -1971,6 +1994,23 @@ mod win_ole {
     }
 
     #[cfg(test)]
+    pub fn test_read_only_stream(id: Uuid, resolver: Arc<dyn OutboundCloudResolver>) -> IStream {
+        LazyOriginalStream {
+            item: OutboundDragItem {
+                asset_id: id,
+                file_name: "test.png".into(),
+                file_size_bytes: 4,
+                cached_path: None,
+            },
+            virtual_name: "test.png".into(),
+            resolver,
+            state: Mutex::new(LazyStreamState::Unopened),
+            delivering: AtomicBool::new(false),
+        }
+        .into()
+    }
+
+    #[cfg(test)]
     pub fn build_composite_data_object(
         items: Vec<OutboundDragItem>,
         resolver: Arc<dyn OutboundCloudResolver>,
@@ -2043,6 +2083,27 @@ mod tests {
         fn record_outcome(&self, asset_id: Uuid, outcome: OutboundItemOutcome) {
             self.outcomes.lock().unwrap().push((asset_id, outcome));
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn copy_to_a_read_only_stream_reports_one_write_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source");
+        std::fs::write(&path, b"data").unwrap();
+        let id = Uuid::new_v4();
+        let resolver = Arc::new(MockCloudResolver::new(vec![(
+            id,
+            OutboundResolveState::Ready(path),
+        )]));
+        let source = win_ole::test_read_only_stream(id, resolver.clone());
+        let dest = win_ole::test_read_only_stream(Uuid::new_v4(), resolver.clone());
+        // SAFETY: both stream interfaces are live and the byte counters are optional.
+        assert!(unsafe { source.CopyTo(&dest, 4, None, None) }.is_err());
+        drop(source);
+        assert!(
+            matches!(resolver.outcomes.lock().unwrap().as_slice(), [(asset_id, OutboundItemOutcome::WriteFailed(reason))] if *asset_id == id && !reason.is_empty())
+        );
     }
 
     #[test]
@@ -2141,7 +2202,7 @@ mod tests {
         assert_eq!(pump_calls.load(Ordering::SeqCst), 0);
 
         // Drop phase (`is_primary_mouse_down == false`): pumps until cloud item finishes,
-        // and blocks any re-entrant call while `is_pumping` is true.
+        // A nested request can drive the same transfer to completion.
         let resolver_clone = Arc::clone(&resolver);
         let reentrant_seen = AtomicBool::new(false);
         let drop_res = coordinator.resolve_hdrop(
@@ -2150,17 +2211,24 @@ mod tests {
                 let count = pump_calls.fetch_add(1, Ordering::SeqCst);
                 if count == 0 {
                     // Simulate re-entrant GetData(CF_HDROP) inside message pump
-                    if matches!(
-                        coordinator.resolve_hdrop(|| false, |_| {}),
-                        Err(HdropResolveError::ReentrantPump)
-                    ) {
-                        reentrant_seen.store(true, Ordering::SeqCst);
-                    }
-                    resolver_clone
-                        .set_state(cloud_id, OutboundResolveState::Ready(cloud_file.clone()));
+                    assert!(coordinator.is_pumping());
+                    let nested = coordinator.resolve_hdrop(
+                        || false,
+                        |_| {
+                            assert_eq!(coordinator.pump_depth.load(Ordering::SeqCst), 2);
+                            resolver_clone.set_state(
+                                cloud_id,
+                                OutboundResolveState::Ready(cloud_file.clone()),
+                            );
+                        },
+                    );
+                    assert_eq!(nested, Ok(vec![cached_file.clone(), cloud_file.clone()]));
+                    assert!(coordinator.is_pumping());
+                    reentrant_seen.store(true, Ordering::SeqCst);
                 }
             },
         );
+        assert!(!coordinator.is_pumping());
         assert!(reentrant_seen.load(Ordering::SeqCst));
         assert_eq!(drop_res, Ok(vec![cached_file, cloud_file]));
     }

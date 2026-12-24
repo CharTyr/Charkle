@@ -1705,6 +1705,8 @@ pub struct AssetRecord {
     pub pinned_offline: bool,
     #[serde(default)]
     pub is_local_original_cached: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_original_path: Option<String>,
     #[serde(default)]
     pub is_trashed: bool,
     #[serde(with = "cocoa_date")]
@@ -1854,6 +1856,7 @@ impl AssetRecord {
             rating: 0,
             pinned_offline: false,
             is_local_original_cached: false,
+            linked_original_path: None,
             is_trashed: false,
             created_at: now,
             updated_at: now,
@@ -2583,6 +2586,7 @@ pub enum LocalImportMode {
     Ask,
     Copy,
     Move,
+    Link,
 }
 
 impl LocalImportMode {
@@ -2590,6 +2594,7 @@ impl LocalImportMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "copy" => Self::Copy,
             "move" => Self::Move,
+            "link" => Self::Link,
             _ => Self::Ask,
         }
     }
@@ -2599,6 +2604,7 @@ impl LocalImportMode {
             Self::Ask => "ask",
             Self::Copy => "copy",
             Self::Move => "move",
+            Self::Link => "link",
         }
     }
 
@@ -2607,6 +2613,7 @@ impl LocalImportMode {
             Self::Ask => "每次询问",
             Self::Copy => "复制",
             Self::Move => "移动",
+            Self::Link => "连接",
         }
     }
 }
@@ -2873,4 +2880,16 @@ pub fn is_original_candidate(name: &str) -> bool {
         }
     }
     true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PermanentDeleteResult {
+    #[serde(with = "crate::wire::swift_codec::upper_uuid_vec")]
+    pub deleted_ids: Vec<Uuid>,
+    pub deleted_count: usize,
+    #[serde(with = "crate::wire::swift_codec::upper_uuid_vec")]
+    pub skipped_non_trashed_ids: Vec<Uuid>,
+    pub skipped_non_trashed_count: usize,
+    pub not_found_count: usize,
 }

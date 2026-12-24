@@ -23,13 +23,25 @@ import {
 } from '../../types/domain';
 
 function formatItemStatus(item: OriginalDownloadItemSnapshot): string {
+  switch (item.deliveryStatus?.kind) {
+    case 'writeFailed':
+      return '写入失败（' + item.deliveryStatus.detail + '）';
+    case 'savedWithDifferentName':
+      return '目标位置已有同名文件，已另存为「' + item.deliveryStatus.detail + '」';
+    case 'timedOut':
+      return '交付超时';
+    case 'cancelled':
+      return '已取消';
+    case 'delivered':
+      return '已交付';
+  }
   switch (item.status) {
     case 'waiting':
       return '等待';
     case 'downloading':
       return '下载中';
     case 'completed':
-      return '完成';
+      return '已下载';
     case 'failed':
       return `失败（${item.failureReason?.trim() || '原文件下载失败'}）`;
     case 'cancelled':
@@ -59,7 +71,7 @@ const DetailRows: React.FC<{ items: OriginalDownloadItemSnapshot[] }> = ({ items
         >
           {middleTruncateFileName(item.name, 30)}
         </span>
-        <span className="text-[var(--text-secondary)] text-right shrink-0 max-w-[55%] truncate">
+        <span title={formatItemStatus(item)} className="text-[var(--text-secondary)] text-right shrink-0 max-w-[55%] truncate">
           {formatItemStatus(item)}
         </span>
       </div>
@@ -108,7 +120,9 @@ const DownloadBatchCard: React.FC<BatchCardProps> = ({
   const progressPct = Math.max(0, Math.min(100, (progressValue / progressMax) * 100));
 
   let rateEtaText: string | null = null;
-  if (batch.isActive && hasBytes && transferredBytes > 0) {
+  if (batch.awaitingDelivery && !batch.hasPendingDownloads) {
+    rateEtaText = '正在交付原文件…';
+  } else if (batch.hasPendingDownloads && hasBytes && transferredBytes > 0) {
     const elapsedSec = Math.max(1, (nowMs - batch.startedAtMs) / 1000);
     const rate = transferredBytes / elapsedSec;
     if (useBytes && totalBytes > transferredBytes && rate > 0) {
@@ -120,7 +134,7 @@ const DownloadBatchCard: React.FC<BatchCardProps> = ({
   }
 
   const activeItems = batch.items.filter((i) => i.status === 'downloading');
-  const failedItems = batch.items.filter((i) => i.status === 'failed');
+  const failedItems = batch.items.filter((i) => i.hasIssue);
 
   return (
     <m.div
@@ -140,7 +154,7 @@ const DownloadBatchCard: React.FC<BatchCardProps> = ({
           </span>
         </div>
 
-        {batch.isActive ? (
+        {batch.hasPendingDownloads ? (
           <Button
             variant="subtle"
             size="xs"
@@ -148,7 +162,7 @@ const DownloadBatchCard: React.FC<BatchCardProps> = ({
           >
             取消
           </Button>
-        ) : (
+        ) : !batch.isActive && (
           <button
             type="button"
             aria-label="关闭下载活动"
@@ -236,14 +250,16 @@ const DownloadBatchCard: React.FC<BatchCardProps> = ({
         <div className="flex flex-col gap-2 pt-0.5">
           <DetailRows items={failedItems} />
           <div className="flex items-center gap-2">
-            <Button
-              variant="accent"
-              size="xs"
-              disabled={batch.isActive}
-              onClick={() => onRetry(batch.id)}
-            >
-              重试失败项
-            </Button>
+            {failedItems.some((i) => i.canRetryDownload) && (
+              <Button
+                variant="accent"
+                size="xs"
+                disabled={batch.isActive}
+                onClick={() => onRetry(batch.id)}
+              >
+                重试失败项
+              </Button>
+            )}
             <Button
               variant="standard"
               size="xs"
@@ -297,7 +313,7 @@ export const OriginalDownloadActivityPanel: React.FC = () => {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
-  const hasActiveBatch = batches.some((b) => b.isActive);
+  const hasActiveBatch = batches.some((b) => b.hasPendingDownloads);
 
   useEffect(() => {
     if (!hasActiveBatch) return;

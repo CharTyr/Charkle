@@ -1,3 +1,7 @@
+import { pasteLocalFiles } from './features/capture/pasteLocalFiles';
+import { QuickstartHints } from './features/onboarding/Quickstart';
+import { requestHostExit, requestBoardLeave } from './stores/moodboardStore';
+import { MoodboardUnsavedGuardModal } from './features/moodboard/MoodboardUnsavedGuard';
 import React, { useEffect, useRef, useState } from 'react';
 import { getTransport, isTauriRuntime } from './api/transport';
 import { Button, ModalShell, ToastHost } from './design-system';
@@ -311,7 +315,6 @@ export const App: React.FC = () => {
   const patchSingleAssetInMemory = useLibraryStore((s) => s.patchSingleAssetInMemory);
 
   const fetchBoards = useMoodboardStore((s) => s.fetchBoards);
-  const openBoard = useMoodboardStore((s) => s.openBoard);
   const pushAgentStep = useMoodboardStore((s) => s.pushAgentStep);
   const refreshSyncAndCache = useSyncAIStore((s) => s.refreshSyncAndCache);
   const setSyncStatus = useSyncAIStore((s) => s.setSyncStatus);
@@ -403,7 +406,7 @@ export const App: React.FC = () => {
         try {
           const created = await lib.importLocalFilesWithMode(paths, {
             targetFolderId: null,
-            targetBoardId: target.id,
+            targetBoardId: mb.activeBoard?.id === target.id ? null : target.id,
             destination: coord.destination,
             surface: 'mainWindow',
             overrideMode,
@@ -411,7 +414,7 @@ export const App: React.FC = () => {
           if (created.length > 0) {
             await mb.fetchBoards();
             if (mb.activeBoard?.id === target.id) {
-              await mb.openBoard(target.id);
+              await mb.addAssetsToBoard(target.id, created.map((asset) => asset.id));
             }
             coord.pushToast({
               message: `已导入 ${created.length} 项到情绪板「${target.label ?? '情绪板'}」`,
@@ -534,11 +537,6 @@ export const App: React.FC = () => {
     void fetchBoards();
     void refreshSyncAndCache();
 
-    // Auto-show skippable Onboarding Studio on first launch in desktop runtime
-    if (isTauriRuntime() && !useCoordinatorStore.getState().onboardingDone) {
-      useCoordinatorStore.getState().openOnboarding();
-    }
-
     let disposed = false;
     const subscription = new AbortController();
     let unlisten: (() => void) | null = null;
@@ -582,6 +580,7 @@ export const App: React.FC = () => {
         onLocalImportMoveReport: (report) => {
           useLibraryStore.getState().showLocalImportMoveReportToast(report);
         },
+        onLinkedOriginalFocus: () => useCoordinatorStore.getState().selectedAssetIds,
         onOriginalDownloadBatches: (batches) => {
           useOriginalDownloadStore.getState().setBatches(batches);
         },
@@ -635,7 +634,9 @@ export const App: React.FC = () => {
             tone: 'success',
           });
         },
+        onLeaveCheck: (kind) => void requestHostExit(kind),
         onMainOpenAsset: async ({ assetId, openQuickLook }) => {
+          if (!(await requestBoardLeave())) return;
           const coord = useCoordinatorStore.getState();
           const lib = useLibraryStore.getState();
           const openTarget = (resolved: ReturnType<typeof lib.assets.find>) => {
@@ -678,7 +679,8 @@ export const App: React.FC = () => {
             openTarget(existing);
           }
         },
-        onDeepLinkNavigate: (payload) => {
+        onDeepLinkNavigate: async (payload) => {
+          if (!(await requestBoardLeave())) return;
           const coord = useCoordinatorStore.getState();
           const lib = useLibraryStore.getState();
           if (payload.action === 'openAsset') {
@@ -694,7 +696,6 @@ export const App: React.FC = () => {
           } else if (payload.action === 'openBoard') {
             coord.closeQuickLook();
             coord.setDestination({ type: 'moodboard', id: payload.id });
-            void openBoard(payload.id);
           }
         },
         onMoodboardAgentStep: (step) => {
@@ -758,7 +759,6 @@ export const App: React.FC = () => {
     syncWindowChrome,
     bootstrap,
     fetchBoards,
-    openBoard,
     refreshSyncAndCache,
     refreshAll,
     setSyncStatus,
@@ -1104,32 +1104,11 @@ export const App: React.FC = () => {
         }
       }
 
-      // Ctrl+Alt+V pastes local clipboard files and moves verified sources to Recycle Bin
-      if (
-        mod &&
-        e.altKey &&
-        !e.shiftKey &&
-        lowerKey === 'v' &&
-        !e.getModifierState?.('AltGraph')
-      ) {
-        if (e.repeat || inMoodboard) return;
+      // Explicit paste commands also apply to the active board.
+      if (mod && e.altKey && lowerKey === 'v' && !e.getModifierState?.('AltGraph')) {
+        if (e.repeat || (inMoodboard && coord.destination.type !== 'moodboard')) return;
         e.preventDefault();
-        const targetFolderId =
-          coord.destination.type === 'folder' ? coord.destination.id : null;
-        void getTransport()
-          .readClipboardFilePaths()
-          .then((filePaths) => {
-            if (filePaths.length > 0) {
-              return lib.importLocalFilesWithMode(filePaths, {
-                targetFolderId,
-                destination: coord.destination,
-                surface: 'mainWindow',
-                overrideMode: 'move',
-              });
-            }
-            return undefined;
-          })
-          .catch(() => {});
+        void pasteLocalFiles(e.shiftKey ? 'link' : 'move');
         return;
       }
 
@@ -1628,7 +1607,9 @@ export const App: React.FC = () => {
         onClose={() => setMoodboardGeneratorOpen(false)}
       />
       <SettingsOverlay />
+      <MoodboardUnsavedGuardModal />
       <AppUpdateModal />
+      <QuickstartHints />
       <OnboardingStudio />
       <ModalShell
         open={pendingTrashDeleteIds.length > 0}

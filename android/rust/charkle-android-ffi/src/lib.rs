@@ -571,6 +571,10 @@ impl AndroidEngineHandle {
         })
     }
 
+    pub fn library_asset_count(&self) -> Result<u64, CharkleFfiError> {
+        Ok(self.engine.database().library_asset_count()? as u64)
+    }
+
     pub fn fetch_stacked_assets_json(&self) -> Result<String, CharkleFfiError> {
         Ok(serde_json::to_string(
             &self.engine.database().fetch_stacked_assets()?,
@@ -598,13 +602,21 @@ impl AndroidEngineHandle {
         Ok(serde_json::to_string(&updated)?)
     }
 
-    pub fn permanently_delete_assets(&self, asset_ids: Vec<String>) -> Result<(), CharkleFfiError> {
+    pub fn permanently_delete_assets(
+        &self,
+        asset_ids: Vec<String>,
+    ) -> Result<PermanentDeleteResultDto, CharkleFfiError> {
         let ids: Vec<Uuid> = asset_ids
             .iter()
             .map(|s| parse_uuid(s))
             .collect::<Result<_, _>>()?;
-        self.engine.permanently_delete_assets(&ids)?;
-        Ok(())
+        let result = self.engine.permanently_delete_assets(&ids)?;
+        Ok(PermanentDeleteResultDto {
+            deleted_count: result.deleted_count as u32,
+            skipped_non_trashed_count: result.skipped_non_trashed_count as u32,
+            not_found_count: result.not_found_count as u32,
+            skipped_count: (result.skipped_non_trashed_count + result.not_found_count) as u32,
+        })
     }
 
     pub fn mark_asset_opened_json(
@@ -1284,17 +1296,6 @@ impl AndroidEngineHandle {
 /// Async operations executed on Tokio so Kotlin calls them cleanly as `suspend fun`.
 #[uniffi::export(async_runtime = "tokio")]
 impl AndroidEngineHandle {
-    pub async fn seed_sample_library_if_empty(&self) -> Result<bool, CharkleFfiError> {
-        let engine = Arc::clone(&self.engine);
-        self.runtime
-            .spawn(async move { engine.seed_sample_library_if_empty().await })
-            .await
-            .map_err(|e| CharkleFfiError::Internal {
-                detail: format!("Task join failed: {e}"),
-            })?
-            .map_err(Into::into)
-    }
-
     pub async fn ingest_local_files_json(
         &self,
         paths: Vec<String>,
@@ -4105,6 +4106,14 @@ async fn pinterest_fetch_pin_detail_inner(
     })
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PermanentDeleteResultDto {
+    pub deleted_count: u32,
+    pub skipped_non_trashed_count: u32,
+    pub not_found_count: u32,
+    pub skipped_count: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4142,8 +4151,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn corrupt_database_blocks_open_until_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Library.sqlite3");
+        std::fs::write(&path, [0xab; 4096]).unwrap();
+        let open = || AndroidEngineHandle::open(
+            dir.path().to_string_lossy().into_owned(),
+            Box::new(TestVault::default()),
+            None,
+        );
+        assert!(open().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xab; 4096]);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(open().unwrap().library_asset_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn permanent_delete_checks_trash_and_counts_skipped_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = AndroidEngineHandle::open(
+            dir.path().to_string_lossy().into_owned(),
+            Box::new(TestVault::default()),
+            None,
+        ).unwrap();
+        let mut item = AssetRecord::new("Image", "image.png");
+        handle.engine.database().put_asset(&item).unwrap();
+        let id = item.id.to_string();
+        let retained = handle.permanently_delete_assets(vec![id.clone()]).unwrap();
+        assert_eq!(retained.deleted_count, 0);
+        assert_eq!(retained.skipped_non_trashed_count, 1);
+        assert_eq!(retained.skipped_count, 1);
+        assert!(handle.engine.fetch_asset(item.id).unwrap().is_some());
+        item.is_trashed = true;
+        handle.engine.database().put_asset(&item).unwrap();
+        assert_eq!(handle.library_asset_count().unwrap(), 1);
+        let deleted = handle.permanently_delete_assets(vec![id, Uuid::new_v4().to_string()]).unwrap();
+        assert_eq!(deleted.deleted_count, 1);
+        assert_eq!(deleted.not_found_count, 1);
+        assert_eq!(deleted.skipped_count, 1);
+        assert_eq!(handle.library_asset_count().unwrap(), 0);
+    }
+
+    async fn import_fixture(handle: &AndroidEngineHandle, dir: &std::path::Path) {
+        use base64::Engine as _;
+        let file = dir.join("fixture.png");
+        let image = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAIAAAD8GO2jAAAAK0lEQVR4nGOYsOoMTRHDqAWjFoxaMGrBqAWjFoxaMGrBqAWjFoxaMFQsAAB8PRh5iNdGdgAAAABJRU5ErkJggg==")
+            .unwrap();
+        std::fs::write(&file, image).unwrap();
+        handle
+            .ingest_local_files_json(vec![file.to_string_lossy().into_owned()], None, None)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
-    async fn roundtrip_sample_library_and_folder_crud() {
+    async fn roundtrip_empty_library_and_folder_crud() {
         let dir = tempfile::tempdir().expect("tempdir");
         let handle = AndroidEngineHandle::open(
             dir.path().to_string_lossy().into_owned(),
@@ -4152,24 +4216,22 @@ mod tests {
         )
         .expect("open handle");
 
-        let seeded = handle
-            .seed_sample_library_if_empty()
-            .await
-            .expect("seed samples");
-        assert!(seeded, "fresh library should seed sample artworks");
+        assert_eq!(handle.library_asset_count().unwrap(), 0);
+        import_fixture(&handle, dir.path()).await;
+        assert_eq!(handle.library_asset_count().unwrap(), 1);
 
         let assets_json = handle
             .fetch_assets_json("{}".to_string())
             .expect("fetch assets");
         let assets: Vec<AssetRecord> =
             serde_json::from_str(&assets_json).expect("decode assets JSON");
-        assert!(!assets.is_empty(), "seeded library must contain assets");
+        assert!(!assets.is_empty(), "fixture must be imported");
 
         let first = &assets[0];
         let thumb = handle
             .cached_thumbnail_path(first.id.to_string(), false)
             .expect("thumbnail lookup");
-        assert!(thumb.is_some(), "seeded asset must have cached thumbnail");
+        assert!(thumb.is_some(), "imported image must have cached thumbnail");
 
         let folder_json = handle
             .create_folder_json("色彩灵感".to_string(), None)
@@ -4293,7 +4355,7 @@ mod tests {
         )
         .expect("open handle");
 
-        handle.seed_sample_library_if_empty().await.expect("seed");
+        import_fixture(&handle, dir.path()).await;
         let all_assets: Vec<AssetRecord> =
             serde_json::from_str(&handle.fetch_assets_json("{}".to_string()).expect("assets"))
                 .expect("decode assets");

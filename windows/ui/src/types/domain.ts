@@ -1060,6 +1060,7 @@ export interface AssetRecord {
   richMetadata?: AssetRichMetadata | null;
   pinnedOffline: boolean;
   isLocalOriginalCached: boolean;
+  linkedOriginalPath?: string | null;
   isTrashed: boolean;
   createdAt: WireDate;
   updatedAt: WireDate;
@@ -3453,10 +3454,10 @@ export function hasExplicitQuickLookModePreference(
 // Readable Originals, External Open, Title-Rename & Local Import Mode Contracts
 // =============================================================================
 
-export type LocalImportMode = 'ask' | 'copy' | 'move';
+export type LocalImportMode = 'ask' | 'copy' | 'move' | 'link';
 export type RenameFileWithTitleMode = 'ask' | 'always';
 export type LocalImportSurface = 'mainWindow' | 'background';
-export type LocalImportResolution = 'copy' | 'move' | 'ask';
+export type LocalImportResolution = LocalImportMode;
 
 export interface AppPreferences {
   localImportMode: LocalImportMode;
@@ -3478,6 +3479,7 @@ export interface OpenWithDefaultAppResult {
 export interface CollectClipboardResult {
   count: number;
   moveReport?: LocalImportMoveReport | null;
+  linkSummary?: string | null;
 }
 
 /**
@@ -3557,13 +3559,22 @@ export function resolveLocalImportMode(
   surface: LocalImportSurface,
   overrideMode: LocalImportMode | null | undefined,
   hasMovableSources: boolean,
+  hasLinkableSources = false,
 ): LocalImportResolution {
-  if (!hasMovableSources) return 'copy';
-  if (overrideMode === 'copy') return 'copy';
-  if (overrideMode === 'move') return 'move';
-  if (preference === 'copy') return 'copy';
-  if (preference === 'move') return 'move';
-  return surface === 'mainWindow' ? 'ask' : 'copy';
+  switch (overrideMode ?? preference) {
+    case 'move': return hasMovableSources ? 'move' : 'copy';
+    case 'link': return hasLinkableSources ? 'link' : 'copy';
+    case 'ask': return surface === 'mainWindow' && (hasMovableSources || hasLinkableSources) ? 'ask' : 'copy';
+    case 'copy': return 'copy';
+  }
+}
+
+export function formatLinkedImportSummary(assets: AssetRecord[]): string | null {
+  const count = assets.filter((asset) => asset.linkedOriginalPath).length;
+  if (count === 0) return null;
+  return count === assets.length
+    ? '已连接导入 ' + count + ' 项素材，原文件保留在原目录'
+    : '已连接导入 ' + count + ' 项素材，其余 ' + (assets.length - count) + ' 项已复制入库';
 }
 
 /** Canonical move-result summary copy (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.6). */
@@ -3610,6 +3621,12 @@ export interface OriginalDownloadItemSnapshot {
   bytes: number;
   expected?: number | null;
   receivedByteProgress: boolean;
+  deliveryStatus:
+    | { kind: 'cancelled' | 'timedOut' | 'failed' | 'delivered' }
+    | { kind: 'writeFailed' | 'savedWithDifferentName'; detail: string }
+    | null;
+  canRetryDownload: boolean;
+  hasIssue: boolean;
 }
 
 export interface OriginalDownloadBatchSnapshot {
@@ -3618,6 +3635,8 @@ export interface OriginalDownloadBatchSnapshot {
   sourceLabel: string;
   startedAtMs: number;
   isActive: boolean;
+  hasPendingDownloads: boolean;
+  awaitingDelivery: boolean;
   completedCount: number;
   failedCount: number;
   items: OriginalDownloadItemSnapshot[];

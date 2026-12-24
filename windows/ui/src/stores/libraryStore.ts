@@ -15,6 +15,7 @@ import {
   normalizeClipboardCopyResult,
   prefersExternalOpenOnDoubleClick,
   resolveLocalImportMode,
+  formatLinkedImportSummary,
   resolvePrimaryVersionAsset,
   sortedVersionStack,
   type AIProviderStateDto,
@@ -1052,7 +1053,6 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     set({ loading: true, error: null });
     bootstrapInFlight = (async () => {
       try {
-        await getTransport().seedSampleLibraryIfEmpty();
         await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
         set({ bootstrapped: true });
       } catch (err) {
@@ -1342,36 +1342,27 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     if (ids.length === 0) return;
     detachLiveVideoElementsForAssets(ids);
     const initialCoordDest = useCoordinatorStore.getState().destination;
-    const previousAssets = get().assets;
-    const previousAll = get().allAssets;
-    const delSet = new Set(ids);
-
-    set({
-      assets: previousAssets.filter((a) => !delSet.has(a.id)),
-      allAssets: previousAll.filter((a) => !delSet.has(a.id)),
-    });
-    pruneSelectionAndStepQuickLook(previousAssets, delSet);
-
     const coord = useCoordinatorStore.getState();
     try {
-      await getTransport().permanentlyDeleteAssets(ids);
-      const prunedCustomOrder = get().customAssetOrder.filter((id) => !delSet.has(id));
-      if (prunedCustomOrder.length !== get().customAssetOrder.length) {
-        persistCustomAssetOrder(prunedCustomOrder);
-        set({ customAssetOrder: prunedCustomOrder });
+      const result = await getTransport().permanentlyDeleteAssets(ids);
+      const deleted = new Set(result.deletedIds);
+      const skipped = result.skippedNonTrashedCount + result.notFoundCount;
+      if (deleted.size > 0) {
+        const { assets, allAssets, customAssetOrder } = get();
+        const order = customAssetOrder.filter((id) => !deleted.has(id));
+        if (order.length !== customAssetOrder.length) persistCustomAssetOrder(order);
+        set({ assets: assets.filter((a) => !deleted.has(a.id)),
+          allAssets: allAssets.filter((a) => !deleted.has(a.id)), customAssetOrder: order });
+        pruneSelectionAndStepQuickLook(assets, deleted);
+        coord.pruneAssetCardFrameOverrides(result.deletedIds);
       }
-      coord.pruneAssetCardFrameOverrides(ids);
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
       coord.pushToast({
-        message: `已彻底删除 ${ids.length} 项素材`,
-        tone: 'success',
+        message: !deleted.size ? '所选素材已不在回收站，未删除'
+          : '已彻底删除 ' + deleted.size + ' 项素材' + (skipped ? '，' + skipped + ' 项已不在回收站，未删除' : ''),
+        tone: deleted.size ? 'success' : 'warning',
       });
     } catch (err) {
-      if (useCoordinatorStore.getState().destination === initialCoordDest) {
-        set({ assets: previousAssets, allAssets: previousAll });
-      } else {
-        void get().refreshAll(useCoordinatorStore.getState().destination);
-      }
       coord.pushToast({
         message: `删除失败：${err instanceof Error ? err.message : String(err)}`,
         tone: 'error',
@@ -2389,8 +2380,9 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     }
     const surface: LocalImportSurface = opts.surface ?? 'mainWindow';
     let movable: string[] = [];
+    let linkable: string[] = [];
     try {
-      movable = await transport.filterMovableImportSources(paths);
+      ({ movable, linkable } = await transport.inspectLocalImportSources(paths));
     } catch {
       movable = [];
     }
@@ -2400,30 +2392,31 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       surface,
       opts.overrideMode ?? null,
       movable.length > 0,
+      linkable.length > 0,
     );
 
-    let shouldMove = resolution === 'move';
+    let mode = resolution;
     if (resolution === 'ask') {
-      const choice = await useCoordinatorStore.getState().promptLocalImportMode(movable.length);
+      const choice = await useCoordinatorStore.getState().promptLocalImportMode(paths.length, movable.length, linkable.length);
       if (choice.action === 'cancel') {
         return [];
       }
       if (choice.remember) {
         await useCoordinatorStore.getState().setLocalImportMode(choice.action);
       }
-      shouldMove = choice.action === 'move';
+      mode = choice.action;
     }
 
     const targetFolderId = opts.targetFolderId ?? null;
     const targetBoardId = opts.targetBoardId ?? null;
     let created: AssetRecord[];
-    if (targetBoardId) {
+    if (targetBoardId || mode === 'link') {
       const initialCoordDest = useCoordinatorStore.getState().destination;
-      created = await transport.ingestFiles(paths, targetFolderId, targetBoardId);
+      created = await transport.ingestFiles(paths, targetFolderId, targetBoardId, mode);
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, opts.destination));
       if (created.length > 0) {
         useCoordinatorStore.getState().pushToast({
-          message: `已导入 ${created.length} 项素材`,
+          message: formatLinkedImportSummary(created) ?? `已导入 ${created.length} 项素材`,
           tone: 'success',
         });
       }
@@ -2431,7 +2424,7 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       created = await get().ingestFiles(paths, targetFolderId, opts.destination);
     }
 
-    if (shouldMove && created.length > 0 && movable.length > 0) {
+    if (mode === 'move' && created.length > 0 && movable.length > 0) {
       try {
         const importedHashes = created
           .map((a) => a.contentHash)

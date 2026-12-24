@@ -1,3 +1,6 @@
+import { pasteLocalFiles } from '../capture/pasteLocalFiles';
+import { registerBoardDrafts } from '../../stores/moodboardStore';
+import { MoodboardUnsavedIndicator } from './MoodboardUnsavedGuard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Add16Regular,
@@ -961,6 +964,24 @@ export const MoodboardStudioView: React.FC = () => {
       setNoteDraft(seed);
     }
   }, [editingNoteId, commitNoteDraft]);
+
+  const commitTitleDraft = useCallback(() => {
+    const trimmed = titleDraft.trim();
+    const live = useMoodboardStore.getState().activeBoard;
+    if (live && live.id === activeBoard?.id && trimmed && trimmed !== live.title && titleDraft !== activeBoard.title) {
+      mutateActiveBoard((doc) => ({ ...doc, title: trimmed }), { immediateSave: true });
+    }
+  }, [titleDraft, activeBoard?.id, activeBoard?.title, mutateActiveBoard]);
+
+  React.useLayoutEffect(() => registerBoardDrafts(() => {
+    commitTitleDraft();
+    commitGroupTitleDraft();
+    commitNoteDraft();
+    commitCropDraft();
+  }, !!(groupTitleDraft || noteDraft || cropDraft || titleDraft !== activeBoard?.title)), [
+    commitTitleDraft, commitGroupTitleDraft, commitNoteDraft, commitCropDraft,
+    groupTitleDraft, noteDraft, cropDraft, titleDraft, activeBoard?.title,
+  ]);
 
   // Clean up timers, active gesture refs, and flush pending debounced saves on unmount
   useEffect(() => {
@@ -2621,12 +2642,7 @@ export const MoodboardStudioView: React.FC = () => {
             value={titleDraft}
             aria-label="情绪板标题"
             onChange={(e) => setTitleDraft(e.target.value)}
-            onBlur={() => {
-              const trimmed = titleDraft.trim();
-              if (trimmed && trimmed !== activeBoard.title) {
-                mutateActiveBoard((doc) => ({ ...doc, title: trimmed }), { immediateSave: true });
-              }
-            }}
+            onBlur={commitTitleDraft}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
             }}
@@ -2664,6 +2680,7 @@ export const MoodboardStudioView: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          <MoodboardUnsavedIndicator />
           <Tooltip content="撤销" shortcut="Ctrl+Z" side="bottom">
             <Button
               variant="subtle"
@@ -5244,6 +5261,16 @@ export const MoodboardStudioView: React.FC = () => {
               }}
             >
               粘贴到情绪板
+            </MenuItem>
+            <MenuItem
+              icon={<Clipboard16Regular className="w-4 h-4" />}
+              shortcut="Ctrl+Shift+Alt+V"
+              onSelect={() => {
+                setContextMenu(null);
+                void pasteLocalFiles('link');
+              }}
+            >
+              粘贴并连接
             </MenuItem>
             <MenuSeparator />
             <MenuItem

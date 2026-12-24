@@ -15,6 +15,10 @@ import com.charkle.android.core.BatchOriginalShareOutcome
 import com.charkle.android.core.CacheStatsDto
 import com.charkle.android.core.CachedMediaPathsDto
 import com.charkle.android.core.CharkleRepository
+import com.charkle.android.ui.moodboard.MoodboardSaveCoordinator
+import com.charkle.android.core.PermanentDeleteOutcome
+import com.charkle.android.core.LibraryOpenState
+import com.charkle.android.core.LibraryNotOpenException
 import com.charkle.android.core.ContentResolverImportSourceProvider
 import com.charkle.android.core.DocumentComparisonReportDto
 import com.charkle.android.core.DocumentMergeDecisionDto
@@ -140,6 +144,12 @@ data class AppToast(
     val onAction: (() -> Unit)? = null
 )
 
+internal fun formatPermanentDeleteToast(outcome: PermanentDeleteOutcome): AppToast = when {
+    outcome.deletedCount == 0 -> AppToast(message = "所选素材已不在回收站，未删除", tone = AppToastTone.Warning)
+    outcome.skippedCount > 0 -> AppToast(message = "已彻底删除 ${outcome.deletedCount} 项素材，${outcome.skippedCount} 项已不在回收站，未删除", tone = AppToastTone.Warning)
+    else -> AppToast(message = "已彻底删除 ${outcome.deletedCount} 项素材", tone = AppToastTone.Success)
+}
+
 enum class GalleryLayoutMode(val wireId: String, val label: String) {
     VerticalMasonry("verticalMasonry", "纵向瀑布流"),
     CompactList("compactList", "紧凑列表")
@@ -172,6 +182,9 @@ data class IngestProgressState(
 )
 
 data class CharkleUiState(
+    val libraryOpenState: LibraryOpenState = LibraryOpenState.Idle,
+    val libraryAssetCount: Long? = null,
+    val showLongPressHint: Boolean = false,
     val isBootstrapped: Boolean = false,
     val isLoading: Boolean = true,
     val activeTab: PrimaryTab = PrimaryTab.Library,
@@ -235,6 +248,11 @@ data class CharkleUiState(
 ) {
     val assets: List<AssetDto>
         get() = if (loadedAssetsScope == scope) loadedAssets else emptyList()
+
+    val visibleTrashIds: List<String>
+        get() = if (!isLoading && scope == LibraryScope.Trash && loadedAssetsScope == LibraryScope.Trash) {
+            loadedAssets.filter { it.isTrashed }.map { it.id }
+        } else emptyList()
 
     val currentScopeTitle: String
         get() = when (val s = scope) {
@@ -622,7 +640,7 @@ class CharkleAppStore(
     )
     val state: StateFlow<CharkleUiState> = _state.asStateFlow()
 
-    private val bootstrapped = AtomicBoolean(false)
+    private var bootstrapJob: Job? = null
     private val syncInFlight = AtomicBoolean(false)
     private val syncConfigMutex = Mutex()
     private val lastSyncCompletedAtMs = AtomicLong(0L)
@@ -715,6 +733,11 @@ class CharkleAppStore(
 
     init {
         scope.launch {
+            repository.openState.collect { status ->
+                _state.update { it.copy(libraryOpenState = status) }
+            }
+        }
+        scope.launch {
             repository.events.collect { rawEvent ->
                 handleEngineEvent(rawEvent)
             }
@@ -791,20 +814,25 @@ class CharkleAppStore(
         }
     }
 
-    fun bootstrap() {
-        if (!bootstrapped.compareAndSet(false, true)) return
-        _state.update { it.copy(isBootstrapped = true, isLoading = true) }
-        scope.launch {
-            val initResult = runCatching {
-                repository.awaitReady()
-                val version = repository.engineVersionAsync()
-                _state.update { it.copy(engineVersion = version) }
-                repository.seedSampleLibraryIfEmpty()
-            }
-            if (initResult.isFailure) {
+    fun isLibraryReady() = repository.openState.value == LibraryOpenState.Ready
+
+    fun bootstrap(forceRetry: Boolean = false) {
+        if (bootstrapJob?.isActive == true || _state.value.isBootstrapped) return
+        bootstrapJob = scope.launch {
+            if (repository.ensureOpen(forceRetry).isFailure) {
                 _state.update { it.copy(isLoading = false) }
-                showToast("初始化本地素材库失败：${initResult.exceptionOrNull()?.message ?: "未知错误"}")
                 return@launch
+            }
+            val version = repository.engineVersionAsync()
+            val count = readLibraryQuery { repository.libraryAssetCount() }
+            val eligible = prefs.getBoolean("quickstart_eligible", count == 0L)
+            if (!prefs.contains("quickstart_eligible")) {
+                prefs.edit().putBoolean("quickstart_eligible", eligible).apply()
+            }
+            _state.update {
+                it.copy(engineVersion = version, isBootstrapped = true, isLoading = true,
+                    libraryAssetCount = count,
+                    showLongPressHint = eligible && !prefs.getBoolean("quickstart_long_press_seen", false))
             }
             val drainedConflicts = runCatching { repository.drainPendingContentConflicts() }
                 .getOrDefault(emptyList())
@@ -823,6 +851,14 @@ class CharkleAppStore(
             reconcileBackgroundSyncSchedule()
             syncQuietlyIfReady(respectAutoSyncEnabled = true)
         }
+    }
+
+    fun retryBootstrap() = bootstrap(forceRetry = true)
+
+    fun markLongPressSeen() {
+        if (!_state.value.showLongPressHint) return
+        _state.update { it.copy(showLongPressHint = false) }
+        prefs.edit().putBoolean("quickstart_long_press_seen", true).apply()
     }
 
     fun selectTab(tab: PrimaryTab) {
@@ -996,20 +1032,22 @@ class CharkleAppStore(
     }
 
     fun requestOpenAssetFromIntent(assetId: String) {
-        val cleanId = normalizeUuidKey(assetId)
-        if (cleanId.isEmpty()) return
-        searchDebounceJob?.cancel()
-        _state.update {
-            it.copy(
-                activeTab = PrimaryTab.Library,
-                scope = LibraryScope.AllItems,
-                criteria = FilterCriteriaDto(),
-                activeMoodboardId = null,
-                showPinterestExplore = false,
-                pendingOpenAssetId = cleanId
-            )
+        requestLeaveMoodboardThen {
+            val cleanId = normalizeUuidKey(assetId)
+            if (cleanId.isEmpty()) return@requestLeaveMoodboardThen
+            searchDebounceJob?.cancel()
+            _state.update {
+                it.copy(
+                    activeTab = PrimaryTab.Library,
+                    scope = LibraryScope.AllItems,
+                    criteria = FilterCriteriaDto(),
+                    activeMoodboardId = null,
+                    showPinterestExplore = false,
+                    pendingOpenAssetId = cleanId
+                )
+            }
+            if (isLibraryReady()) scheduleAssetsReload()
         }
-        scheduleAssetsReload()
     }
 
     fun consumePendingOpenAsset() {
@@ -1017,22 +1055,28 @@ class CharkleAppStore(
     }
 
     fun openMoodboard(boardId: String) {
-        _state.update { it.copy(activeMoodboardId = boardId) }
+        if (state.value.activeMoodboardId == boardId) return
+        requestLeaveMoodboardThen {
+            _state.update { it.copy(activeMoodboardId = boardId) }
+        }
     }
 
     fun closeMoodboard() {
-        _state.update { it.copy(activeMoodboardId = null) }
-        reloadLibrary(quiet = true)
+        requestLeaveMoodboardThen {
+            _state.update { it.copy(activeMoodboardId = null) }
+            reloadLibrary(quiet = true)
+        }
     }
 
     fun createMoodboard(title: String, openImmediately: Boolean = true) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching { repository.createBoard(title) }
                 .onSuccess { doc ->
                     reloadLibrary(quiet = true)
                     showToast("已创建情绪板「${doc.title}」")
                     if (openImmediately) {
-                        _state.update { it.copy(activeMoodboardId = doc.id) }
+                        openMoodboard(doc.id)
                     }
                 }
                 .onFailure { showToast("创建情绪板失败：${it.message}") }
@@ -1040,6 +1084,7 @@ class CharkleAppStore(
     }
 
     fun renameMoodboard(boardId: String, newTitle: String) {
+        if (!isLibraryReady()) return
         val clean = newTitle.trim()
         if (clean.isEmpty()) return
         scope.launch {
@@ -1056,11 +1101,19 @@ class CharkleAppStore(
     }
 
     fun deleteMoodboard(boardId: String) {
+        if (!isLibraryReady()) return
+        if (state.value.activeMoodboardId == boardId) {
+            requestLeaveMoodboardThen {
+                closeMoodboard()
+                deleteMoodboard(boardId)
+            }
+            return
+        }
         scope.launch {
             runCatching { repository.deleteBoard(boardId) }
                 .onSuccess {
                     if (_state.value.activeMoodboardId == boardId) {
-                        _state.update { it.copy(activeMoodboardId = null) }
+                        closeMoodboard()
                     }
                     reloadLibrary(quiet = true)
                     showToast("已删除情绪板")
@@ -1070,6 +1123,7 @@ class CharkleAppStore(
     }
 
     fun toggleMoodboardPinnedOffline(boardId: String, pinned: Boolean) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching { repository.setBoardPinnedOffline(boardId, pinned) }
                 .onSuccess {
@@ -1088,10 +1142,26 @@ class CharkleAppStore(
         return doc
     }
 
-    suspend fun saveMoodboard(document: MoodboardDocumentDto): MoodboardDocumentDto? {
+    private var activeBoardSave: MoodboardSaveCoordinator? = null
+
+    internal fun boardSaveCoordinator(boardId: String): MoodboardSaveCoordinator {
+        activeBoardSave?.takeIf { it.boardId == boardId }?.let { return it }
+        return MoodboardSaveCoordinator(boardId, scope, ::saveMoodboard, { message, success ->
+            showToast(message, tone = if (success) AppToastTone.Success else AppToastTone.Error)
+        }).also { activeBoardSave = it }
+    }
+
+    fun requestLeaveMoodboardThen(action: () -> Unit) {
+        val current = activeBoardSave
+        if (current != null && current.boardId == state.value.activeMoodboardId) {
+            current.requestLeave(action)
+        } else action()
+    }
+
+    suspend fun saveMoodboard(document: MoodboardDocumentDto): Result<MoodboardDocumentDto> {
+        if (!isLibraryReady()) return Result.failure(LibraryNotOpenException())
         return runCatching { repository.saveBoard(document) }
             .onSuccess { reloadLibrary(quiet = true) }
-            .getOrNull()
     }
 
     suspend fun solveEditorialLayout(
@@ -1124,26 +1194,28 @@ class CharkleAppStore(
     }
 
     fun revealAssetFromMoodboard(assetId: String, sourceBoardId: String) {
-        searchDebounceJob?.cancel()
-        highlightJob?.cancel()
-        _state.update {
-            it.copy(
-                activeMoodboardId = null,
-                activeTab = PrimaryTab.Library,
-                scope = LibraryScope.AllItems,
-                inspectedAssetId = assetId,
-                highlightedAssetId = assetId
-            )
-        }
-        highlightJob = scope.launch {
-            reloadAssetsNow()
-            showToast(
-                message = "已在素材库中定位素材",
-                actionLabel = "返回情绪板",
-                onAction = { openMoodboard(sourceBoardId) }
-            )
-            delay(3200)
-            _state.update { if (it.highlightedAssetId == assetId) it.copy(highlightedAssetId = null) else it }
+        requestLeaveMoodboardThen {
+            searchDebounceJob?.cancel()
+            highlightJob?.cancel()
+            _state.update {
+                it.copy(
+                    activeMoodboardId = null,
+                    activeTab = PrimaryTab.Library,
+                    scope = LibraryScope.AllItems,
+                    inspectedAssetId = assetId,
+                    highlightedAssetId = assetId
+                )
+            }
+            highlightJob = scope.launch {
+                reloadAssetsNow()
+                showToast(
+                    message = "已在素材库中定位素材",
+                    actionLabel = "返回情绪板",
+                    onAction = { openMoodboard(sourceBoardId) }
+                )
+                delay(3200)
+                _state.update { if (it.highlightedAssetId == assetId) it.copy(highlightedAssetId = null) else it }
+            }
         }
     }
 
@@ -1281,41 +1353,47 @@ class CharkleAppStore(
     ) {
         if (assetIds.isEmpty()) return
         scope.launch {
-            val outcome = executeUnifiedOriginalShare(
-                selectedAssetIds = assetIds,
-                exactVersion = exactVersion,
-                deduplicateIds = { ids, exact ->
-                    repository.deduplicateExportAssetIds(ids, exactVersion = exact)
-                },
-                fetchAssetsById = { ids -> lookupAssetsById(ids) },
-                acquireLease = { ids -> originalLeaseManager.acquire(ids) },
-                retainLease = { token, durationMs ->
-                    originalLeaseManager.retainFor(
-                        token = token,
-                        durationMs = durationMs,
-                        slotKey = "share",
-                    )
-                },
-                releaseLease = { token -> originalLeaseManager.releaseNow(token) },
-                lookupCachedOriginals = { ids -> repository.cachedOriginalPaths(ids) },
-                touchCachedOriginals = { ids -> repository.touchCachedOriginals(ids) },
-                downloadMissingOriginals = { missingFiles ->
-                    originalDownloadCenter.downloadBatch(
-                        files = missingFiles,
-                        source = OriginalDownloadSource.Share,
-                        showsSuccessSummary = false,
-                    )
-                },
-                onOriginalsMaterialized = { filesById ->
-                    filesById.forEach { (id, file) ->
-                        mediaPathCache.updateOriginalPath(id, file.absolutePath)
-                    }
-                    bumpMediaCacheRevision()
-                },
-                dispatchShare = { payload ->
-                    launchOriginalSharePayload(hostContext, payload)
-                },
-            )
+            val outcome = try {
+                executeUnifiedOriginalShare(
+                    selectedAssetIds = assetIds,
+                    exactVersion = exactVersion,
+                    deduplicateIds = { ids, exact ->
+                        repository.deduplicateExportAssetIds(ids, exactVersion = exact)
+                    },
+                    fetchAssetsById = { ids -> lookupAssetsById(ids) },
+                    acquireLease = { ids -> originalLeaseManager.acquire(ids) },
+                    retainLease = { token, durationMs ->
+                        originalLeaseManager.retainFor(
+                            token = token,
+                            durationMs = durationMs,
+                            slotKey = "share",
+                        )
+                    },
+                    releaseLease = { token -> originalLeaseManager.releaseNow(token) },
+                    lookupCachedOriginals = { ids -> repository.cachedOriginalPaths(ids) },
+                    touchCachedOriginals = { ids -> repository.touchCachedOriginals(ids) },
+                    downloadMissingOriginals = { missingFiles ->
+                        originalDownloadCenter.downloadBatch(
+                            files = missingFiles,
+                            source = OriginalDownloadSource.Share,
+                            showsSuccessSummary = false,
+                        )
+                    },
+                    onOriginalsMaterialized = { filesById ->
+                        filesById.forEach { (id, file) ->
+                            mediaPathCache.updateOriginalPath(id, file.absolutePath)
+                        }
+                        bumpMediaCacheRevision()
+                    },
+                    dispatchShare = { payload ->
+                        launchOriginalSharePayload(hostContext, payload)
+                    },
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                BatchOriginalShareOutcome.AllFailed(assetIds.size)
+            }
 
             when (outcome) {
                 BatchOriginalShareOutcome.EmptySelection,
@@ -1364,57 +1442,59 @@ class CharkleAppStore(
     }
 
     fun selectFailedAssetsInGallery(assetIds: List<String>) {
-        val canonical = assetIds.map(::normalizeAssetKey).filter { it.isNotEmpty() }.distinct()
-        if (canonical.isEmpty()) return
+        requestLeaveMoodboardThen {
+            val canonical = assetIds.map(::normalizeAssetKey).filter { it.isNotEmpty() }.distinct()
+            if (canonical.isEmpty()) return@requestLeaveMoodboardThen
 
-        val snapshot = _state.value
-        val visibleById = snapshot.assets.associateBy { normalizeAssetKey(it.id) }
-        val allVisibleInCurrentScope = snapshot.activeTab == PrimaryTab.Library &&
-            canonical.all { visibleById.containsKey(it) }
+            val snapshot = _state.value
+            val visibleById = snapshot.assets.associateBy { normalizeAssetKey(it.id) }
+            val allVisibleInCurrentScope = snapshot.activeTab == PrimaryTab.Library &&
+                canonical.all { visibleById.containsKey(it) }
 
-        if (allVisibleInCurrentScope) {
-            val matchedOriginalIds = canonical.mapNotNull { visibleById[it]?.id }.toSet()
+            if (allVisibleInCurrentScope) {
+                val matchedOriginalIds = canonical.mapNotNull { visibleById[it]?.id }.toSet()
+                _state.update {
+                    it.copy(
+                        activeMoodboardId = null,
+                        showPinterestExplore = false,
+                        isMultiSelectMode = true,
+                        selectedAssetIds = matchedOriginalIds,
+                        inspectedAssetId = matchedOriginalIds.firstOrNull() ?: it.inspectedAssetId,
+                        highlightedAssetId = matchedOriginalIds.firstOrNull(),
+                    )
+                }
+                return@requestLeaveMoodboardThen
+            }
+
+            searchDebounceJob?.cancel()
+            highlightJob?.cancel()
+            val needsReload = snapshot.scope != LibraryScope.AllItems || snapshot.criteria != FilterCriteriaDto()
             _state.update {
                 it.copy(
+                    activeTab = PrimaryTab.Library,
+                    scope = LibraryScope.AllItems,
+                    criteria = FilterCriteriaDto(),
                     activeMoodboardId = null,
                     showPinterestExplore = false,
                     isMultiSelectMode = true,
-                    selectedAssetIds = matchedOriginalIds,
-                    inspectedAssetId = matchedOriginalIds.firstOrNull() ?: it.inspectedAssetId,
-                    highlightedAssetId = matchedOriginalIds.firstOrNull(),
+                    selectedAssetIds = canonical.toSet(),
+                    inspectedAssetId = canonical.firstOrNull(),
+                    highlightedAssetId = canonical.firstOrNull(),
                 )
             }
-            return
-        }
-
-        searchDebounceJob?.cancel()
-        highlightJob?.cancel()
-        val needsReload = snapshot.scope != LibraryScope.AllItems || snapshot.criteria != FilterCriteriaDto()
-        _state.update {
-            it.copy(
-                activeTab = PrimaryTab.Library,
-                scope = LibraryScope.AllItems,
-                criteria = FilterCriteriaDto(),
-                activeMoodboardId = null,
-                showPinterestExplore = false,
-                isMultiSelectMode = true,
-                selectedAssetIds = canonical.toSet(),
-                inspectedAssetId = canonical.firstOrNull(),
-                highlightedAssetId = canonical.firstOrNull(),
-            )
-        }
-        if (needsReload) {
-            highlightJob = scope.launch {
-                reloadAssetsNow()
-                val loadedById = _state.value.assets.associateBy { normalizeAssetKey(it.id) }
-                val matchedIds = canonical.mapNotNull { loadedById[it]?.id }.ifEmpty { canonical }
-                _state.update {
-                    it.copy(
-                        isMultiSelectMode = true,
-                        selectedAssetIds = matchedIds.toSet(),
-                        inspectedAssetId = matchedIds.firstOrNull(),
-                        highlightedAssetId = matchedIds.firstOrNull(),
-                    )
+            if (needsReload) {
+                highlightJob = scope.launch {
+                    reloadAssetsNow()
+                    val loadedById = _state.value.assets.associateBy { normalizeAssetKey(it.id) }
+                    val matchedIds = canonical.mapNotNull { loadedById[it]?.id }.ifEmpty { canonical }
+                    _state.update {
+                        it.copy(
+                            isMultiSelectMode = true,
+                            selectedAssetIds = matchedIds.toSet(),
+                            inspectedAssetId = matchedIds.firstOrNull(),
+                            highlightedAssetId = matchedIds.firstOrNull(),
+                        )
+                    }
                 }
             }
         }
@@ -1465,6 +1545,7 @@ class CharkleAppStore(
         manualTitleCommit: Boolean = false,
         onAssetSaved: ((AssetDto) -> Unit)? = null
     ) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching {
                 repository.updateAssets(
@@ -1518,6 +1599,7 @@ class CharkleAppStore(
         rememberAlways: Boolean = false,
         onRenamed: ((AssetDto) -> Unit)? = null,
     ) {
+        if (!isLibraryReady()) return
         _state.update { current ->
             if (current.pendingTitleFileRename == rename) {
                 current.copy(pendingTitleFileRename = null)
@@ -1557,6 +1639,7 @@ class CharkleAppStore(
     }
 
     fun renameFolder(folderId: String, newName: String) {
+        if (!isLibraryReady()) return
         val clean = newName.trim()
         if (clean.isEmpty()) return
         scope.launch {
@@ -1570,6 +1653,7 @@ class CharkleAppStore(
     }
 
     fun updateFolderColor(folderId: String, colorHex: String?) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching { repository.updateFolderAppearance(folderId, colorHex) }
                 .onSuccess { reloadLibrary(quiet = true) }
@@ -1577,6 +1661,7 @@ class CharkleAppStore(
     }
 
     fun deleteFolder(folderId: String, trashContents: Boolean = false) {
+        if (!isLibraryReady()) return
         scope.launch {
             val affectedIds = collectFolderSubtreeIds(folderId, _state.value.folders)
             runCatching { repository.deleteFolder(folderId, trashContents) }
@@ -1603,6 +1688,7 @@ class CharkleAppStore(
         webdavPassword: String? = null,
         onComplete: (String?) -> Unit = {}
     ) {
+        if (!isLibraryReady()) return
         updateSyncConfig(
             successMessage = "已保存同步后端「${profile.name}」",
             onComplete = onComplete,
@@ -1615,6 +1701,7 @@ class CharkleAppStore(
     }
 
     fun removeSyncBackend(backendId: String) {
+        if (!isLibraryReady()) return
         updateSyncConfig(successMessage = "已移除同步后端") {
             removeSyncBackendFromConfig(it, backendId)
         }
@@ -1642,6 +1729,7 @@ class CharkleAppStore(
         uri: Uri,
         onImported: (() -> Unit)? = null
     ) {
+        if (!isLibraryReady()) return
         scope.launch {
             val bytes = withContext(Dispatchers.IO) {
                 runCatching {
@@ -1676,6 +1764,7 @@ class CharkleAppStore(
         forceAccountPicker: Boolean = false,
         onLaunchUrl: (String) -> String?
     ) {
+        if (!isLibraryReady()) return
         googleLoopbackJob?.cancel()
         googleOAuthResumeCheckJob?.cancel()
         val prevSessionId = activeGoogleLoopbackSessionId
@@ -1798,8 +1887,9 @@ class CharkleAppStore(
     }
 
     fun onAppResumed() {
+        if (!isLibraryReady()) return
         onAppResumedDuringGoogleOAuth()
-        if (!bootstrapped.get() || _state.value.isSigningInGoogle || syncInFlight.get()) {
+        if (!_state.value.isBootstrapped || _state.value.isSigningInGoogle || syncInFlight.get()) {
             return
         }
         val cooldownMs = foregroundSyncCooldownMs(_state.value.syncConfig.autoSyncIntervalSeconds)
@@ -1888,6 +1978,7 @@ class CharkleAppStore(
     }
 
     fun handleOAuthRedirectUri(uri: Uri) {
+        if (!isLibraryReady()) return
         val code = uri.getQueryParameter("code")
         val returnedState = uri.getQueryParameter("state")
         val oauthError = uri.getQueryParameter("error")
@@ -1967,6 +2058,7 @@ class CharkleAppStore(
     }
 
     fun signOutGoogle() {
+        if (!isLibraryReady()) return
         val sid = activeGoogleLoopbackSessionId
         activeGoogleLoopbackSessionId = null
         googleLoopbackCallbackReceived = false
@@ -2037,6 +2129,7 @@ class CharkleAppStore(
         onComplete: (String?) -> Unit = {},
         transform: (DriveSyncConfigDto) -> DriveSyncConfigDto
     ) {
+        if (!isLibraryReady()) return
         scope.launch {
             var saved = false
             var failure: String? = null
@@ -2137,6 +2230,7 @@ class CharkleAppStore(
     }
 
     fun addTagToAssets(assetIds: List<String>, rawTag: String) {
+        if (!isLibraryReady()) return
         val cleanTag = rawTag.trim().removePrefix("#").trim()
         if (assetIds.isEmpty() || cleanTag.isEmpty()) return
         scope.launch {
@@ -2240,10 +2334,12 @@ class CharkleAppStore(
     }
 
     fun markOpened(assetId: String) {
+        if (!isLibraryReady()) return
         scope.launch { runCatching { repository.markAssetOpened(assetId) } }
     }
 
     fun touchActiveOriginal(assetId: String) {
+        if (!isLibraryReady()) return
         scope.launch(Dispatchers.IO) { repository.touchActiveOriginal(assetId) }
     }
 
@@ -2478,6 +2574,7 @@ class CharkleAppStore(
     }
 
     fun setAssetRating(assetId: String, rating: Int) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching { repository.updateAssets(listOf(assetId), rating = rating) }
                 .onSuccess {
@@ -2489,6 +2586,7 @@ class CharkleAppStore(
     }
 
     fun toggleOfflinePin(asset: AssetDto) {
+        if (!isLibraryReady()) return
         val next = !asset.pinnedOffline
         scope.launch {
             runCatching { repository.updateAssets(listOf(asset.id), pinnedOffline = next) }
@@ -2501,6 +2599,7 @@ class CharkleAppStore(
     }
 
     fun moveAssetsToFolder(assetIds: List<String>, folderId: String?, folderName: String? = null) {
+        if (!isLibraryReady()) return
         if (assetIds.isEmpty()) return
         scope.launch {
             runCatching {
@@ -2522,6 +2621,7 @@ class CharkleAppStore(
     }
 
     fun trashAssets(assetIds: List<String>) {
+        if (!isLibraryReady()) return
         if (assetIds.isEmpty()) return
         scope.launch {
             runCatching {
@@ -2543,6 +2643,7 @@ class CharkleAppStore(
     }
 
     fun restoreAssets(assetIds: List<String>) {
+        if (!isLibraryReady()) return
         if (assetIds.isEmpty()) return
         scope.launch {
             runCatching {
@@ -2560,13 +2661,16 @@ class CharkleAppStore(
     }
 
     fun permanentlyDeleteAssets(assetIds: List<String>) {
-        if (assetIds.isEmpty()) return
+        if (!isLibraryReady()) return
+        val visible = state.value.visibleTrashIds.toSet()
+        if (assetIds.isEmpty() || !visible.containsAll(assetIds)) return
         scope.launch {
             runCatching { repository.permanentlyDeleteAssets(assetIds) }
-                .onSuccess {
+                .onSuccess { result ->
                     _state.update { it.copy(isMultiSelectMode = false, selectedAssetIds = emptySet()) }
                     reloadLibrary(quiet = true)
-                    showToast("已彻底删除 ${assetIds.size} 项素材", tone = AppToastTone.Info)
+                    val toast = formatPermanentDeleteToast(result)
+                    showToast(toast.message, tone = toast.tone)
                 }
                 .onFailure {
                     showToast("彻底删除失败：${it.message}", tone = AppToastTone.Error)
@@ -2575,6 +2679,7 @@ class CharkleAppStore(
     }
 
     fun updateAssetNotesAndTags(assetId: String, notes: String, addTags: List<String>, removeTags: List<String>) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching {
                 repository.updateAssets(
@@ -2591,6 +2696,7 @@ class CharkleAppStore(
     }
 
     fun createFolder(name: String, parentId: String? = null) {
+        if (!isLibraryReady()) return
         val clean = name.trim()
         if (clean.isEmpty()) return
         scope.launch {
@@ -2611,6 +2717,10 @@ class CharkleAppStore(
         onError: (String) -> Unit = {},
         onDone: () -> Unit = {}
     ) {
+        if (!isLibraryReady()) {
+            onError("本地素材库无法打开，暂不可存入")
+            return
+        }
         val cleaned = rawText.trim()
         if (cleaned.isEmpty()) {
             val msg = "请输入或粘贴有效的网页链接"
@@ -2673,6 +2783,11 @@ class CharkleAppStore(
         onError: (String) -> Unit = {},
         onDone: () -> Unit = {}
     ) {
+        if (!isLibraryReady()) {
+            onReleasePermissions?.invoke()
+            onError("本地素材库无法打开，暂不可存入")
+            return
+        }
         if (uris.isEmpty() && treeUris.isEmpty()) {
             onReleasePermissions?.invoke()
             onError("未选择可导入的文件")
@@ -2954,6 +3069,10 @@ class CharkleAppStore(
         onError: (String) -> Unit = {},
         onDone: () -> Unit = {}
     ) {
+        if (!isLibraryReady()) {
+            onError("本地素材库无法打开，暂不可存入")
+            return
+        }
         if (uris.isEmpty()) {
             val msg = "未选择可导入的文件"
             onError(msg)
@@ -3143,6 +3262,10 @@ class CharkleAppStore(
         onError: (String) -> Unit = {},
         onDone: () -> Unit = {}
     ) {
+        if (!isLibraryReady()) {
+            onError("本地素材库无法打开，暂不可存入")
+            return
+        }
         val cleaned = text.trim()
         if (cleaned.isEmpty()) {
             val msg = "请输入文档或笔记内容"
@@ -3310,6 +3433,7 @@ class CharkleAppStore(
         adoptTargetFolder: Boolean = true,
         onDone: (List<AssetDto>) -> Unit = {}
     ) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching {
                 repository.manageVersionStack(
@@ -3341,6 +3465,7 @@ class CharkleAppStore(
         changeNote: String? = null,
         onDone: (List<AssetDto>) -> Unit = {}
     ) {
+        if (!isLibraryReady()) return
         if (assetIds.size < 2) {
             showToast("请至少选择 2 个素材合并为历史版本")
             return
@@ -3368,6 +3493,7 @@ class CharkleAppStore(
     }
 
     fun setPrimaryVersion(assetId: String, onDone: (List<AssetDto>) -> Unit = {}) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching {
                 repository.manageVersionStack(VersionStackMutationDto.setPrimary(assetId))
@@ -3385,6 +3511,7 @@ class CharkleAppStore(
     }
 
     fun unstackVersion(assetId: String, onDone: (List<AssetDto>) -> Unit = {}) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching {
                 repository.manageVersionStack(VersionStackMutationDto.unstack(assetId))
@@ -3406,6 +3533,7 @@ class CharkleAppStore(
         changeNote: String? = null,
         onDone: (List<AssetDto>) -> Unit = {}
     ) {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching {
                 repository.manageVersionStack(
@@ -3435,6 +3563,7 @@ class CharkleAppStore(
         pinAsPrimary: Boolean = true,
         onDone: (AssetDto?) -> Unit = {}
     ) {
+        if (!isLibraryReady()) return
         if (uris.isEmpty()) return
         scope.launch {
             beginIngest(
@@ -3609,6 +3738,7 @@ class CharkleAppStore(
     }
 
     fun syncQuietlyIfReady(respectAutoSyncEnabled: Boolean = true) {
+        if (!isLibraryReady()) return
         if (!syncInFlight.compareAndSet(false, true)) return
         scope.launch {
             try {
@@ -3635,6 +3765,7 @@ class CharkleAppStore(
     }
 
     fun syncNow() {
+        if (!isLibraryReady()) return
         if (!syncInFlight.compareAndSet(false, true)) return
         scope.launch {
             _state.update { it.copy(isSyncing = true) }
@@ -3677,6 +3808,7 @@ class CharkleAppStore(
         clientSecret: String?,
         onSaved: (() -> Unit)? = null
     ) {
+        if (!isLibraryReady()) return
         scope.launch {
             val cleanId = clientId.trim()
             val cleanSecret = clientSecret?.trim()?.takeIf { it.isNotEmpty() }
@@ -3695,6 +3827,7 @@ class CharkleAppStore(
     }
 
     fun setCacheBudgetGb(gb: Double) {
+        if (!isLibraryReady()) return
         scope.launch {
             val bytes = (gb * 1024.0 * 1024.0 * 1024.0).toLong()
             runCatching { repository.setCacheBudgetBytes(bytes) }
@@ -3712,6 +3845,7 @@ class CharkleAppStore(
     }
 
     fun evictCacheNow() {
+        if (!isLibraryReady()) return
         scope.launch {
             runCatching { repository.evictCacheNow() }
                 .onSuccess { stats ->
@@ -3770,6 +3904,7 @@ class CharkleAppStore(
             if (!quiet) _state.update { it.copy(isLoading = true) }
             try {
                 val start = _state.value
+                val count = readLibraryQuery { repository.libraryAssetCount() }
                 val snapshot = coroutineScope {
                     val folders = async { if (refreshStructure) readLibraryQuery { repository.fetchFolders() } else null }
                     val smartFolders = async { if (refreshStructure) readLibraryQuery { repository.fetchSmartFolders() } else null }
@@ -3800,6 +3935,7 @@ class CharkleAppStore(
                         current.scope == start.scope && current.criteria == start.criteria
                     val nextInbox = foldedInbox?.takeIf { inboxGen == inboxGeneration.get() }
                     current.copy(
+                        libraryAssetCount = count,
                         folders = snapshot.folders ?: current.folders,
                         smartFolders = snapshot.smartFolders ?: current.smartFolders,
                         boards = snapshot.boards?.takeIf { boardsGen == boardsGeneration.get() } ?: current.boards,

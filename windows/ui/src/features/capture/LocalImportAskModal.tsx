@@ -4,7 +4,7 @@ import { useCoordinatorStore } from '../../stores';
 
 /**
  * Fluent 2 confirmation dialog shown on Main Window local-file imports when
- * `localImportMode === 'ask'` and at least one source file is eligible to move.
+ * `localImportMode === 'ask'` and at least one source file is eligible to move or link.
  * Exact canonical copy from `docs/ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.3.
  */
 export const LocalImportAskModal: React.FC = () => {
@@ -26,7 +26,7 @@ export const LocalImportAskModal: React.FC = () => {
     <ModalShell
       open={Boolean(prompt)}
       onClose={handleCancel}
-      title={prompt ? `要复制还是移动这 ${prompt.count} 项？` : ''}
+      title={prompt ? `要如何导入这 ${prompt.count} 项本地素材？` : ''}
       width="sm"
       zIndexBase={130}
       footer={
@@ -41,17 +41,25 @@ export const LocalImportAskModal: React.FC = () => {
             复制
           </Button>
           <Button
-            variant="accent"
+            variant="standard"
+            disabled={!prompt?.movableCount}
             onClick={() => resolvePrompt({ action: 'move', remember })}
           >
             移动
+          </Button>
+          <Button
+            variant="accent"
+            disabled={!prompt?.linkableCount}
+            onClick={() => resolvePrompt({ action: 'link', remember })}
+          >
+            连接
           </Button>
         </>
       }
     >
       <div className="flex flex-col gap-3">
         <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed charkle-prose">
-          移动会在导入成功并核对一致后，把原文件移到废纸篓。
+          移动会在导入并核对一致后把原文件移到回收站；连接会将原文件保留在原目录，仅在云同步时上传原件。
         </p>
         <label className="inline-flex items-center gap-2 text-[13px] text-[var(--text-primary)] select-none cursor-pointer w-fit">
           <input

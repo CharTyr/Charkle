@@ -213,7 +213,7 @@ export const SidebarView: React.FC = () => {
   const tagCounts = useLibraryStore((s) => s.tagCounts);
   const inboxCount = useLibraryStore((s) => s.inboxCount);
   const cutAssetIds = useLibraryStore((s) => s.cutAssetIds);
-  const ingestFiles = useLibraryStore((s) => s.ingestFiles);
+  const importLocalFilesWithMode = useLibraryStore((s) => s.importLocalFilesWithMode);
   const recentlyTouchedTags = useLibraryStore((s) => s.recentlyTouchedTags);
   const tagUsageFrequency = useLibraryStore((s) => s.tagUsageFrequency);
   const recordTouchedTags = useLibraryStore((s) => s.recordTouchedTags);
@@ -228,7 +228,6 @@ export const SidebarView: React.FC = () => {
   const deleteSmartFolder = useLibraryStore((s) => s.deleteSmartFolder);
 
   const boards = useMoodboardStore((s) => s.boards);
-  const openBoard = useMoodboardStore((s) => s.openBoard);
   const setBoardPinnedOffline = useMoodboardStore((s) => s.setBoardPinnedOffline);
   const deleteBoard = useMoodboardStore((s) => s.deleteBoard);
 
@@ -594,7 +593,6 @@ export const SidebarView: React.FC = () => {
   const selectBoard = (boardId: string) => {
     setActiveMoodboardId(boardId);
     setDestination({ type: 'moodboard', id: boardId });
-    void openBoard(boardId);
   };
 
   const selectTag = (tagName: string) => {
@@ -1795,7 +1793,7 @@ export const SidebarView: React.FC = () => {
                         .pickFilesDialog()
                         .then((paths) => {
                           if (paths.length > 0) {
-                            void ingestFiles(paths, targetFolderId, destination);
+                            void importLocalFilesWithMode(paths, { targetFolderId, destination });
                           }
                         })
                         .catch((err) => {

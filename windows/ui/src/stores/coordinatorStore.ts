@@ -1,3 +1,4 @@
+import { interceptBoardLeave } from './boardNavigation';
 import { create } from 'zustand';
 import { getTransport } from '../api/transport';
 import {
@@ -85,11 +86,13 @@ export interface ToastItem {
 }
 
 export interface LocalImportPromptChoice {
-  action: 'copy' | 'move' | 'cancel';
+  action: 'copy' | 'move' | 'link' | 'cancel';
   remember: boolean;
 }
 
 export interface LocalImportPromptState {
+  movableCount: number;
+  linkableCount: number;
   count: number;
   resolve: (choice: LocalImportPromptChoice) => void;
 }
@@ -560,7 +563,7 @@ export interface CoordinatorState {
   setLocalImportMode: (mode: LocalImportMode) => Promise<void>;
   setRenameFileWithTitle: (mode: RenameFileWithTitleMode) => Promise<void>;
   applyAppPreferencesFromEvent: (prefs: AppPreferences) => void;
-  promptLocalImportMode: (count: number) => Promise<LocalImportPromptChoice>;
+  promptLocalImportMode: (count: number, movableCount: number, linkableCount: number) => Promise<LocalImportPromptChoice>;
   resolveLocalImportPrompt: (choice: LocalImportPromptChoice) => void;
   pushToast: (toast: Omit<ToastItem, 'id'>) => string;
   dismissToast: (id: string) => void;
@@ -1276,6 +1279,9 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   },
 
   setDestination(dest, opts) {
+    const from = get().destination;
+    if (from.type === 'moodboard' && (dest.type !== 'moodboard' || dest.id !== from.id) &&
+      interceptBoardLeave(() => get().setDestination(dest, opts))) return;
     let nextRecentToPersist: string[] | null = null;
     set((s) => {
       const sameDest =
@@ -1776,7 +1782,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     });
   },
 
-  promptLocalImportMode(count) {
+  promptLocalImportMode(count, movableCount, linkableCount) {
     const existing = get().localImportPrompt;
     if (existing) {
       existing.resolve({ action: 'cancel', remember: false });
@@ -1785,6 +1791,8 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       set({
         localImportPrompt: {
           count,
+          movableCount,
+          linkableCount,
           resolve,
         },
       });

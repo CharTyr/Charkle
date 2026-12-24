@@ -1,16 +1,10 @@
 package com.charkle.android.core
 
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
@@ -29,15 +23,16 @@ import uniffi.charkle_android_ffi.GoogleLoopbackAuthStartDto
 import uniffi.charkle_android_ffi.GoogleOAuthClientSummaryDto
 import uniffi.charkle_android_ffi.GooglePkceStartDto
 
+data class PermanentDeleteOutcome(val deletedCount: Int, val skippedNonTrashedCount: Int, val notFoundCount: Int) {
+    val skippedCount get() = skippedNonTrashedCount + notFoundCount
+}
+
 @OptIn(ExperimentalSerializationApi::class)
 class CharkleRepository(
-    private val engineDeferred: Deferred<AndroidEngineHandle>,
-    scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    libraryPath: String,
+    openEngine: suspend () -> AndroidEngineHandle
 ) {
-    constructor(engine: AndroidEngineHandle) : this(
-        engineDeferred = CompletableDeferred(engine),
-        scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    )
+    constructor(engine: AndroidEngineHandle) : this("", { engine })
 
     internal val json = Json {
         ignoreUnknownKeys = true
@@ -50,32 +45,24 @@ class CharkleRepository(
     private val _events = MutableSharedFlow<String>(extraBufferCapacity = 64)
     val events: SharedFlow<String> = _events.asSharedFlow()
 
-    init {
-        scope.launch(Dispatchers.IO) {
-            runCatching { engineDeferred.await() }.onSuccess { engine ->
-                engine.subscribeEvents(object : AndroidEngineEventListener {
-                    override fun onEvent(eventJson: String) {
-                        _events.tryEmit(eventJson)
-                    }
-                })
-            }
+    private val session = LibraryEngineSession(libraryPath) {
+        val engine = openEngine()
+        try {
+            engine.subscribeEvents(object : AndroidEngineEventListener {
+                override fun onEvent(eventJson: String) {
+                    _events.tryEmit(eventJson)
+                }
+            })
+            engine
+        } catch (error: Throwable) {
+            engine.close()
+            throw error
         }
     }
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    private fun completedEngineOrNull(): AndroidEngineHandle? {
-        return if (engineDeferred.isCompleted && !engineDeferred.isCancelled) {
-            runCatching { engineDeferred.getCompleted() }.getOrNull()
-        } else {
-            null
-        }
-    }
-
-    private suspend fun awaitEngine(): AndroidEngineHandle = engineDeferred.await()
-
-    suspend fun awaitReady() {
-        awaitEngine()
-    }
+    val openState get() = session.openState
+    suspend fun ensureOpen(forceRetry: Boolean = false) = session.ensureOpen(forceRetry)
+    private fun completedEngineOrNull() = session.readyEngine
+    private fun awaitEngine() = session.requireOpenOrThrow()
 
     fun engineVersion(): String = completedEngineOrNull()?.engineVersion() ?: "0.1.0"
 
@@ -95,8 +82,8 @@ class CharkleRepository(
         return runCatching { json.decodeFromJsonElement<List<String>>(payload) }.getOrNull()
     }
 
-    suspend fun seedSampleLibraryIfEmpty(): Boolean = withContext(Dispatchers.IO) {
-        awaitEngine().seedSampleLibraryIfEmpty()
+    suspend fun libraryAssetCount(): Long = withContext(Dispatchers.IO) {
+        awaitEngine().libraryAssetCount().toLong()
     }
 
     suspend fun fetchAssets(criteria: FilterCriteriaDto): List<AssetDto> = withContext(Dispatchers.IO) {
@@ -361,7 +348,8 @@ class CharkleRepository(
     }
 
     suspend fun permanentlyDeleteAssets(assetIds: List<String>) = withContext(Dispatchers.IO) {
-        awaitEngine().permanentlyDeleteAssets(assetIds)
+        val result = awaitEngine().permanentlyDeleteAssets(assetIds)
+        PermanentDeleteOutcome(result.deletedCount.toInt(), result.skippedNonTrashedCount.toInt(), result.notFoundCount.toInt())
     }
 
     suspend fun ingestLocalFiles(

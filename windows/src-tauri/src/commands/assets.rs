@@ -62,16 +62,24 @@ fn asset_query_join_error(err: tokio::task::JoinError) -> IpcError {
 pub async fn ingest_files(
     state: State<'_, AppState>,
     paths: Vec<String>,
+    import_mode: Option<charkle_core::models::core::LocalImportMode>,
     target_folder_id: Option<String>,
     target_board_id: Option<String>,
 ) -> IpcResult<Vec<AssetRecord>> {
     let folder = parse_optional_uuid(target_folder_id)?;
     let board = parse_optional_uuid(target_board_id)?;
     let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let report = state
-        .engine
-        .ingest_local_paths(path_bufs, folder, board)
-        .await?;
+    let report = if import_mode == Some(charkle_core::models::core::LocalImportMode::Link) {
+        state
+            .engine
+            .ingest_linked_local_paths(path_bufs, folder, board)
+            .await?
+    } else {
+        state
+            .engine
+            .ingest_local_paths(path_bufs, folder, board)
+            .await?
+    };
     super::settings::spawn_auto_analyze_if_enabled(&state, &report.assets);
     Ok(report.assets)
 }
@@ -190,7 +198,10 @@ pub fn update_assets(
 }
 
 #[tauri::command]
-pub fn permanently_delete_assets(state: State<'_, AppState>, ids: Vec<String>) -> IpcResult<()> {
+pub fn permanently_delete_assets(
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> IpcResult<charkle_core::models::core::PermanentDeleteResult> {
     let uuids: Vec<_> = ids
         .iter()
         .map(|s| parse_uuid(s))
@@ -597,6 +608,19 @@ pub async fn open_assets_with_default_app(
                 match open_res {
                     Ok(()) => {
                         opened += 1;
+                        if state
+                            .engine
+                            .fetch_asset(uuid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|a| a.linked_original_path.is_some())
+                        {
+                            state
+                                .opened_links
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .insert(uuid);
+                        }
                         let _ = state.engine.mark_asset_opened(uuid);
                     }
                     Err(err) => {
@@ -621,4 +645,45 @@ pub async fn open_assets_with_default_app(
         failed,
         error: first_error,
     })
+}
+
+/// A downloaded fallback does not imply that the external source is connected.
+#[tauri::command]
+pub async fn linked_original_available(state: State<'_, AppState>, id: String) -> IpcResult<bool> {
+    let id = parse_uuid(&id)?;
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(asset) = engine.fetch_asset(id)? else {
+            return Ok(false);
+        };
+        Ok(engine
+            .media()
+            .linked_original(&asset)
+            .is_some_and(|path| std::fs::File::open(path).is_ok()))
+    })
+    .await
+    .map_err(asset_query_join_error)?
+}
+
+/// Include links opened in other applications even after the selection has changed.
+#[tauri::command]
+pub async fn refresh_linked_originals(
+    state: State<'_, AppState>,
+    selected: Vec<String>,
+) -> IpcResult<()> {
+    let mut ids = state
+        .opened_links
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    ids.extend(selected.iter().filter_map(|id| parse_uuid(id).ok()));
+    for id in ids {
+        let Ok(Some(asset)) = state.engine.fetch_asset(id) else {
+            continue;
+        };
+        if asset.linked_original_path.is_some() && !asset.is_trashed {
+            let _ = state.engine.refresh_original_after_external_edit(id).await;
+        }
+    }
+    Ok(())
 }

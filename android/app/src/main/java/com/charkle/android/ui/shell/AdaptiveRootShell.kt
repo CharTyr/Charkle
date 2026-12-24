@@ -137,6 +137,7 @@ import com.charkle.android.ui.detail.AssetInspectorPanel
 import com.charkle.android.ui.detail.player.FullscreenVideoHostController
 import com.charkle.android.ui.detail.player.FullscreenVideoHostOverlay
 import com.charkle.android.ui.detail.player.LocalFullscreenVideoHost
+import com.charkle.android.core.LibraryOpenState
 import com.charkle.android.ui.gallery.MasonryGalleryScreen
 import com.charkle.android.ui.inbox.InboxTriageScreen
 import com.charkle.android.ui.moodboard.MoodboardStudioScreen
@@ -235,19 +236,28 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
     val state by store.state.collectAsState()
 
     LaunchedEffect(Unit) {
-        store.bootstrap()
+        store.bootstrap(forceRetry = state.libraryOpenState is LibraryOpenState.Failed)
+    }
+
+    if (state.libraryOpenState != LibraryOpenState.Ready || !state.isBootstrapped) {
+        val activity = LocalContext.current.findHostActivity()
+        CharkleM3Theme(state.appearanceMode, state.followSystemAccentOnControls, state.useWallpaperWorkspaceTint) {
+            LibraryRecoveryScreen(state.libraryOpenState, store::retryBootstrap, { activity?.finishAffinity() })
+        }
+        return
     }
 
     var showSearchOverlay by remember { mutableStateOf(false) }
     var showViewAndFilterSheet by remember { mutableStateOf(false) }
     var showQuickJumpDialog by remember { mutableStateOf(false) }
+    var pasteOnOpen by remember { mutableStateOf(false) }
     var showCaptureSheet by remember { mutableStateOf(false) }
     var showSettingsScreen by remember { mutableStateOf(false) }
     var settingsInitialTab by remember { mutableStateOf("general") }
     var showSyncStatusSheet by remember { mutableStateOf(false) }
     var showBatchMoveSheet by remember { mutableStateOf(false) }
     var showBatchTagDialog by remember { mutableStateOf(false) }
-    var showBatchPermanentDeleteConfirm by remember { mutableStateOf(false) }
+    var showBatchPermanentDeleteConfirm by remember(state.scope, state.loadedAssets, state.isLoading, state.selectedAssetIds) { mutableStateOf(false) }
     var activeDetailContext by remember { mutableStateOf<DetailContext?>(null) }
     var customHydratedMap by remember { mutableStateOf<Map<String, AssetDto>>(emptyMap()) }
     var sharedInspectorTab by remember { mutableIntStateOf(0) }
@@ -330,11 +340,14 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
         }
     }
 
-    val closeFullScreenWorkspaces: () -> Unit = {
-        if (state.activeMoodboardId != null) store.closeMoodboard()
-        if (state.showPinterestExplore) store.closePinterestExplore()
-        showSettingsScreen = false
-        showSearchOverlay = false
+    fun leaveWorkspaces(then: () -> Unit) {
+        store.requestLeaveMoodboardThen {
+            if (state.activeMoodboardId != null) store.closeMoodboard()
+            if (state.showPinterestExplore) store.closePinterestExplore()
+            showSettingsScreen = false
+            showSearchOverlay = false
+            then()
+        }
     }
 
     CharkleM3Theme(
@@ -377,6 +390,13 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                     store = store,
                     onOpenAdvancedSearch = { showViewAndFilterSheet = true },
                     onOpenCapture = { showCaptureSheet = true },
+                    onPasteLink = { pasteOnOpen = true; showCaptureSheet = true },
+                    onOpenSync = {
+                        if (enabledBackendCount > 0) showSyncStatusSheet = true else {
+                            settingsInitialTab = "sync"
+                            showSettingsScreen = true
+                        }
+                    },
                     onOpenAsset = { asset ->
                         val inLibrary = state.assets.any { it.id.equals(asset.id, ignoreCase = true) }
                         activeDetailContext = if (inLibrary) {
@@ -809,16 +829,13 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                         store = store,
                         isFullScreenSearch = true,
                         onJumpToFolder = { fid ->
-                            closeFullScreenWorkspaces()
-                            store.selectScope(LibraryScope.Folder(fid))
+                            leaveWorkspaces { store.selectScope(LibraryScope.Folder(fid)) }
                         },
                         onJumpToTag = { tag ->
-                            closeFullScreenWorkspaces()
-                            store.selectScope(LibraryScope.Tag(tag))
+                            leaveWorkspaces { store.selectScope(LibraryScope.Tag(tag)) }
                         },
                         onOpenBoard = { boardId ->
-                            closeFullScreenWorkspaces()
-                            store.openMoodboard(boardId)
+                            leaveWorkspaces { store.openMoodboard(boardId) }
                         },
                         onOpenAsset = { asset ->
                             showSearchOverlay = false
@@ -910,9 +927,10 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                         store = store,
                         onDismiss = { activeDetailContext = null },
                         onFilterByColor = { hex ->
-                            closeFullScreenWorkspaces()
-                            store.selectTab(PrimaryTab.Library)
-                            store.setColorFilter(hex)
+                            leaveWorkspaces {
+                                store.selectTab(PrimaryTab.Library)
+                                store.setColorFilter(hex)
+                            }
                         },
                         inspectorTab = sharedInspectorTab,
                         onSelectInspectorTab = { sharedInspectorTab = it },
@@ -1002,8 +1020,7 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                     onDismissBatch = { store.dismissOriginalDownloadBatch(it) },
                     onRetryFailed = { store.retryFailedOriginalDownloadBatch(it) },
                     onSelectFailedInGallery = { failedIds ->
-                        closeFullScreenWorkspaces()
-                        store.selectFailedAssetsInGallery(failedIds)
+                        leaveWorkspaces { store.selectFailedAssetsInGallery(failedIds) }
                     },
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1073,12 +1090,10 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                     state = state,
                     store = store,
                     onJumpToFolder = { fid ->
-                        closeFullScreenWorkspaces()
-                        store.selectScope(LibraryScope.Folder(fid))
+                        leaveWorkspaces { store.selectScope(LibraryScope.Folder(fid)) }
                     },
                     onJumpToTag = { tag ->
-                        closeFullScreenWorkspaces()
-                        store.selectScope(LibraryScope.Tag(tag))
+                        leaveWorkspaces { store.selectScope(LibraryScope.Tag(tag)) }
                     },
                     onOpenAsset = openAssetFromSearchOrExternal,
                     onOpenBoard = { boardId -> store.openMoodboard(boardId) },
@@ -1139,6 +1154,8 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                     dragHandle = { FluentSheetDragHandle() }
                 ) {
                     CaptureSheetContent(
+                        pasteOnOpen = pasteOnOpen,
+                        onPasteConsumed = { pasteOnOpen = false },
                         state = state,
                         store = store,
                         onDone = { showCaptureSheet = false }
@@ -1361,8 +1378,8 @@ fun AdaptiveRootShell(store: CharkleAppStore) {
                 }
             }
 
-            if (showBatchPermanentDeleteConfirm) {
-                val targetIds = state.selectedAssetIds.toList()
+            if (showBatchPermanentDeleteConfirm && state.visibleTrashIds.isNotEmpty()) {
+                val targetIds = state.visibleTrashIds.filter { it in state.selectedAssetIds }
                 FluentDialogShell(
                     title = "彻底删除所选素材",
                     subtitle = "确定从素材库和云同步记录中永久删除已选的 ${targetIds.size} 项素材吗？此操作无法撤销。",

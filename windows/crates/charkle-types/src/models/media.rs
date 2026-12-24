@@ -15,6 +15,7 @@ use crate::wire::swift_codec::{base64_data_opt, cocoa_date_opt, upper_uuid, uppe
 #[derive(Debug, Clone, PartialEq)]
 pub enum CaptureInput {
     FilePath(PathBuf),
+    LinkedFilePath(PathBuf),
     ImageData {
         data: Vec<u8>,
         suggested_name: String,

@@ -35,3 +35,5 @@ if (typeof globalThis.PointerEvent === 'undefined' && typeof MouseEvent !== 'und
   (globalThis as unknown as { PointerEvent: typeof MouseEvent }).PointerEvent =
     PolyfillPointerEvent;
 }
+
+import './__tests__/mockLibrary';

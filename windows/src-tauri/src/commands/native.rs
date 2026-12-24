@@ -133,16 +133,9 @@ pub async fn start_outbound_drag(
 
     // Start background prefetch immediately for any cloud-only items BEFORE entering DoDragDrop.
     let drag_bridge: Option<Arc<OutboundDragBridge>> = if !cloud_files.is_empty() {
-        let request =
-            state
-                .original_downloads
-                .start(cloud_files, OriginalDownloadSource::Drag, true);
-        let app_for_summary = app.clone();
         Some(OutboundDragBridge::new(
-            request,
-            Arc::new(move |summary| {
-                let _ = app_for_summary.emit("original-download:summary", summary);
-            }),
+            Arc::clone(&state.original_downloads),
+            cloud_files,
         ))
     } else {
         None
@@ -231,20 +224,25 @@ pub async fn start_outbound_drag(
         );
         let _ = tx.send(res);
     });
-    if let Err(e) = dispatch {
-        return Err(native_err(format!("拖出文件启动失败：{e}")));
-    }
-
-    let outcome = rx
-        .await
-        .map_err(|_| native_err("拖出会话意外中断"))
-        .and_then(|r| r.map_err(native_err))?;
+    let outcome = if let Err(e) = dispatch {
+        Err(native_err(format!("拖出文件启动失败：{e}")))
+    } else {
+        rx.await
+            .map_err(|_| native_err("拖出会话意外中断"))
+            .and_then(|r| r.map_err(native_err))
+    };
 
     let dropped_in_app = state
         .outbound_drag_dropped_in_app
         .swap(false, Ordering::SeqCst);
     if let Some(ref bridge) = drag_bridge {
-        bridge.drag_ended(dropped_in_app);
+        bridge.drag_ended(
+            dropped_in_app || outcome.is_err(),
+            matches!(
+                outcome,
+                Ok(DragOutOutcome::Copied | DragOutOutcome::Moved | DragOutOutcome::Linked)
+            ),
+        );
     }
 
     // Hold the cache lease for 60 seconds after DoDragDrop ends so Explorer / external apps
@@ -254,7 +252,7 @@ pub async fn start_outbound_drag(
         drop(drag_lease);
     });
 
-    Ok(outcome)
+    outcome
 }
 
 #[tauri::command]
@@ -702,24 +700,28 @@ pub fn take_main_drop_modifier_override(
     }))
 }
 
-/// Filters candidate local import paths to only regular files that reside outside Charkle's
-/// protected roots (library data dir and active mounted sync directories).
+#[derive(serde::Serialize)]
+pub struct LocalImportSources {
+    movable: Vec<PathBuf>,
+    linkable: Vec<PathBuf>,
+}
+
 #[tauri::command]
-pub async fn filter_movable_import_sources(
+pub async fn inspect_local_import_sources(
     state: State<'_, AppState>,
     paths: Vec<String>,
-) -> IpcResult<Vec<String>> {
-    let protected = state.engine.local_import_protected_roots();
-    let path_bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
-    let movable = tokio::task::spawn_blocking(move || {
-        LocalImportTransfer::movable_sources(&path_bufs, &protected)
+) -> IpcResult<LocalImportSources> {
+    let engine = Arc::clone(&state.engine);
+    tokio::task::spawn_blocking(move || {
+        let protected = engine.local_import_protected_roots();
+        let paths: Vec<_> = paths.into_iter().map(PathBuf::from).collect();
+        LocalImportSources {
+            movable: LocalImportTransfer::movable_sources(&paths, &protected),
+            linkable: LocalImportTransfer::linkable_sources(&paths, &protected),
+        }
     })
     .await
-    .map_err(|e| native_err(format!("检查可移动原文件失败：{e}")))?;
-    Ok(movable
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect())
+    .map_err(|e| native_err(format!("检查本地导入文件失败：{e}")))
 }
 
 /// Verifies each source file's SHA-256 against `imported_hashes` and moves only verified files

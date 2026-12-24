@@ -10,6 +10,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.await
 import com.charkle.android.CharkleApplication
+import com.charkle.android.core.LibraryNotOpenException
 import com.charkle.android.core.DriveSyncConfigDto
 import com.charkle.android.core.enabledBackends
 import com.charkle.android.core.hasOnlyUnauthenticatedGoogleBackends
@@ -22,7 +23,7 @@ internal fun hasActiveSyncTarget(config: DriveSyncConfigDto): Boolean =
     config.enabledBackends().isNotEmpty()
 
 internal fun shouldRetrySyncError(error: Throwable, runAttemptCount: Int): Boolean {
-    if (runAttemptCount >= 3) return false
+    if (error is LibraryNotOpenException || runAttemptCount >= 3) return false
     val msg = error.message.orEmpty().lowercase()
     val isPermanent = msg.contains("not configured") ||
         msg.contains("未配置") ||
@@ -46,6 +47,7 @@ class CharkleSyncWorker(
     override suspend fun doWork(): Result {
         val app = applicationContext as? CharkleApplication ?: return Result.success()
         return try {
+            if (app.repository.ensureOpen().isFailure) return Result.failure()
             val config = app.repository.syncConfig()
             if (config.autoSyncIntervalSeconds <= 0 || !hasActiveSyncTarget(config)) return Result.success()
             val status = app.repository.syncStatus()

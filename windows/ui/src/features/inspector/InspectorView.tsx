@@ -830,7 +830,6 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   const boards = useMoodboardStore((s) => s.boards);
   const createBoard = useMoodboardStore((s) => s.createBoard);
   const addAssetsToBoard = useMoodboardStore((s) => s.addAssetsToBoard);
-  const openBoard = useMoodboardStore((s) => s.openBoard);
 
   const isDark = useResolvedIsDark();
 
@@ -845,6 +844,24 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
   }, [pinnedAsset, assets, allAssets, selectedAssetIds]);
 
   const asset: AssetRecord | null = selectedAssets.length === 1 ? selectedAssets[0] : null;
+  const linkedId = asset?.linkedOriginalPath ? asset.id : undefined;
+  const [linkStatus, setLinkStatus] = useState<{ id: string; available: boolean }>();
+  useEffect(() => {
+    if (!linkedId) return;
+    let generation = 0;
+    const refresh = () => {
+      const request = ++generation;
+      void getTransport().linkedOriginalAvailable(linkedId).then((available) => {
+        if (request === generation) setLinkStatus({ id: linkedId, available });
+      }).catch(() => {});
+    };
+    refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      generation++;
+      window.removeEventListener('focus', refresh);
+    };
+  }, [linkedId, asset?.linkedOriginalPath]);
 
   // Frame-0 zero-flicker draft binding
   const [boundAssetId, setBoundAssetId] = useState<string | null>(asset?.id ?? null);
@@ -1759,7 +1776,7 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
     }
     if (trimmed !== targetAsset.title) {
       void updateAssets({ assetIDs: [targetAsset.id], title: trimmed }, destination);
-      if (targetAsset.mediaKind !== 'webBookmark') {
+      if (!targetAsset.linkedOriginalPath && targetAsset.mediaKind !== 'webBookmark') {
         const proposedFileName = computeOriginalFileNameForTitle(targetAsset.fileName, trimmed);
         if (proposedFileName && proposedFileName !== targetAsset.fileName) {
           const pref = useCoordinatorStore.getState().renameFileWithTitle;
@@ -3218,6 +3235,15 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                 (isZeroDownloadVideoBookmark(targetAsset.richMetadata?.socialPost) ||
                   Boolean(targetAsset.richMetadata?.webPage?.hasVideo) ||
                   isStreamableVideoUrl(targetAsset.sourceURL));
+              if (targetAsset.linkedOriginalPath) {
+                const available = linkStatus?.id === targetAsset.id
+                  ? linkStatus.available
+                  : targetAsset.isLocalOriginalCached;
+                const status = available
+                  ? '已连接'
+                  : targetAsset.driveFileID ? '云端（原路径未就绪）' : '原文件未找到';
+                return <SpecRow label="本地存储" value={status} />;
+              }
               const storageLabel = isOnlineOnlyVideoBookmark
                 ? '仅在线书签'
                 : targetAsset.pinnedOffline
@@ -4881,7 +4907,6 @@ export const InspectorView: React.FC<InspectorViewProps> = ({
                   const board = await createBoard(`灵感合集 (${ids.length})`, '', 'autoEditorial');
                   await addAssetsToBoard(board.id, ids);
                   setDestination({ type: 'moodboard', id: board.id });
-                  await openBoard(board.id);
                 } catch (err) {
                   pushToast({
                     message: `生成情绪板失败：${err instanceof Error ? err.message : String(err)}`,

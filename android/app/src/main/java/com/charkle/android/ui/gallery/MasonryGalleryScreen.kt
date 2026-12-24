@@ -169,6 +169,8 @@ fun MasonryGalleryScreen(
     store: CharkleAppStore,
     onOpenAdvancedSearch: () -> Unit,
     onOpenCapture: () -> Unit,
+    onPasteLink: () -> Unit,
+    onOpenSync: () -> Unit,
     onOpenAsset: (AssetDto) -> Unit,
     onOpenVersionCompare: ((asset: AssetDto, baseId: String, targetId: String) -> Unit)? = null,
     onBottomBarVisibilityChange: (Boolean) -> Unit = {},
@@ -193,7 +195,7 @@ fun MasonryGalleryScreen(
 
     var showCreateSubfolderDialog by remember { mutableStateOf(false) }
     var subfolderDraft by remember { mutableStateOf("") }
-    var showEmptyTrashConfirm by remember { mutableStateOf(false) }
+    var showEmptyTrashConfirm by remember(state.scope, state.loadedAssets, state.isLoading, state.selectedAssetIds) { mutableStateOf(false) }
     var versionTimelineAsset by remember { mutableStateOf<AssetDto?>(null) }
 
     val visualFilterCount = remember(state.criteria) { countActiveVisualFilters(state.criteria) }
@@ -284,6 +286,7 @@ fun MasonryGalleryScreen(
 
     val onCardLongClick = remember(store, haptics) {
         { asset: AssetDto ->
+            store.markLongPressSeen()
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
             val ids = latestSelectedIds
             if (latestIsMultiSelect && asset.id in ids && ids.size == 1) {
@@ -448,6 +451,8 @@ fun MasonryGalleryScreen(
             else -> 104.dp
         }
 
+        val showQuickstart = !state.isLoading && state.assets.isEmpty() && !hasAnyFilter &&
+            state.scope == LibraryScope.AllItems && state.loadedAssetsScope == state.scope && state.libraryAssetCount == 0L
         PullToRefreshBox(
             isRefreshing = state.isSyncing,
             onRefresh = { store.syncNow() },
@@ -459,6 +464,7 @@ fun MasonryGalleryScreen(
                         FluentSpinner(size = 32.dp)
                     }
                 }
+                showQuickstart -> Unit
                 state.assets.isEmpty() -> {
                     val isSmartFolder = state.scope is LibraryScope.SmartFolder
                     val kind = when {
@@ -731,6 +737,8 @@ fun MasonryGalleryScreen(
                     }
                 }
             }
+            LibraryQuickstart(state, store, showQuickstart, if (isExpandedWidth) 24.dp else 104.dp,
+                onPasteLink, onOpenSync, modifier = Modifier.align(Alignment.BottomCenter))
         }
     }
 
@@ -772,8 +780,8 @@ fun MasonryGalleryScreen(
         }
     }
 
-    if (showEmptyTrashConfirm) {
-        val trashIds = state.assets.map { it.id }
+    if (showEmptyTrashConfirm && state.visibleTrashIds.isNotEmpty()) {
+        val trashIds = state.visibleTrashIds
         FluentDialogShell(
             title = "清空回收站（共 ${trashIds.size} 项）？",
             subtitle = "彻底删除后将无法恢复。",

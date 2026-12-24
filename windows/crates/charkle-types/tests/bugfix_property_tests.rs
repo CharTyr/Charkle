@@ -64,8 +64,7 @@ impl SplitMix64 {
     }
 
     fn ascii_string(&mut self, min_len: usize, max_len: usize) -> String {
-        const ALPHABET: &[u8] =
-            b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+        const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
         let len = self.range_usize(min_len, max_len);
         let mut s = String::with_capacity(len);
         for _ in 0..len {
@@ -76,9 +75,41 @@ impl SplitMix64 {
 
     fn unicode_string(&mut self, min_len: usize, max_len: usize) -> String {
         const POOL: &[&str] = &[
-            "a", "Z", "0", " ", "-", "_", ".", "/", "\\", ":", "<", ">", "\"", "|", "?", "*",
-            "设", "计", "素", "材", "库", "测", "试", "Ａ", "Ｂ", "９",
-            "Ü", "ü", "é", "É", "🔥", "🎨", "😀", "👩🏽‍💻", "🏳️‍🌈",
+            "a",
+            "Z",
+            "0",
+            " ",
+            "-",
+            "_",
+            ".",
+            "/",
+            "\\",
+            ":",
+            "<",
+            ">",
+            "\"",
+            "|",
+            "?",
+            "*",
+            "设",
+            "计",
+            "素",
+            "材",
+            "库",
+            "测",
+            "试",
+            "Ａ",
+            "Ｂ",
+            "９",
+            "Ü",
+            "ü",
+            "é",
+            "É",
+            "🔥",
+            "🎨",
+            "😀",
+            "👩🏽‍💻",
+            "🏳️‍🌈",
         ];
         let len = self.range_usize(min_len, max_len);
         let mut s = String::new();
@@ -107,14 +138,44 @@ fn prop_ssrf_blocks_all_non_public_ips_and_urls() {
             IpAddr::V4(Ipv4Addr::new(100, rng.range_u8(64, 127), o3, o4)),
             IpAddr::V4(Ipv4Addr::new(0, o2, o3, o4)),
             IpAddr::V6(Ipv6Addr::LOCALHOST),
-            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, u16::from(o1), u16::from(o2))),
-            IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, u16::from(o3), u16::from(o4))),
+            IpAddr::V6(Ipv6Addr::new(
+                0xfe80,
+                0,
+                0,
+                0,
+                0,
+                0,
+                u16::from(o1),
+                u16::from(o2),
+            )),
+            IpAddr::V6(Ipv6Addr::new(
+                0xfc00,
+                0,
+                0,
+                0,
+                0,
+                0,
+                u16::from(o3),
+                u16::from(o4),
+            )),
             IpAddr::V6(Ipv4Addr::new(127, o2, o3, o4).to_ipv6_mapped()),
             IpAddr::V6(Ipv4Addr::new(10, o2, o3, o4).to_ipv6_mapped()),
-            IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, (127 << 8) | u16::from(o2), (u16::from(o3) << 8) | u16::from(o4))),
+            IpAddr::V6(Ipv6Addr::new(
+                0x0064,
+                0xff9b,
+                0,
+                0,
+                0,
+                0,
+                (127 << 8) | u16::from(o2),
+                (u16::from(o3) << 8) | u16::from(o4),
+            )),
         ];
         for ip in private_ips {
-            assert!(!is_public_ip(ip), "non-public IP {ip} allowed on iter={iter}");
+            assert!(
+                !is_public_ip(ip),
+                "non-public IP {ip} allowed on iter={iter}"
+            );
         }
 
         let port = rng.range_usize(1, 65535);
@@ -124,11 +185,11 @@ fn prop_ssrf_blocks_all_non_public_ips_and_urls() {
             format!("https://10.{o2}.{o3}.{o4}/admin"),
             format!("https://169.254.{o3}.{o4}/latest/meta-data"),
             format!("https://[::1]:{port}/api"),
-            format!("https://[::ffff:127.0.0.1]/"),
+            "https://[::ffff:127.0.0.1]/".to_string(),
             format!("https://{sub}.localhost/a"),
             format!("https://{sub}.local/b"),
             format!("https://user:pass@example.com/{sub}"),
-            format!("file:///etc/passwd"),
+            "file:///etc/passwd".to_string(),
         ];
         for raw in blocked_urls {
             let url = Url::parse(&raw).expect("valid synthetic url");
@@ -158,8 +219,14 @@ fn prop_storage_file_name_and_windows_disk_safety() {
         let logical = storage_file_name(&raw);
         assert!(!logical.is_empty(), "empty logical name on iter={iter}");
         assert!(logical.len() <= 255, "logical UTF-8 > 255 on iter={iter}");
-        assert!(!logical.contains('/'), "slash in logical name on iter={iter}: {logical}");
-        assert!(!logical.contains('\0'), "NUL in logical name on iter={iter}");
+        assert!(
+            !logical.contains('/'),
+            "slash in logical name on iter={iter}: {logical}"
+        );
+        assert!(
+            !logical.contains('\0'),
+            "NUL in logical name on iter={iter}"
+        );
         assert!(
             logical.to_ascii_lowercase().ends_with(&format!(".{ext}")),
             "extension .{ext} lost in logical name on iter={iter}: {logical}"
@@ -220,7 +287,10 @@ fn prop_f16_conversion_and_cosine_similarity_invariants() {
         // Unit-range embedding values convert with < 1e-3 error and preserve sign
         let v = rng.range_f64(-1.0, 1.0) as f32;
         let restored = f16_bits_to_f32(f32_to_f16_bits(v));
-        assert!(restored.is_finite(), "f16 round-trip non-finite on iter={iter}");
+        assert!(
+            restored.is_finite(),
+            "f16 round-trip non-finite on iter={iter}"
+        );
         assert!(
             (restored - v).abs() < 2e-3,
             "f16 error too large for {v} -> {restored} on iter={iter}"
@@ -231,7 +301,10 @@ fn prop_f16_conversion_and_cosine_similarity_invariants() {
         let b: Vec<f32> = (0..dim).map(|_| rng.range_f64(-1.0, 1.0) as f32).collect();
         if let (Some(ab), Some(ba)) = (cosine_similarity(&a, &b), cosine_similarity(&b, &a)) {
             assert!(ab.is_finite() && (-1.0001..=1.0001).contains(&ab));
-            assert!((ab - ba).abs() < 1e-5, "cosine similarity asymmetric on iter={iter}");
+            assert!(
+                (ab - ba).abs() < 1e-5,
+                "cosine similarity asymmetric on iter={iter}"
+            );
         }
     }
 }
@@ -273,10 +346,16 @@ fn prop_swift_wire_codec_roundtrip_and_canonical_json() {
             "m": { "b": 1, "a": 2 }
         });
         let json1 = canonical_json_string(&obj).expect("canonical json");
-        assert!(!json1.contains("\\/"), "canonical JSON escaped slash on iter={iter}");
+        assert!(
+            !json1.contains("\\/"),
+            "canonical JSON escaped slash on iter={iter}"
+        );
         let val: serde_json::Value = serde_json::from_str(&json1).expect("reparse");
         let json2 = canonical_json_string(&val).expect("canonical json 2");
-        assert_eq!(json1, json2, "canonical_json_string not idempotent on iter={iter}");
+        assert_eq!(
+            json1, json2,
+            "canonical_json_string not idempotent on iter={iter}"
+        );
     }
 }
 
@@ -287,7 +366,10 @@ fn prop_search_text_normalize_idempotent_and_tag_map_folding() {
         let s = rng.unicode_string(0, 60);
         let n1 = search_text::normalize(&s);
         let n2 = search_text::normalize(&n1);
-        assert_eq!(n1, n2, "search_text::normalize not idempotent on iter={iter}");
+        assert_eq!(
+            n1, n2,
+            "search_text::normalize not idempotent on iter={iter}"
+        );
         let _ = search_text::fts_query(&s);
         let _ = search_text::query_terms(&s);
 
@@ -305,7 +387,10 @@ fn prop_search_text_normalize_idempotent_and_tag_map_folding() {
         }
         let folded = tag_map(&tags);
         for key in folded.keys() {
-            assert!(!key.is_empty(), "empty key leaked into tag_map on iter={iter}");
+            assert!(
+                !key.is_empty(),
+                "empty key leaked into tag_map on iter={iter}"
+            );
         }
     }
 }

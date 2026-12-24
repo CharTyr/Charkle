@@ -106,6 +106,9 @@ pub struct OriginalDownloadItemSnapshot {
     pub bytes: i64,
     pub expected: Option<i64>,
     pub received_byte_progress: bool,
+    pub delivery_status: Option<OutboundItemOutcome>,
+    pub can_retry_download: bool,
+    pub has_issue: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,6 +119,8 @@ pub struct OriginalDownloadBatchSnapshot {
     pub source_label: String,
     pub started_at_ms: i64,
     pub is_active: bool,
+    pub has_pending_downloads: bool,
+    pub awaiting_delivery: bool,
     pub completed_count: usize,
     pub failed_count: usize,
     pub items: Vec<OriginalDownloadItemSnapshot>,
@@ -146,6 +151,7 @@ pub struct ClipboardCopyResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DragIncompleteReport {
     pub failed: usize,
+    pub write_failed: usize,
     pub timed_out: usize,
     pub renamed: Vec<String>,
     pub downloading: usize,
@@ -155,6 +161,7 @@ pub struct DragIncompleteReport {
 impl DragIncompleteReport {
     pub fn is_empty(&self) -> bool {
         self.failed == 0
+            && self.write_failed == 0
             && self.timed_out == 0
             && self.renamed.is_empty()
             && self.downloading == 0
@@ -166,6 +173,9 @@ impl DragIncompleteReport {
         let mut messages: Vec<String> = Vec::new();
         if self.failed > 0 {
             messages.push(format!("{} 项原文件下载失败，未导出", self.failed));
+        }
+        if self.write_failed > 0 {
+            messages.push(format!("{} 项原文件无法写入目标位置", self.write_failed));
         }
         if self.timed_out > 0 {
             messages.push(format!(
@@ -196,7 +206,10 @@ impl DragIncompleteReport {
         if messages.is_empty() {
             return None;
         }
-        let is_warning = self.failed > 0 || self.timed_out > 0 || !self.renamed.is_empty();
+        let is_warning = self.failed > 0
+            || self.write_failed > 0
+            || self.timed_out > 0
+            || !self.renamed.is_empty();
         Some(OriginalDownloadSummaryEvent {
             message: messages.join("；"),
             tone: if is_warning { "warning" } else { "info" }.to_string(),
@@ -327,6 +340,7 @@ impl DownloadBatchRequest {
 
 struct BatchItemState {
     file: OriginalDownloadFile,
+    delivery: Option<OutboundItemOutcome>,
     status: OriginalDownloadItemStatus,
     failure_reason: Option<String>,
     started_at_ms: Option<i64>,
@@ -336,12 +350,31 @@ struct BatchItemState {
 }
 
 impl BatchItemState {
+    fn can_retry_download(&self) -> bool {
+        self.status == OriginalDownloadItemStatus::Failed
+            || self.delivery == Some(OutboundItemOutcome::TimedOut)
+    }
+
+    fn has_issue(&self) -> bool {
+        self.can_retry_download()
+            || matches!(
+                self.delivery,
+                Some(
+                    OutboundItemOutcome::WriteFailed(_)
+                        | OutboundItemOutcome::SavedWithDifferentName(_)
+                )
+            )
+    }
+
     fn to_snapshot(&self) -> OriginalDownloadItemSnapshot {
         OriginalDownloadItemSnapshot {
             id: format_swift_uuid(&self.file.id),
             name: self.file.name.clone(),
             size: self.file.size,
             status: self.status,
+            delivery_status: self.delivery.clone(),
+            can_retry_download: self.can_retry_download(),
+            has_issue: self.has_issue(),
             failure_reason: self.failure_reason.clone(),
             started_at_ms: self.started_at_ms,
             bytes: self.bytes,
@@ -354,6 +387,7 @@ impl BatchItemState {
 struct BatchState {
     id: Uuid,
     source: OriginalDownloadSource,
+    awaiting_delivery: bool,
     shows_success_summary: bool,
     started_at_ms: i64,
     items: Vec<BatchItemState>,
@@ -362,6 +396,10 @@ struct BatchState {
 
 impl BatchState {
     fn is_active(&self) -> bool {
+        self.awaiting_delivery || self.has_pending_downloads()
+    }
+
+    fn has_pending_downloads(&self) -> bool {
         self.items.iter().any(|i| i.status.is_active())
     }
 
@@ -379,6 +417,57 @@ impl BatchState {
             .count()
     }
 
+    fn terminal_status(&self) -> (OriginalDownloadBackgroundStatusEvent, bool) {
+        let failed = self.failed_count();
+        let delivery_issues = self
+            .items
+            .iter()
+            .filter(|i| i.status != OriginalDownloadItemStatus::Failed && i.has_issue())
+            .count();
+        let delivered = self
+            .items
+            .iter()
+            .filter(|i| matches!(i.delivery, Some(OutboundItemOutcome::Delivered)))
+            .count();
+        let mut issues = Vec::new();
+        if failed > 0 {
+            issues.push(format!("{failed} 项原文件下载失败"));
+        }
+        if delivery_issues > 0 {
+            issues.push(format!("{delivery_issues} 项原文件交付需处理"));
+        }
+        let success = issues.is_empty()
+            && self.completed_count() == self.items.len()
+            && !self.has_cancelled_delivery();
+        let message = if !issues.is_empty() {
+            issues.join("；")
+        } else if !success {
+            if self.has_cancelled_delivery() {
+                "已取消原文件交付"
+            } else {
+                "已取消原文件下载"
+            }
+            .into()
+        } else if delivered > 0 {
+            format!("已导出 {delivered} 项原文件")
+        } else {
+            format!("已下载 {} 项原文件", self.items.len())
+        };
+        (
+            OriginalDownloadBackgroundStatusEvent {
+                message,
+                is_active: false,
+            },
+            success,
+        )
+    }
+
+    fn has_cancelled_delivery(&self) -> bool {
+        self.items
+            .iter()
+            .any(|i| i.delivery == Some(OutboundItemOutcome::Cancelled))
+    }
+
     fn to_snapshot(&self) -> OriginalDownloadBatchSnapshot {
         OriginalDownloadBatchSnapshot {
             id: format_swift_uuid(&self.id),
@@ -386,6 +475,8 @@ impl BatchState {
             source_label: self.source.label().to_string(),
             started_at_ms: self.started_at_ms,
             is_active: self.is_active(),
+            has_pending_downloads: self.has_pending_downloads(),
+            awaiting_delivery: self.awaiting_delivery,
             completed_count: self.completed_count(),
             failed_count: self.failed_count(),
             items: self.items.iter().map(BatchItemState::to_snapshot).collect(),
@@ -473,6 +564,16 @@ impl OriginalDownloadCenter {
         source: OriginalDownloadSource,
         shows_success_summary: bool,
     ) -> DownloadBatchRequest {
+        self.start_batch(files, source, shows_success_summary, false)
+    }
+
+    fn start_batch(
+        self: &Arc<Self>,
+        files: Vec<OriginalDownloadFile>,
+        source: OriginalDownloadSource,
+        shows_success_summary: bool,
+        awaiting_delivery: bool,
+    ) -> DownloadBatchRequest {
         let mut seen = HashSet::with_capacity(files.len());
         let unique_files: Vec<OriginalDownloadFile> =
             files.into_iter().filter(|f| seen.insert(f.id)).collect();
@@ -515,6 +616,7 @@ impl OriginalDownloadCenter {
             tickets.insert(file.id, ticket);
             items.push(BatchItemState {
                 file: file.clone(),
+                delivery: None,
                 status: OriginalDownloadItemStatus::Waiting,
                 failure_reason: None,
                 started_at_ms: None,
@@ -529,8 +631,8 @@ impl OriginalDownloadCenter {
             state.batches.push(BatchState {
                 id: batch_id,
                 source,
-                shows_success_summary: shows_success_summary
-                    || source == OriginalDownloadSource::Drag,
+                awaiting_delivery,
+                shows_success_summary,
                 started_at_ms: now_ms,
                 items,
                 tickets: tickets.clone(),
@@ -594,6 +696,51 @@ impl OriginalDownloadCenter {
         }
     }
 
+    fn finish_delivery(
+        &self,
+        batch_id: Uuid,
+        outcomes: &HashMap<Uuid, OutboundItemOutcome>,
+        report_success: bool,
+    ) {
+        let (snapshots, status, summary) = {
+            let mut state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(index) = state
+                .batches
+                .iter()
+                .position(|b| b.id == batch_id && b.awaiting_delivery)
+            else {
+                return;
+            };
+            let batch = &mut state.batches[index];
+            batch.awaiting_delivery = false;
+            for item in &mut batch.items {
+                item.delivery = outcomes.get(&item.file.id).cloned();
+            }
+            if batch.has_pending_downloads() {
+                (state.snapshots(), None, None)
+            } else {
+                let (status, success) = batch.terminal_status();
+                let summary = (success && report_success && !outcomes.is_empty()).then(|| {
+                    OriginalDownloadSummaryEvent {
+                        message: status.message.clone(),
+                        tone: "info".into(),
+                    }
+                });
+                if success {
+                    state.batches.remove(index);
+                }
+                (state.snapshots(), Some(status), summary)
+            }
+        };
+        (self.callbacks.on_batches)(snapshots);
+        if let Some(summary) = summary {
+            (self.callbacks.on_summary)(summary);
+        }
+        if let Some(status) = status.filter(|_| (self.callbacks.is_main_window_hidden)()) {
+            (self.callbacks.on_background_status)(status);
+        }
+    }
+
     pub fn cancel_batch(&self, batch_id: Uuid) {
         let tickets: Vec<Arc<OriginalDownloadTicket>> = {
             let state = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -619,14 +766,21 @@ impl OriginalDownloadCenter {
             let failed_files: Vec<OriginalDownloadFile> = state.batches[idx]
                 .items
                 .iter()
-                .filter(|i| i.status == OriginalDownloadItemStatus::Failed)
+                .filter(|i| i.can_retry_download())
                 .map(|i| i.file.clone())
                 .collect();
             if failed_files.is_empty() {
                 return None;
             }
             let source = state.batches[idx].source;
-            state.batches.remove(idx);
+            let batch = &mut state.batches[idx];
+            batch.items.retain(|i| !i.can_retry_download());
+            for file in &failed_files {
+                batch.tickets.remove(&file.id);
+            }
+            if !batch.items.iter().any(BatchItemState::has_issue) {
+                state.batches.remove(idx);
+            }
             Some((failed_files, source))
         };
 
@@ -1020,7 +1174,12 @@ impl OriginalDownloadCenter {
                                 }
 
                                 let batch = &state.batches[batch_idx];
-                                if batch.is_active() {
+                                if batch.awaiting_delivery && !batch.has_pending_downloads() {
+                                    bg_events.push(OriginalDownloadBackgroundStatusEvent {
+                                        message: "正在交付原文件…".into(),
+                                        is_active: true,
+                                    });
+                                } else if batch.has_pending_downloads() {
                                     let now = Instant::now();
                                     let bg_due = state
                                         .last_background_emit
@@ -1039,34 +1198,17 @@ impl OriginalDownloadCenter {
                                         });
                                     }
                                 } else {
-                                    let failed = batch.failed_count();
-                                    let completed = batch.completed_count();
-                                    let total = batch.items.len();
-                                    let shows_summary = batch.shows_success_summary;
-                                    if failed > 0 {
-                                        bg_events.push(OriginalDownloadBackgroundStatusEvent {
-                                            message: format!("{failed} 项原文件下载失败"),
-                                            is_active: false,
-                                        });
-                                    } else if completed == total {
-                                        state.batches.remove(batch_idx);
-                                        let message = format!("已下载 {completed} 项原文件");
-                                        if shows_summary {
+                                    let (status, success) = batch.terminal_status();
+                                    if success {
+                                        if batch.shows_success_summary {
                                             summaries.push(OriginalDownloadSummaryEvent {
-                                                message: message.clone(),
-                                                tone: "info".to_string(),
+                                                message: status.message.clone(),
+                                                tone: "info".into(),
                                             });
                                         }
-                                        bg_events.push(OriginalDownloadBackgroundStatusEvent {
-                                            message,
-                                            is_active: false,
-                                        });
-                                    } else {
-                                        bg_events.push(OriginalDownloadBackgroundStatusEvent {
-                                            message: "已取消原文件下载".to_string(),
-                                            is_active: false,
-                                        });
+                                        state.batches.remove(batch_idx);
                                     }
+                                    bg_events.push(status);
                                 }
                             }
                         }
@@ -1080,9 +1222,8 @@ impl OriginalDownloadCenter {
             state.snapshots()
         };
 
-        for (ticket, next_state) in to_resolve {
-            ticket.resolve(next_state);
-        }
+        // Publish the download snapshot before waking a waiting stream. It can immediately
+        // finish delivery on another thread and publish a newer terminal snapshot.
         (self.callbacks.on_batches)(snapshots);
         for summary in summaries {
             (self.callbacks.on_summary)(summary);
@@ -1092,135 +1233,153 @@ impl OriginalDownloadCenter {
                 (self.callbacks.on_background_status)(ev);
             }
         }
+        for (ticket, next_state) in to_resolve {
+            ticket.resolve(next_state);
+        }
     }
 }
 
+#[derive(Default)]
 struct DragFeedbackState {
-    revision: u64,
     requested: HashSet<Uuid>,
     outcomes: HashMap<Uuid, OutboundItemOutcome>,
-    reported: HashMap<Uuid, u8>,
-    unrequested_reported: HashSet<Uuid>,
+    pending_deliveries: usize,
     drag_ended: bool,
     dropped_in_app: bool,
+    accepted_by_target: bool,
+    request_window_closed: bool,
+    finished: bool,
 }
 
-fn outcome_priority(outcome: OutboundItemOutcome) -> u8 {
+fn outcome_priority(outcome: &OutboundItemOutcome) -> u8 {
     match outcome {
-        OutboundItemOutcome::TimedOut => 0,
-        OutboundItemOutcome::Cancelled => 1,
+        OutboundItemOutcome::Cancelled => 0,
+        OutboundItemOutcome::TimedOut => 1,
         OutboundItemOutcome::Failed => 2,
-        OutboundItemOutcome::Delivered => 3,
+        OutboundItemOutcome::WriteFailed(_) => 3,
+        OutboundItemOutcome::Delivered => 4,
+        OutboundItemOutcome::SavedWithDifferentName(_) => 5,
     }
 }
 
-/// Bridges `OriginalDownloadCenter` batch tickets into `charkle-platform-win`'s
-/// `OutboundCloudResolver` and aggregates a single deduplicated `dragIncompleteToast`
-/// after drag end or download settlement.
+/// One request window per drop, including asynchronous streams retained by the recipient.
 pub struct OutboundDragBridge {
     request: DownloadBatchRequest,
     feedback: Mutex<DragFeedbackState>,
-    on_summary: Arc<dyn Fn(OriginalDownloadSummaryEvent) + Send + Sync>,
-    settle_delay: Duration,
+    center: Arc<OriginalDownloadCenter>,
 }
 
 impl OutboundDragBridge {
-    pub fn new(
-        request: DownloadBatchRequest,
-        on_summary: Arc<dyn Fn(OriginalDownloadSummaryEvent) + Send + Sync>,
-    ) -> Arc<Self> {
+    pub fn new(center: Arc<OriginalDownloadCenter>, files: Vec<OriginalDownloadFile>) -> Arc<Self> {
         Arc::new(Self {
-            request,
-            feedback: Mutex::new(DragFeedbackState {
-                revision: 0,
-                requested: HashSet::new(),
-                outcomes: HashMap::new(),
-                reported: HashMap::new(),
-                unrequested_reported: HashSet::new(),
-                drag_ended: false,
-                dropped_in_app: false,
-            }),
-            on_summary,
-            settle_delay: DRAG_FEEDBACK_SETTLE_DELAY,
+            request: center.start_batch(files, OriginalDownloadSource::Drag, false, true),
+            feedback: Mutex::default(),
+            center,
         })
     }
 
-    pub fn drag_ended(self: &Arc<Self>, dropped_in_app: bool) {
-        let should_schedule = {
+    pub fn drag_ended(self: &Arc<Self>, dropped_in_app: bool, accepted_by_target: bool) {
+        {
             let mut st = self.feedback.lock().unwrap_or_else(|e| e.into_inner());
-            st.drag_ended = true;
-            st.dropped_in_app = dropped_in_app;
-            if dropped_in_app {
+            if st.drag_ended {
                 return;
             }
-            if st.requested.len() < self.request.tickets.len() || !st.outcomes.is_empty() {
-                st.revision = st.revision.wrapping_add(1);
-                Some(st.revision)
-            } else {
-                None
-            }
-        };
-        if let Some(rev) = should_schedule {
-            self.schedule_report(rev, false);
+            st.drag_ended = true;
+            st.dropped_in_app = dropped_in_app;
+            st.accepted_by_target = accepted_by_target;
         }
-    }
-
-    fn schedule_report(self: &Arc<Self>, revision: u64, immediate: bool) {
-        let bridge = Arc::clone(self);
-        if immediate {
-            bridge.emit_report_if_current(revision);
+        if self.finish_if_ready(false, false) {
             return;
         }
-        let delay = self.settle_delay;
+        let bridge = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::time::sleep(delay).await;
-            bridge.emit_report_if_current(revision);
+            let deadline = tokio::time::Instant::now()
+                + charkle_platform_win::drag_out::DEFAULT_HDROP_DROP_TIMEOUT;
+            if !accepted_by_target {
+                tokio::time::sleep(DRAG_FEEDBACK_SETTLE_DELAY).await;
+                if bridge.finish_if_ready(true, false) {
+                    return;
+                }
+            }
+            tokio::time::sleep_until(deadline).await;
+            bridge.finish_if_ready(false, true);
         });
     }
 
-    fn emit_report_if_current(&self, revision: u64) {
-        let report = {
+    fn finish_if_ready(&self, close_if_idle: bool, force_close_window: bool) -> bool {
+        let (outcomes, internal) = {
             let mut st = self.feedback.lock().unwrap_or_else(|e| e.into_inner());
-            if st.revision != revision || st.dropped_in_app {
-                return;
+            if st.finished {
+                return true;
             }
-            let mut report = DragIncompleteReport::default();
-
-            let pending_outcomes: Vec<(Uuid, OutboundItemOutcome)> =
-                st.outcomes.iter().map(|(&id, &o)| (id, o)).collect();
-            for (id, outcome) in pending_outcomes {
-                let prio = outcome_priority(outcome);
-                if st.reported.get(&id).copied() == Some(prio) {
-                    continue;
-                }
-                st.reported.insert(id, prio);
-                match outcome {
-                    OutboundItemOutcome::Failed => report.failed += 1,
-                    OutboundItemOutcome::TimedOut => report.timed_out += 1,
-                    OutboundItemOutcome::Delivered | OutboundItemOutcome::Cancelled => {}
-                }
+            if !st.drag_ended {
+                return false;
             }
-
-            if st.drag_ended {
-                for (&id, ticket) in &self.request.tickets {
-                    if st.requested.contains(&id) || st.unrequested_reported.contains(&id) {
-                        continue;
+            if force_close_window
+                || (close_if_idle && !st.accepted_by_target && st.requested.is_empty())
+            {
+                st.request_window_closed = true;
+            }
+            if st.pending_deliveries > 0
+                || !(st.dropped_in_app
+                    || st.request_window_closed
+                    || st.outcomes.len() == self.request.tickets.len())
+            {
+                return false;
+            }
+            st.finished = true;
+            (std::mem::take(&mut st.outcomes), st.dropped_in_app)
+        };
+        let mut report = DragIncompleteReport::default();
+        if !internal {
+            for (&id, ticket) in &self.request.tickets {
+                match outcomes.get(&id) {
+                    Some(OutboundItemOutcome::Failed) => report.failed += 1,
+                    Some(OutboundItemOutcome::WriteFailed(_)) => report.write_failed += 1,
+                    Some(OutboundItemOutcome::TimedOut) => report.timed_out += 1,
+                    Some(OutboundItemOutcome::SavedWithDifferentName(name)) => {
+                        report.renamed.push(name.clone())
                     }
-                    st.unrequested_reported.insert(id);
-                    match ticket.poll_state() {
+                    Some(OutboundItemOutcome::Cancelled | OutboundItemOutcome::Delivered) => {}
+                    None => match ticket.poll_state() {
                         OutboundResolveState::Pending => report.downloading += 1,
                         OutboundResolveState::Ready(_) => report.downloaded += 1,
                         OutboundResolveState::Failed(_) => report.failed += 1,
                         OutboundResolveState::Cancelled => {}
-                    }
+                    },
                 }
             }
-            report
-        };
-
-        if let Some(toast) = report.to_toast() {
-            (self.on_summary)(toast);
         }
+        self.center.finish_delivery(
+            self.request.batch_id,
+            &outcomes,
+            !internal && report.is_empty(),
+        );
+        if let Some(toast) = report.to_toast() {
+            (self.center.callbacks.on_summary)(toast);
+        }
+        true
+    }
+
+    fn complete(&self, id: Uuid, outcome: OutboundItemOutcome, was_pending: bool) {
+        {
+            let mut st = self.feedback.lock().unwrap_or_else(|e| e.into_inner());
+            if st.finished || !self.request.tickets.contains_key(&id) {
+                return;
+            }
+            if was_pending {
+                st.pending_deliveries = st.pending_deliveries.saturating_sub(1);
+            }
+            st.requested.insert(id);
+            if st
+                .outcomes
+                .get(&id)
+                .is_none_or(|current| outcome_priority(current) < outcome_priority(&outcome))
+            {
+                st.outcomes.insert(id, outcome);
+            }
+        }
+        self.finish_if_ready(false, false);
     }
 }
 
@@ -1256,33 +1415,25 @@ impl OutboundCloudResolver for OutboundDragBridge {
 
     fn mark_requested(&self, asset_id: Uuid) {
         let mut st = self.feedback.lock().unwrap_or_else(|e| e.into_inner());
-        st.requested.insert(asset_id);
+        if !st.finished {
+            st.requested.insert(asset_id);
+        }
     }
 
-    fn record_outcome(&self, asset_id: Uuid, outcome: OutboundItemOutcome) {
-        let should_emit = {
-            let mut st = self.feedback.lock().unwrap_or_else(|e| e.into_inner());
-            st.requested.insert(asset_id);
-            let replace = st
-                .outcomes
-                .get(&asset_id)
-                .map(|cur| outcome_priority(*cur) < outcome_priority(outcome))
-                .unwrap_or(true);
-            if replace {
-                st.outcomes.insert(asset_id, outcome);
-            }
-            st.revision = st.revision.wrapping_add(1);
-            let all_settled =
-                !self.request.tickets.is_empty() && st.outcomes.len() >= self.request.tickets.len();
-            if all_settled {
-                Some(st.revision)
-            } else {
-                None
-            }
-        };
-        if let Some(rev) = should_emit {
-            self.emit_report_if_current(rev);
+    fn begin_delivery(&self, id: Uuid) {
+        let mut st = self.feedback.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.finished && self.request.tickets.contains_key(&id) {
+            st.requested.insert(id);
+            st.pending_deliveries += 1;
         }
+    }
+
+    fn end_delivery(&self, id: Uuid, outcome: OutboundItemOutcome) {
+        self.complete(id, outcome, true);
+    }
+
+    fn record_outcome(&self, id: Uuid, outcome: OutboundItemOutcome) {
+        self.complete(id, outcome, false);
     }
 }
 
@@ -1966,6 +2117,15 @@ mod tests {
         );
         assert_eq!(write_calls.load(Ordering::SeqCst), 0);
 
+        // A same-named file in the sync directory must not stand in for an unavailable
+        // original. Any future fallback here must check the asset content hash first.
+        let sync_root = tmp.path().join("sync");
+        std::fs::create_dir_all(&sync_root).unwrap();
+        let asset = dev_b.fetch_asset(a1).unwrap().unwrap();
+        std::fs::write(sync_root.join(&asset.file_name), b"unrelated contents").unwrap();
+        let mut config = dev_b.sync_config();
+        config.local_library_path = sync_root.to_string_lossy().into_owned();
+        dev_b.save_sync_config(config).unwrap();
         // 3. All-fail leaves existing clipboard untouched and returns copied=0, failed=1.
         if let Some(p) = dev_b.cached_original_path(&dev_b.fetch_asset(a1).unwrap().unwrap()) {
             let _ = std::fs::remove_file(p);
@@ -2000,6 +2160,85 @@ mod tests {
             0,
             "all-fail must never touch or clear the existing system clipboard"
         );
+    }
+
+    #[tokio::test]
+    async fn drag_waits_for_slow_deliveries_and_retries_only_timeouts() {
+        let tmp = tempdir().unwrap();
+        let engine = make_engine(tmp.path(), Arc::new(InMemoryDriveTransport::default()));
+        let assets = engine
+            .ingest(
+                vec![
+                    CaptureInput::TextSnippet {
+                        title: "first".into(),
+                        text: "first".into(),
+                        source_url: None,
+                    },
+                    CaptureInput::TextSnippet {
+                        title: "second".into(),
+                        text: "second".into(),
+                        source_url: None,
+                    },
+                ],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let reports = Arc::new(Mutex::new(Vec::new()));
+        let captured = reports.clone();
+        let center = OriginalDownloadCenter::new(
+            engine,
+            DownloadCenterCallbacks {
+                on_summary: Arc::new(move |event| captured.lock().unwrap().push(event.message)),
+                ..Default::default()
+            },
+        );
+        let bridge = OutboundDragBridge::new(
+            center.clone(),
+            assets
+                .iter()
+                .map(|a| OriginalDownloadFile::from_asset(a.id, Some(a)))
+                .collect(),
+        );
+        for ticket in bridge.request.tickets.values() {
+            assert!(matches!(
+                ticket.wait_async().await,
+                OutboundResolveState::Ready(_)
+            ));
+        }
+        let active = &center.batches_snapshot()[0];
+        assert!(active.awaiting_delivery && active.is_active && !active.has_pending_downloads);
+        let first = assets[0].id;
+        let second = assets[1].id;
+        bridge.drag_ended(false, true);
+        bridge.begin_delivery(first);
+        bridge.end_delivery(first, OutboundItemOutcome::WriteFailed("磁盘已满".into()));
+        assert!(!bridge.finish_if_ready(true, false));
+        bridge.begin_delivery(second);
+        assert!(!bridge.finish_if_ready(false, true));
+        assert!(reports.lock().unwrap().is_empty());
+        bridge.end_delivery(second, OutboundItemOutcome::TimedOut);
+        bridge.record_outcome(first, OutboundItemOutcome::Delivered);
+        assert!(bridge.finish_if_ready(false, true));
+        assert_eq!(
+            *reports.lock().unwrap(),
+            ["1 项原文件无法写入目标位置；1 项原文件还在下载，下载完成后再拖一次即可"]
+        );
+        let retry = center.retry_batch(bridge.request.batch_id).unwrap();
+        assert_eq!(retry.tickets.len(), 1);
+        assert!(matches!(
+            retry.tickets[&second].wait_async().await,
+            OutboundResolveState::Ready(_)
+        ));
+        let retained = center.batches_snapshot();
+        assert_eq!(retained.len(), 1);
+        let issue = &retained[0].items[0];
+        assert!(issue.has_issue && !issue.can_retry_download);
+        assert!(matches!(
+            issue.delivery_status,
+            Some(OutboundItemOutcome::WriteFailed(_))
+        ));
     }
 
     #[tokio::test]

@@ -188,6 +188,13 @@ async fn p0_secondary_candidate_claiming_and_legacy_deletion_verify_content_and_
 
     // 4. Permanently delete locally and sync -> SecondaryB deletes its verified copy,
     //    while SecondaryA keeps ALL files untouched (zero cross-root deletion!).
+    engine
+        .update_assets(&charkle_core::models::core::AssetBatchPatch {
+            asset_ids: vec![asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     engine.permanently_delete_assets(&[asset.id]).unwrap();
     engine.sync_now().await.unwrap();
     assert!(!mirrored_in_b.exists(), "SecondaryB copy should be removed");
@@ -276,6 +283,13 @@ async fn p0_legacy_unverified_secondary_binding_never_deletes_wrong_content_file
         .set_state(&legacy_key, Some(&legacy_map))
         .unwrap();
 
+    engine
+        .update_assets(&charkle_core::models::core::AssetBatchPatch {
+            asset_ids: vec![asset.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     engine.permanently_delete_assets(&[asset.id]).unwrap();
     engine.sync_now().await.unwrap();
 
@@ -906,6 +920,13 @@ async fn c3_local_folder_transport_emits_macos_mounted_path_ids_and_accepts_lega
     assert!(dev_b.fetch_asset(created.id).unwrap().is_some());
 
     // Permanent delete on Device A propagates cleanly to shared disk and Device B
+    dev_a
+        .update_assets(&charkle_core::models::core::AssetBatchPatch {
+            asset_ids: vec![created.id],
+            is_trashed: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
     dev_a.permanently_delete_assets(&[created.id]).unwrap();
     dev_a.sync_now().await.unwrap();
     dev_b.sync_now().await.unwrap();

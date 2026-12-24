@@ -15,6 +15,12 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::models::core::PermanentDeleteResult;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PermanentDeleteScope {
+    TrashedOnly,
+    Deduplication,
+}
 use crate::db::search_text;
 use crate::error::{CoreError, CoreResult};
 use crate::models::core::{
@@ -593,6 +599,24 @@ impl LibraryDatabase {
             asset.ai_description.clone().unwrap_or_default(),
             asset.source_domain.clone().unwrap_or_default(),
         ]
+    }
+
+    pub(crate) fn unbound_linked_ids(&self) -> CoreResult<Vec<Uuid>> {
+        let conn = self.lock_conn()?;
+        let mut query = conn.prepare("SELECT id FROM assets WHERE trashed = 0 AND drive_id IS NULL AND json_extract(CAST(payload AS TEXT), '$.linkedOriginalPath') IS NOT NULL")?;
+        let ids = query
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| Uuid::parse_str(&id).ok())
+            .collect())
+    }
+
+    pub fn library_asset_count(&self) -> CoreResult<usize> {
+        Ok(self
+            .lock_conn()?
+            .query_row("SELECT COUNT(*) FROM assets", [], |row| row.get(0))?)
     }
 
     pub fn asset(&self, id: Uuid) -> CoreResult<Option<AssetRecord>> {
@@ -2767,6 +2791,9 @@ impl LibraryDatabase {
         let saved = Self::asset_by_id_conn(conn, value.id)?.unwrap_or_else(|| value.clone());
         let mut saved = saved;
         saved.is_local_original_cached = value.is_local_original_cached;
+        saved
+            .linked_original_path
+            .clone_from(&value.linked_original_path);
         saved.drive_file_id = value.drive_file_id.clone();
         Self::put_asset_conn(conn, &saved)?;
         Ok(saved)
@@ -2924,6 +2951,7 @@ impl LibraryDatabase {
             copy.folder_id = latest.folder_id;
             copy.drive_file_id = None;
             install_original(&copy)?;
+            copy.linked_original_path = None;
             copy.is_local_original_cached = true;
             let _ = Self::save_asset_locally_conn(conn, &copy, true)?;
             Self::touch_original_conn(conn, copy.id, Utc::now())?;
@@ -3061,6 +3089,7 @@ impl LibraryDatabase {
             expected_file_name,
             uploaded_id,
             uploaded_name,
+            None,
             None::<fn(&AssetRecord, &AssetRecord) -> CoreResult<()>>,
         )?;
         if let Some(e) = err {
@@ -3078,6 +3107,7 @@ impl LibraryDatabase {
         expected_file_name: &str,
         uploaded_id: &str,
         uploaded_name: &str,
+        linked_digest: Option<(&str, &str, i64)>,
         rename_cached_original: Option<F>,
     ) -> CoreResult<(bool, Option<CoreError>)>
     where
@@ -3097,6 +3127,12 @@ impl LibraryDatabase {
                 return Ok((true, None));
             };
             let before = current.clone();
+            if let Some((previous, hash, bytes)) = linked_digest {
+                if current.linked_original_path.is_some() && current.content_hash == previous {
+                    current.content_hash = hash.to_owned();
+                    current.file_size_bytes = bytes;
+                }
+            }
             current.drive_file_id = Some(uploaded_id.to_string());
             if current.file_name == expected_file_name {
                 current.file_name = uploaded_name.to_string();
@@ -3541,26 +3577,33 @@ impl LibraryDatabase {
     /// Permanently deletes all deduplicated assets inside a single `BEGIN IMMEDIATE` transaction,
     /// recording tombstones, anti-respawn fingerprints, `board_assets` / `assets_fts` removals,
     /// and media cleanup markers atomically.
-    pub fn permanently_delete_assets_locally(
+    pub(crate) fn permanently_delete_assets_locally(
         &self,
         ids: &[Uuid],
         root_prefix: &str,
-        precomputed_md5: &HashMap<Uuid, String>,
-    ) -> CoreResult<usize> {
+        scope: PermanentDeleteScope,
+        mut fingerprint: impl FnMut(&AssetRecord) -> Option<String>,
+    ) -> CoreResult<PermanentDeleteResult> {
         self.with_transaction(|conn| {
             let folders = Self::fetch_folders_conn(conn)?;
             let folder_by_id: HashMap<Uuid, FolderRecord> =
                 folders.into_iter().map(|f| (f.id, f)).collect();
 
             let mut seen = HashSet::with_capacity(ids.len());
-            let mut deleted_count = 0usize;
+            let mut result = PermanentDeleteResult::default();
             for &id in ids {
                 if !seen.insert(id) {
                     continue;
                 }
                 let Some(asset) = Self::asset_by_id_conn(conn, id)? else {
+                    result.not_found_count += 1;
                     continue;
                 };
+                if scope == PermanentDeleteScope::TrashedOnly && !asset.is_trashed {
+                    result.skipped_non_trashed_ids.push(id);
+                    continue;
+                }
+                let md5 = fingerprint(&asset);
                 let mounted = asset
                     .drive_file_id
                     .as_deref()
@@ -3606,7 +3649,6 @@ impl LibraryDatabase {
                 }
 
                 if !asset.content_hash.is_empty() {
-                    let md5 = precomputed_md5.get(&id).cloned();
                     let fp = DeletedAssetFingerprint {
                         asset_id: id,
                         sha256: asset.content_hash.clone(),
@@ -3636,9 +3678,11 @@ impl LibraryDatabase {
                     },
                     true,
                 )?;
-                deleted_count += 1;
+                result.deleted_ids.push(id);
             }
-            Ok(deleted_count)
+            result.deleted_count = result.deleted_ids.len();
+            result.skipped_non_trashed_count = result.skipped_non_trashed_ids.len();
+            Ok(result)
         })
     }
 

@@ -387,7 +387,13 @@ async fn batch_permanently_delete_assets_deletes_all_selected_items() {
             ..AssetBatchPatch::default()
         })
         .unwrap();
-    engine.permanently_delete_assets(&[a, b, c]).unwrap();
+    let result = engine
+        .permanently_delete_assets(&[a, b, c, survivor, survivor, uuid::Uuid::new_v4()])
+        .unwrap();
+    assert_eq!(result.deleted_ids, vec![a, b, c]);
+    assert_eq!(result.skipped_non_trashed_ids, vec![survivor]);
+    assert_eq!(result.not_found_count, 1);
+    assert!(!engine.database().is_tombstoned("asset", survivor).unwrap());
 
     // Zero trace in assets, include_trashed, Trash, FTS5, board_assets, or protected_asset_ids
     for id in [a, b, c] {

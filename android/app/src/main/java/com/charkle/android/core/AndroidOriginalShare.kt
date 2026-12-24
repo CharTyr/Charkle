@@ -398,6 +398,7 @@ suspend fun executeUnifiedOriginalShare(
 
     val assetMap = fetchAssetsById(deduplicatedIds)
     val orderedAssets = deduplicatedIds.mapNotNull { id -> assetMap[id] }
+    val missingRecords = deduplicatedIds.size - orderedAssets.size
     if (orderedAssets.isEmpty()) return BatchOriginalShareOutcome.AllFailed(deduplicatedIds.size)
 
     val onlineBookmarks = mutableListOf<AssetDto>()
@@ -418,8 +419,9 @@ suspend fun executeUnifiedOriginalShare(
             BatchOriginalShareOutcome.Shared(
                 payload = textPayload,
                 readyCount = onlineBookmarks.size,
-                failedCount = 0,
-                warningMessage = null,
+                failedCount = missingRecords,
+                warningMessage = if (missingRecords == 0) null else
+                    OriginalShareContract.sharePartialFailedMessage(onlineBookmarks.size, missingRecords),
             )
         } else {
             BatchOriginalShareOutcome.DispatchFailed()
@@ -479,23 +481,17 @@ suspend fun executeUnifiedOriginalShare(
             )
         }
 
-        val failedCount = fileTargets.size - readyItems.size
+        val failedCount = fileTargets.size - readyItems.size + missingRecords
         val payload = buildOriginalFilesSharePayload(readyItems)
             ?: return BatchOriginalShareOutcome.AllFailed(
-                failedCount = fileTargets.size,
+                failedCount = failedCount,
                 warningMessage = OriginalShareContract.SHARE_ALL_FAILED_MESSAGE,
             )
 
-        // Retain the cache lease for 5 minutes before handing content:// URIs to external apps.
+        // The lease is already active. Transfer its lifetime only after the chooser accepts the payload.
+        if (!dispatchShare(payload)) return BatchOriginalShareOutcome.DispatchFailed()
         retainLease(leaseToken, OriginalShareContract.SHARE_LEASE_TTL_MS)
         leaseRetained = true
-
-        val launched = dispatchShare(payload)
-        if (!launched) {
-            leaseRetained = false
-            releaseLease(leaseToken)
-            return BatchOriginalShareOutcome.DispatchFailed()
-        }
 
         val warning = if (failedCount > 0) {
             OriginalShareContract.sharePartialFailedMessage(readyItems.size, failedCount)

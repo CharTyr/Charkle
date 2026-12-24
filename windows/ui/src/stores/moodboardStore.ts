@@ -1,3 +1,4 @@
+import { setBoardLeaveGuard } from './boardNavigation';
 import { create } from 'zustand';
 import { getTransport } from '../api/transport';
 import {
@@ -167,8 +168,14 @@ export function normalizeMoodboardSummary(summary: MoodboardSummary): MoodboardS
 }
 
 let saveTimer: number | null = null;
-type BoardEdit = { document: MoodboardDocument; base: MoodboardDocument };
-let pendingSave: BoardEdit | null = null;
+let retryTimer: number | null = null;
+let retryCount = 0;
+let commitDrafts: (() => void) | null = null;
+let inlineDirty = false;
+let hostDirty = false;
+let hostSync: Promise<void> = Promise.resolve();
+let leavePending: ((allow: boolean) => void) | null = null;
+let deletingId: string | null = null;
 let viewportSaveTimer: number | null = null;
 let viewportDirty = false;
 let latestViewportOverride: { boardId: string; center: BoardPoint; zoom: number } | null = null;
@@ -343,131 +350,185 @@ function applySyncedPaletteToDoc(
   };
 }
 
-function enqueueBoardSave(
-  { document, base }: BoardEdit,
-  refreshSummaries: boolean,
-  silentError = false,
-): Promise<boolean> {
-  const execute = () =>
-    getTransport()
-      .saveBoard(document, base)
-      .then(async () => {
-        if (refreshSummaries) {
-          await useMoodboardStore.getState().fetchBoards();
-        }
-        return true;
-      })
-      .catch((err) => {
-        if (!silentError) {
-          reportBoardError('保存情绪板失败', err);
-        }
-        return false;
-      });
+function dirty() {
+  const s = useMoodboardStore.getState();
+  return !!s.activeBoard && s.editRevision > s.persistedRevision;
+}
 
-  // Start immediately on this tick when idle so synchronous callers & tests observe saveBoard right away,
-  // while still serializing any overlapping saves to prevent out-of-order writes!
-  const prev = inFlightSavePromise;
-  const run = prev ? prev.then(execute, execute) : execute();
-
-  const tracked = run.finally(() => {
-    if (inFlightSavePromise === tracked) {
-      inFlightSavePromise = null;
-    }
+function syncDirtyFlag() {
+  const next = inlineDirty || dirty();
+  if (next === hostDirty) return;
+  hostDirty = next;
+  hostSync = hostSync.then(() => getTransport().setMoodboardDirty(next)).catch(() => {
+    if (next === hostDirty) hostDirty = !next;
   });
-  inFlightSavePromise = tracked;
-  return tracked;
 }
 
-function persistBoardImmediately(
-  doc: MoodboardDocument,
-  base: MoodboardDocument,
-  refreshSummaries = true,
-): Promise<boolean> {
-  if (saveTimer !== null && typeof window !== 'undefined') {
-    window.clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-
-  if (pendingSave) {
-    if (pendingSave.document.id === doc.id) {
-      base = pendingSave.base;
-    } else {
-      void enqueueBoardSave(pendingSave, false);
-    }
-    pendingSave = null;
-  }
-
-  if (viewportSaveTimer !== null && typeof window !== 'undefined') {
-    if (!latestViewportOverride || latestViewportOverride.boardId === doc.id) {
-      window.clearTimeout(viewportSaveTimer);
-      viewportSaveTimer = null;
-    }
-  }
-
-  if (latestViewportOverride && latestViewportOverride.boardId === doc.id) {
-    if (viewportDirty) {
-      doc = {
-        ...doc,
-        viewportCenter: latestViewportOverride.center,
-        viewportZoom: latestViewportOverride.zoom,
-      };
-      useMoodboardStore.setState((s) => (s.activeBoard?.id === doc.id ? { activeBoard: doc } : {}));
-    }
-    viewportDirty = false;
-  }
-
-  return enqueueBoardSave({ document: doc, base }, refreshSummaries);
+export function registerBoardDrafts(committer: () => void, hasDraft: boolean) {
+  commitDrafts = committer;
+  inlineDirty = hasDraft;
+  syncDirtyFlag();
+  return () => {
+    if (commitDrafts === committer) commitDrafts = null;
+    queueMicrotask(() => {
+      if (!commitDrafts) { inlineDirty = false; syncDirtyFlag(); }
+    });
+  };
 }
 
-function schedulePersistBoard(doc: MoodboardDocument, base: MoodboardDocument) {
-  if (pendingSave && pendingSave.document.id !== doc.id) {
-    void enqueueBoardSave(pendingSave, false);
-    pendingSave = null;
-  }
-  pendingSave = { document: doc, base: pendingSave?.base ?? base };
-  if (typeof window === 'undefined') {
-    void persistBoardImmediately(doc, base);
-    return;
-  }
+function commitInlineDrafts() {
+  commitDrafts?.();
+  inlineDirty = false;
+  syncDirtyFlag();
+}
+
+function clearSaveTimers() {
   if (saveTimer !== null) window.clearTimeout(saveTimer);
-  saveTimer = window.setTimeout(() => {
-    saveTimer = null;
-    if (pendingSave) {
-      void persistBoardImmediately(pendingSave.document, pendingSave.base);
-    }
-  }, 220);
+  if (retryTimer !== null) window.clearTimeout(retryTimer);
+  if (viewportSaveTimer !== null) window.clearTimeout(viewportSaveTimer);
+  retryTimer = saveTimer = viewportSaveTimer = null;
 }
 
-function saveBoardViewport(base: MoodboardDocument, center: BoardPoint, zoom: number) {
-  const document = { ...base, viewportCenter: center, viewportZoom: zoom };
-  useMoodboardStore.setState({ activeBoard: document });
-  return enqueueBoardSave({ document, base }, false, true);
+function scheduleRetry() {
+  if (retryTimer !== null || document.visibilityState === 'hidden' || leavePending) return;
+  const delay = [3000, 6000, 12000, 30000][Math.min(retryCount++, 3)];
+  retryTimer = window.setTimeout(() => {
+    retryTimer = null;
+    if (dirty()) void flushPendingBoardSaves();
+  }, delay);
 }
 
-async function flushPendingBoardSaves(): Promise<void> {
-  if (saveTimer !== null && typeof window !== 'undefined') {
-    window.clearTimeout(saveTimer);
-    saveTimer = null;
-  }
-  if (viewportSaveTimer !== null && typeof window !== 'undefined') {
-    window.clearTimeout(viewportSaveTimer);
-    viewportSaveTimer = null;
-  }
-  if (pendingSave) {
-    await persistBoardImmediately(pendingSave.document, pendingSave.base, false);
-    return;
-  }
-  if (viewportDirty) {
+function cleanBoard(doc: MoodboardDocument | null) {
+  clearSaveTimers();
+  retryCount = 0;
+  viewportDirty = false;
+  latestViewportOverride = null;
+  return {
+    activeBoard: doc, lastPersistedDoc: doc, editRevision: 0, persistedRevision: 0,
+    saveStatus: 'saved' as const, saveError: null,
+  };
+}
+
+// Undo/redo snapshots predate concurrent appends returned by the engine. Preserve
+// those objects in every snapshot so the next delta cannot treat them as deletions.
+function rebaseBoardHistory(attempt: MoodboardDocument, saved: MoodboardDocument, state: MoodboardState) {
+  const additions = <T extends { id: string }>(before: T[], after: T[]) => {
+    const submitted = new Set(before.map((item) => item.id));
+    return after.filter((item) => !submitted.has(item.id));
+  };
+  const nodes = additions(attempt.nodes, saved.nodes);
+  const connectors = additions(attempt.connectors, saved.connectors);
+  const ink = additions(attempt.inkStrokes, saved.inkStrokes);
+  if (!nodes.length && !connectors.length && !ink.length) return {};
+  const append = <T extends { id: string }>(items: T[], extra: T[]) => {
+    if (!extra.length) return items;
+    const ids = new Set(items.map((item) => item.id));
+    return [...items, ...extra.filter((item) => !ids.has(item.id))];
+  };
+  const rebase = (snapshot: MoodboardDocument) => ({
+    ...snapshot,
+    nodes: append(snapshot.nodes, nodes),
+    connectors: append(snapshot.connectors, connectors),
+    inkStrokes: append(snapshot.inkStrokes, ink),
+  });
+  return { historyPast: state.historyPast.map(rebase), historyFuture: state.historyFuture.map(rebase) };
+}
+
+async function drainSaves(): Promise<boolean> {
+  const store = useMoodboardStore;
+  while (dirty() || viewportDirty) {
+    const { activeBoard, lastPersistedDoc, editRevision } = store.getState();
+    if (!activeBoard || activeBoard.id === deletingId) return false;
+    const content = dirty();
+    const base = lastPersistedDoc?.id === activeBoard.id ? lastPersistedDoc : activeBoard;
+    const attempt = viewportDirty && latestViewportOverride?.boardId === activeBoard.id
+      ? { ...activeBoard, viewportCenter: latestViewportOverride.center, viewportZoom: latestViewportOverride.zoom }
+      : activeBoard;
     viewportDirty = false;
-    const latest = useMoodboardStore.getState().activeBoard;
-    if (latest && latestViewportOverride && latestViewportOverride.boardId === latest.id) {
-      await saveBoardViewport(latest, latestViewportOverride.center, latestViewportOverride.zoom);
-      return;
+    if (content) store.setState({ saveStatus: 'saving' });
+    try {
+      const saved = normalizeMoodboardDocument(await getTransport().saveBoard(attempt, base));
+      const live = store.getState();
+      if (live.activeBoard?.id !== activeBoard.id) return false;
+      // Newer edits descend from the submitted document, without remote additions.
+      // Only adopt the merged reply when no newer local revision exists.
+      if (live.editRevision !== editRevision) {
+        store.setState({ persistedRevision: editRevision, lastPersistedDoc: attempt });
+        continue;
+      }
+      store.setState({
+        ...rebaseBoardHistory(attempt, saved, live),
+        persistedRevision: editRevision, lastPersistedDoc: saved, activeBoard: saved,
+        saveStatus: 'saved', saveError: null, boards: upsertBoardSummary(live.boards, saved),
+      });
+      retryCount = 0;
+      syncDirtyFlag();
+    } catch (err) {
+      if (!content) continue;
+      const message = (err as { message?: string })?.message || String(err);
+      store.setState({ saveStatus: 'failed', saveError: message });
+      clearSaveTimers();
+      if (deletingId !== activeBoard.id) scheduleRetry();
+      return false;
     }
   }
-  if (inFlightSavePromise) {
-    await inFlightSavePromise;
+  return true;
+}
+
+function flushPendingBoardSaves(): Promise<boolean> {
+  clearSaveTimers();
+  if (inFlightSavePromise) return inFlightSavePromise;
+  if (!dirty() && !viewportDirty) return Promise.resolve(true);
+  const run = drainSaves().finally(() => { inFlightSavePromise = null; });
+  inFlightSavePromise = run;
+  return run;
+}
+
+function recordEdit(base: MoodboardDocument, immediate = false) {
+  const store = useMoodboardStore;
+  store.setState((s) => ({
+    editRevision: s.editRevision + 1,
+    lastPersistedDoc: s.lastPersistedDoc?.id === base.id ? s.lastPersistedDoc : base,
+    saveStatus: s.saveError || s.saveStatus === 'saving' ? s.saveStatus : 'dirty',
+  }));
+  syncDirtyFlag();
+  if (immediate || typeof window === 'undefined') {
+    void flushPendingBoardSaves();
+  } else if (!inFlightSavePromise && retryTimer === null) {
+    if (saveTimer !== null) window.clearTimeout(saveTimer);
+    saveTimer = window.setTimeout(() => void flushPendingBoardSaves(), 220);
   }
+}
+
+export function prepareBoardLeave(): boolean {
+  commitInlineDrafts();
+  return dirty();
+}
+
+function finishLeave(allow: boolean) {
+  const resolve = leavePending;
+  leavePending = null;
+  useMoodboardStore.setState({ showUnsavedGuard: false });
+  resolve?.(allow);
+  if (!allow && dirty()) scheduleRetry();
+}
+
+export function requestBoardLeave(): Promise<boolean> {
+  if (leavePending) return Promise.resolve(false);
+  if (!prepareBoardLeave()) return Promise.resolve(true);
+  return new Promise((resolve) => {
+    leavePending = resolve;
+    void flushPendingBoardSaves().then((ok) => {
+      if (ok && !dirty()) finishLeave(true);
+      else useMoodboardStore.setState({ showUnsavedGuard: true });
+    });
+  });
+}
+
+export async function requestHostExit(kind: import('../api/transport').GuardedExitKind) {
+  if (!(await requestBoardLeave())) return;
+  await hostSync;
+  if (!dirty() && !inlineDirty) await getTransport().completeGuardedExit(kind);
 }
 
 function ensureLifecycleFlushHooks() {
@@ -479,6 +540,10 @@ function ensureLifecycleFlushHooks() {
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState === 'hidden') {
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        retryTimer = null;
+        if (!useMoodboardStore.getState().saveError) void flushPendingBoardSaves();
+      } else if (useMoodboardStore.getState().saveError && !leavePending) {
         void flushPendingBoardSaves();
       }
     });
@@ -506,7 +571,16 @@ export interface MoodboardState {
   clipboardIsCut: boolean;
 
   fetchBoards: () => Promise<MoodboardSummary[]>;
-  flushPendingSaves: () => Promise<void>;
+  lastPersistedDoc: MoodboardDocument | null;
+  editRevision: number;
+  persistedRevision: number;
+  saveStatus: 'saved' | 'dirty' | 'saving' | 'failed';
+  saveError: string | null;
+  showUnsavedGuard: boolean;
+  flushPendingSaves: () => Promise<boolean>;
+  retrySaveNow: () => Promise<boolean>;
+  discardUnsavedChanges: () => void;
+  cancelLeave: () => void;
   openBoard: (id: string) => Promise<MoodboardDocument | null>;
   createBoard: (
     title: string,
@@ -570,7 +644,8 @@ export interface MoodboardState {
 
 export const useMoodboardStore = create<MoodboardState>((set, get) => ({
   boards: [],
-  activeBoard: null,
+  ...cleanBoard(null),
+  showUnsavedGuard: false,
   historyPast: [],
   historyFuture: [],
   selectedNodeIds: [],
@@ -608,24 +683,40 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     }
   },
 
-  async flushPendingSaves() {
-    await flushPendingBoardSaves();
+  flushPendingSaves: flushPendingBoardSaves,
+  async retrySaveNow() {
+    commitInlineDrafts();
+    const ok = await flushPendingBoardSaves();
+    if (ok && !dirty() && leavePending) finishLeave(true);
+    return ok;
   },
+  discardUnsavedChanges() {
+    if (inFlightSavePromise) return;
+    const doc = get().lastPersistedDoc;
+    set({ ...cleanBoard(doc), historyFuture: [], historyPast: [],
+      boards: doc ? upsertBoardSummary(get().boards, doc) : get().boards });
+    inlineDirty = false;
+    syncDirtyFlag();
+    finishLeave(true);
+  },
+  cancelLeave: () => finishLeave(false),
 
   async openBoard(id) {
     ensureLifecycleFlushHooks();
+    if (get().activeBoard?.id === id && (dirty() || inlineDirty)) return get().activeBoard;
+    if (!(await requestBoardLeave())) return null;
     const reqSeq = ++openBoardRequestSeq;
-    await flushPendingBoardSaves();
+    if (!(await flushPendingBoardSaves())) return null;
     if (reqSeq !== openBoardRequestSeq) return null;
     latestViewportOverride = null;
     viewportDirty = false;
     set({ openBoardFailedId: null, lastError: null });
     try {
       const raw = await getTransport().fetchBoard(id);
-      if (reqSeq !== openBoardRequestSeq) return null;
+      if (reqSeq !== openBoardRequestSeq || dirty() || inlineDirty) return null;
       if (!raw) {
         set({
-          activeBoard: null,
+          ...cleanBoard(null),
           openBoardFailedId: id,
           swappingNodeId: null,
           selectedNodeIds: [],
@@ -634,7 +725,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       }
       const doc = normalizeMoodboardDocument(raw);
       set({
-        activeBoard: doc,
+        ...cleanBoard(doc),
         historyPast: [],
         historyFuture: [],
         selectedNodeIds: [],
@@ -656,8 +747,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
 
   async createBoard(title, subtitle = '', mode = 'freeform') {
     ensureLifecycleFlushHooks();
+    if (!(await requestBoardLeave())) throw new DOMException('已取消离开', 'AbortError');
     await flushPendingBoardSaves();
-    openBoardRequestSeq += 1;
+    const requestSeq = ++openBoardRequestSeq;
     latestViewportOverride = null;
     viewportDirty = false;
     const now = msToCocoaSeconds(Date.now());
@@ -688,8 +780,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     try {
       const saved = normalizeMoodboardDocument(await getTransport().saveBoard(doc));
       await get().fetchBoards();
+      if (requestSeq !== openBoardRequestSeq || !(await requestBoardLeave())) throw new DOMException('已取消离开', 'AbortError');
       set({
-        activeBoard: saved,
+        ...cleanBoard(saved),
         historyPast: [],
         historyFuture: [],
         selectedNodeIds: [],
@@ -705,7 +798,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       });
       return saved;
     } catch (err) {
-      reportBoardError('创建情绪板失败', err);
+      if (!(err instanceof DOMException && err.name === 'AbortError')) reportBoardError('创建情绪板失败', err);
       throw err;
     }
   },
@@ -765,12 +858,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
   },
 
   async deleteBoard(id) {
-    if (pendingSave?.document.id === id) {
-      pendingSave = null;
-      if (saveTimer !== null && typeof window !== 'undefined') {
-        window.clearTimeout(saveTimer);
-        saveTimer = null;
-      }
+    if (get().activeBoard?.id === id) {
+      deletingId = id;
+      clearSaveTimers();
     }
     if (latestViewportOverride?.boardId === id) {
       latestViewportOverride = null;
@@ -793,7 +883,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       const coord = useCoordinatorStore.getState();
       if (get().activeBoard?.id === id) {
         set({
-          activeBoard: null,
+          ...cleanBoard(null),
           historyPast: [],
           historyFuture: [],
           selectedNodeIds: [],
@@ -811,6 +901,13 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       coord.pushToast({ message: '情绪板已删除', tone: 'info' });
     } catch (err) {
       reportBoardError('删除情绪板失败', err);
+    } finally {
+      if (deletingId === id) {
+        deletingId = null;
+        inlineDirty = false;
+        syncDirtyFlag();
+        if (dirty()) void flushPendingBoardSaves();
+      }
     }
   },
 
@@ -946,8 +1043,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
 
   async curateMoodboard(request) {
     ensureLifecycleFlushHooks();
+    if (!(await requestBoardLeave())) throw new DOMException('已取消离开', 'AbortError');
     await flushPendingBoardSaves();
-    openBoardRequestSeq += 1;
+    const requestSeq = ++openBoardRequestSeq;
     set({ curating: true, agentTrace: [], lastError: null });
     try {
       const proposal = await getTransport().curateMoodboard(request);
@@ -956,10 +1054,11 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       latestViewportOverride = null;
       viewportDirty = false;
       await get().fetchBoards();
+      if (requestSeq !== openBoardRequestSeq || !(await requestBoardLeave())) throw new DOMException('已取消离开', 'AbortError');
       set({
         curating: false,
         lastProposal: { ...proposal, draftDocument: saved },
-        activeBoard: saved,
+        ...cleanBoard(saved),
         candidatePool: Array.isArray(proposal.candidatePool) ? proposal.candidatePool : [],
         agentTrace: Array.isArray(proposal.agentTrace) ? proposal.agentTrace : [],
         activeBoardLastSummary: proposal.curatedSummary || null,
@@ -978,6 +1077,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ curating: false, lastError: msg });
+      if (err instanceof DOMException && err.name === 'AbortError') throw err;
       useCoordinatorStore.getState().pushToast({
         message: `智能策展失败：${msg}`,
         tone: 'error',
@@ -1136,11 +1236,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       historyFuture: recordUndo ? [] : s.historyFuture,
     }));
 
-    if (opts.immediateSave) {
-      void persistBoardImmediately(stamped, current);
-    } else {
-      schedulePersistBoard(stamped, current);
-    }
+    recordEdit(current, opts.immediateSave);
   },
 
   persistViewportQuietly(center, zoom) {
@@ -1161,11 +1257,10 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     viewportSaveTimer = window.setTimeout(() => {
       viewportSaveTimer = null;
       if (!viewportDirty) return;
-      if (pendingSave?.document.id === boardId) return;
+      if (dirty()) return;
       const latest = get().activeBoard;
       if (!latest || latest.id !== boardId) return;
-      viewportDirty = false;
-      void saveBoardViewport(latest, safeCenter, safeZoom);
+      void flushPendingBoardSaves();
     }, 480);
   },
 
@@ -1195,7 +1290,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       selectedNodeIds: selectedNodeIds.filter((id) => validIds.has(id)),
       swappingNodeId: swappingNodeId && validIds.has(swappingNodeId) ? swappingNodeId : null,
     }));
-    void persistBoardImmediately(prev, activeBoard);
+    recordEdit(activeBoard, true);
   },
 
   redo() {
@@ -1224,7 +1319,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       selectedNodeIds: selectedNodeIds.filter((id) => validIds.has(id)),
       swappingNodeId: swappingNodeId && validIds.has(swappingNodeId) ? swappingNodeId : null,
     }));
-    void persistBoardImmediately(next, activeBoard);
+    recordEdit(activeBoard, true);
   },
 
   swapNodeAsset(nodeId, replacementAssetId, assetsById) {
@@ -1580,3 +1675,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     get().mutateActiveBoard((doc) => tidyNodesInFreeform(doc, selected, assetsById));
   },
 }));
+
+setBoardLeaveGuard((resume) => {
+  if (!prepareBoardLeave()) return false;
+  void requestBoardLeave().then((allow) => { if (allow) resume(); });
+  return true;
+});

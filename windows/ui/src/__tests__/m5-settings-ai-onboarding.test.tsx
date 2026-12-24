@@ -225,8 +225,8 @@ describe('Charkle Windows M5 9-Pane Settings Overlay, Hybrid AI, TypeSafe Jev, E
     });
 
     // Step through and skip Onboarding cleanly
-    fireEvent.click(screen.getByRole('button', { name: /开始快速配置/ }));
-    expect(screen.getByText(/素材库保存在哪里？/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '下一步' }));
+    expect(screen.getByRole('button', { name: '开始使用' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /跳过引导/ }));
     await waitFor(() => {
       expect(screen.queryByTestId('onboarding-studio')).not.toBeInTheDocument();
