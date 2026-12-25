@@ -2,6 +2,25 @@ import { setBoardLeaveGuard } from './boardNavigation';
 import { create } from 'zustand';
 import { getTransport } from '../api/transport';
 import {
+  alignBoardNodes,
+  clampMoodboardZoom,
+  dealFrames,
+  distributeBoardNodes,
+  duplicateBoardNodes,
+  groupBoardNodes,
+  moveBoardNodeLayer,
+  nodeBoundingBox,
+  nudgeBoardNodes,
+  pasteBoardFragment,
+  reverseBoardConnector,
+  scaleBoardNodes,
+  ungroupBoardNodes,
+  type BoardAlignEdge,
+  type BoardDistributeAxis,
+  type BoardFragment,
+  type BoardLayerAction,
+} from '../features/moodboard/boardCommands';
+import {
   extractBoardPaletteFromAssets,
   freezeIntoFreeform,
   normalizeDegrees,
@@ -16,6 +35,7 @@ import {
   type BoardLayoutMode,
   type BoardNode,
   type BoardPoint,
+  type BoardRect,
   type GroupTint,
   type InkStroke,
   type MoodboardAgentStep,
@@ -29,7 +49,14 @@ import {
 import { useCoordinatorStore } from './coordinatorStore';
 import { useLibraryStore } from './libraryStore';
 
-const MAX_UNDO_HISTORY = 45;
+const MAX_UNDO_HISTORY = 80;
+const UNDO_COALESCE_WINDOW_MS = 1200;
+
+export interface MoodboardUndoMeta {
+  actionName?: string;
+  coalescingKey?: string;
+  timestamp: number;
+}
 
 function makeUuid(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -111,7 +138,7 @@ export function normalizeMoodboardDocument(doc: MoodboardDocument): MoodboardDoc
       ? doc.mode
       : { freeform: {} };
   const rawCenter = doc.viewportCenter ?? { x: 0, y: 0 };
-  const safeZoom = Math.max(0.2, Math.min(3.0, finiteOr(doc.viewportZoom, 1) || 1));
+  const safeZoom = clampMoodboardZoom(finiteOr(doc.viewportZoom, 1) || 1);
 
   const nodes = Array.isArray(doc.nodes)
     ? doc.nodes.filter((n): n is BoardNode => Boolean(n && n.id && n.kind)).map(normalizeNode)
@@ -181,6 +208,7 @@ let viewportDirty = false;
 let latestViewportOverride: { boardId: string; center: BoardPoint; zoom: number } | null = null;
 let inFlightSavePromise: Promise<boolean> | null = null;
 let openBoardRequestSeq = 0;
+let refinementGeneration = 0;
 let lifecycleFlushHooksInstalled = false;
 
 function resolveBoardCenter(doc: MoodboardDocument): BoardPoint {
@@ -193,9 +221,25 @@ function resolveBoardCenter(doc: MoodboardDocument): BoardPoint {
   return { x: 520, y: 340 };
 }
 
+function occupiedNonGroupRects(nodes: BoardNode[]): BoardRect[] {
+  return nodes.filter((n) => !('groupFrame' in n.kind)).map((n) => nodeBoundingBox(n));
+}
+
+export function makeDuplicateBoardTitle(sourceTitle: string, existingTitles: Iterable<string>): string {
+  const existing = new Set<string>();
+  for (const t of existingTitles) existing.add(t.trim());
+  const base = sourceTitle.trim() || '未命名情绪板';
+  const first = `${base} 副本`;
+  if (!existing.has(first)) return first;
+  for (let i = 2; i < 1000; i += 1) {
+    const candidate = `${base} 副本 ${i}`;
+    if (!existing.has(candidate)) return candidate;
+  }
+  return `${base} 副本 ${Date.now()}`;
+}
+
 /**
- * Pick a top-left origin centered on `desiredCenter` that cascades cleanly (+28px, +24px)
- * whenever an existing node already occupies the same spot (prevents invisible pixel-for-pixel stacking).
+ * Pick a non-overlapping frame centered on `desiredCenter` using `dealFrames` cluster placement.
  */
 function findNonOverlappingOrigin(
   nodes: BoardNode[],
@@ -203,23 +247,15 @@ function findNonOverlappingOrigin(
   width: number,
   height: number,
 ): BoardPoint {
-  const baseX = Math.round(desiredCenter.x - width * 0.5);
-  const baseY = Math.round(desiredCenter.y - height * 0.5);
-  let x = baseX;
-  let y = baseY;
-  for (let step = 0; step < 24; step += 1) {
-    const occupied = nodes.some(
-      (n) => Math.abs(n.frame.x - x) < 22 && Math.abs(n.frame.y - y) < 22,
-    );
-    if (!occupied) {
-      return { x, y };
-    }
-    const row = Math.floor((step + 1) / 8);
-    const col = (step + 1) % 8;
-    x = baseX + col * 28 + row * 18;
-    y = baseY + col * 24 - row * 12;
-  }
-  return { x, y };
+  const [placed] = dealFrames(
+    [{ width, height }],
+    desiredCenter,
+    occupiedNonGroupRects(nodes),
+    20,
+  );
+  return placed
+    ? { x: Math.round(placed.x), y: Math.round(placed.y) }
+    : { x: Math.round(desiredCenter.x - width * 0.5), y: Math.round(desiredCenter.y - height * 0.5) };
 }
 
 function reportBoardError(prefix: string, err: unknown) {
@@ -555,7 +591,10 @@ export interface MoodboardState {
   activeBoard: MoodboardDocument | null;
   historyPast: MoodboardDocument[];
   historyFuture: MoodboardDocument[];
+  historyPastMeta: MoodboardUndoMeta[];
+  historyFutureMeta: MoodboardUndoMeta[];
   selectedNodeIds: string[];
+  selectedConnectorId: string | null;
   swappingNodeId: string | null;
   candidatePool: ScoredAsset[];
   agentTrace: MoodboardAgentStep[];
@@ -569,6 +608,7 @@ export interface MoodboardState {
   lastError: string | null;
   clipboardAssetIds: string[];
   clipboardIsCut: boolean;
+  clipboardFragmentJson: string | null;
 
   fetchBoards: () => Promise<MoodboardSummary[]>;
   lastPersistedDoc: MoodboardDocument | null;
@@ -587,6 +627,7 @@ export interface MoodboardState {
     subtitle?: string,
     mode?: 'autoEditorial' | 'freeform',
   ) => Promise<MoodboardDocument>;
+  duplicateBoard: (id: string) => Promise<MoodboardDocument | null>;
   renameBoard: (id: string, title: string, subtitle?: string) => Promise<void>;
   deleteBoard: (id: string) => Promise<void>;
   setBoardPinnedOffline: (id: string, pinned: boolean) => Promise<void>;
@@ -594,21 +635,30 @@ export interface MoodboardState {
 
   // Studio editing, Undo/Redo, Curation, Palette & Swap
   setSelectedNodeIds: (ids: string[]) => void;
+  setSelectedConnectorId: (id: string | null) => void;
   setSwappingNodeId: (nodeId: string | null) => void;
   setBoardClipboard: (assetIds: string[], isCut: boolean) => void;
+  setBoardFragmentClipboard: (json: string | null) => void;
   pushAgentStep: (step: MoodboardAgentStep) => void;
   curateMoodboard: (request: MoodboardCurationRequest) => Promise<MoodboardProposal>;
   refineActiveBoard: (
     instruction: string,
     assetsById?: Map<string, AssetRecord>,
   ) => Promise<MoodboardProposal | null>;
+  cancelRefinement: () => void;
   mutateActiveBoard: (
     updater: (doc: MoodboardDocument) => MoodboardDocument,
-    opts?: { recordUndo?: boolean; immediateSave?: boolean },
+    opts?: {
+      recordUndo?: boolean;
+      immediateSave?: boolean;
+      actionName?: string;
+      coalescingKey?: string;
+    },
   ) => void;
   persistViewportQuietly: (center: BoardPoint, zoom: number) => void;
   undo: () => void;
   redo: () => void;
+  cancelEmptyNodeCreation: (nodeId: string, expectedActionName?: string) => void;
   swapNodeAsset: (
     nodeId: string,
     replacementAssetId: string,
@@ -621,11 +671,20 @@ export interface MoodboardState {
     asset?: AssetRecord | null,
     assetsById?: Map<string, AssetRecord>,
   ) => void;
-  addNoteNode: (style?: NoteStyle, point?: BoardPoint) => void;
+  addNoteNode: (
+    style?: NoteStyle,
+    point?: BoardPoint,
+    opts?: { empty?: boolean; actionName?: string },
+  ) => string;
   addGroupFrameNode: (tint?: GroupTint, point?: BoardPoint) => void;
   addPaletteStripNode: (point?: BoardPoint) => void;
   addConnector: (conn: Omit<BoardConnector, 'id' | 'updatedAt'>) => void;
   updateConnectorLabel: (connectorId: string, label: string | null) => void;
+  updateConnector: (
+    connectorId: string,
+    patch: Partial<Pick<BoardConnector, 'label' | 'colorHex' | 'dashed' | 'fromAnchor' | 'toAnchor'>>,
+  ) => void;
+  reverseConnector: (connectorId: string) => void;
   removeConnector: (connectorId: string) => void;
   addInkStroke: (stroke: Omit<InkStroke, 'id' | 'createdAt'>) => void;
   eraseInkAndConnectors: (strokeIds: string[], connectorIds: string[]) => void;
@@ -640,6 +699,19 @@ export interface MoodboardState {
     autoConfig?: Partial<AutoLayoutConfig>,
   ) => void;
   tidyActiveBoard: (assetsById: Map<string, AssetRecord>) => void;
+  alignSelectedNodes: (edge: BoardAlignEdge) => void;
+  distributeSelectedNodes: (axis: BoardDistributeAxis) => void;
+  moveSelectedLayer: (action: BoardLayerAction) => void;
+  scaleSelectedNodes: (factor: number, anchor: BoardPoint) => void;
+  groupSelectedNodes: (title?: string, tint?: GroupTint) => string | null;
+  ungroupSelectedNodes: () => void;
+  nudgeSelectedNodes: (dx: number, dy: number) => void;
+  duplicateSelectedNodes: (offset?: BoardPoint) => string[];
+  pasteBoardFragment: (
+    fragment: BoardFragment,
+    targetCenter?: BoardPoint | null,
+    assetsById?: Map<string, AssetRecord>,
+  ) => string[];
 }
 
 export const useMoodboardStore = create<MoodboardState>((set, get) => ({
@@ -648,7 +720,10 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
   showUnsavedGuard: false,
   historyPast: [],
   historyFuture: [],
+  historyPastMeta: [],
+  historyFutureMeta: [],
   selectedNodeIds: [],
+  selectedConnectorId: null,
   swappingNodeId: null,
   candidatePool: [],
   agentTrace: [],
@@ -662,6 +737,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
   lastError: null,
   clipboardAssetIds: [],
   clipboardIsCut: false,
+  clipboardFragmentJson: null,
 
   async fetchBoards() {
     set({ loading: true });
@@ -693,8 +769,14 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
   discardUnsavedChanges() {
     if (inFlightSavePromise) return;
     const doc = get().lastPersistedDoc;
-    set({ ...cleanBoard(doc), historyFuture: [], historyPast: [],
-      boards: doc ? upsertBoardSummary(get().boards, doc) : get().boards });
+    set({
+      ...cleanBoard(doc),
+      historyFuture: [],
+      historyPast: [],
+      historyPastMeta: [],
+      historyFutureMeta: [],
+      boards: doc ? upsertBoardSummary(get().boards, doc) : get().boards,
+    });
     inlineDirty = false;
     syncDirtyFlag();
     finishLeave(true);
@@ -706,11 +788,12 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     if (get().activeBoard?.id === id && (dirty() || inlineDirty)) return get().activeBoard;
     if (!(await requestBoardLeave())) return null;
     const reqSeq = ++openBoardRequestSeq;
+    refinementGeneration += 1;
     if (!(await flushPendingBoardSaves())) return null;
     if (reqSeq !== openBoardRequestSeq) return null;
     latestViewportOverride = null;
     viewportDirty = false;
-    set({ openBoardFailedId: null, lastError: null });
+    set({ openBoardFailedId: null, lastError: null, isRefiningActiveBoard: false, curating: false });
     try {
       const raw = await getTransport().fetchBoard(id);
       if (reqSeq !== openBoardRequestSeq || dirty() || inlineDirty) return null;
@@ -720,6 +803,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
           openBoardFailedId: id,
           swappingNodeId: null,
           selectedNodeIds: [],
+          selectedConnectorId: null,
         });
         return null;
       }
@@ -728,7 +812,10 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         ...cleanBoard(doc),
         historyPast: [],
         historyFuture: [],
+        historyPastMeta: [],
+        historyFutureMeta: [],
         selectedNodeIds: [],
+        selectedConnectorId: null,
         swappingNodeId: null,
         activeBoardAgentTrace: [],
         activeBoardLastSummary: null,
@@ -750,6 +837,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     if (!(await requestBoardLeave())) throw new DOMException('已取消离开', 'AbortError');
     await flushPendingBoardSaves();
     const requestSeq = ++openBoardRequestSeq;
+    refinementGeneration += 1;
     latestViewportOverride = null;
     viewportDirty = false;
     const now = msToCocoaSeconds(Date.now());
@@ -780,12 +868,17 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     try {
       const saved = normalizeMoodboardDocument(await getTransport().saveBoard(doc));
       await get().fetchBoards();
-      if (requestSeq !== openBoardRequestSeq || !(await requestBoardLeave())) throw new DOMException('已取消离开', 'AbortError');
+      if (requestSeq !== openBoardRequestSeq || !(await requestBoardLeave())) {
+        throw new DOMException('已取消离开', 'AbortError');
+      }
       set({
         ...cleanBoard(saved),
         historyPast: [],
         historyFuture: [],
+        historyPastMeta: [],
+        historyFutureMeta: [],
         selectedNodeIds: [],
+        selectedConnectorId: null,
         swappingNodeId: null,
         activeBoardAgentTrace: [],
         activeBoardLastSummary: null,
@@ -803,6 +896,65 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     }
   },
 
+  async duplicateBoard(id) {
+    ensureLifecycleFlushHooks();
+    await flushPendingBoardSaves();
+    try {
+      const active = get().activeBoard;
+      const raw = active?.id === id ? active : await getTransport().fetchBoard(id);
+      if (!raw) {
+        reportBoardError('复制情绪板失败', new Error('未找到该情绪板'));
+        return null;
+      }
+      const source = normalizeMoodboardDocument(raw);
+      const now = msToCocoaSeconds(Date.now());
+      const nodeIdMap = new Map<string, string>();
+      const clonedNodes = source.nodes.map((node) => {
+        const nextId = makeUuid();
+        nodeIdMap.set(node.id, nextId);
+        return { ...node, id: nextId, updatedAt: now };
+      });
+      const clonedConnectors: BoardConnector[] = [];
+      for (const conn of source.connectors) {
+        const fromNodeID = nodeIdMap.get(conn.fromNodeID);
+        const toNodeID = nodeIdMap.get(conn.toNodeID);
+        if (!fromNodeID || !toNodeID) continue;
+        clonedConnectors.push({ ...conn, id: makeUuid(), fromNodeID, toNodeID, updatedAt: now });
+      }
+      const clonedStrokes = source.inkStrokes.map((s) => ({
+        ...s,
+        id: makeUuid(),
+        createdAt: now,
+      }));
+      const title = makeDuplicateBoardTitle(
+        source.title,
+        get().boards.map((b) => b.title),
+      );
+      const cloneDoc: MoodboardDocument = {
+        ...source,
+        id: makeUuid(),
+        title,
+        nodes: clonedNodes,
+        connectors: clonedConnectors,
+        inkStrokes: clonedStrokes,
+        createdAt: now,
+        updatedAt: now,
+        updatedHLC: Date.now(),
+      };
+      const saved = normalizeMoodboardDocument(await getTransport().saveBoard(cloneDoc));
+      await get().fetchBoards();
+      useCoordinatorStore.getState().pushToast({
+        message: `已创建副本「${saved.title}」`,
+        tone: 'success',
+        durationMs: 2600,
+      });
+      return saved;
+    } catch (err) {
+      reportBoardError('复制情绪板失败', err);
+      return null;
+    }
+  },
+
   async renameBoard(id, title, subtitle) {
     ensureLifecycleFlushHooks();
     await flushPendingBoardSaves();
@@ -815,7 +967,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       if (nextTitle === active.title && nextSubtitle === active.subtitle) return;
       get().mutateActiveBoard(
         (doc) => ({ ...doc, title: nextTitle, subtitle: nextSubtitle }),
-        { recordUndo: true, immediateSave: true },
+        { recordUndo: true, immediateSave: true, actionName: '编辑标题', coalescingKey: 'boardHeader' },
       );
       if (!(await inFlightSavePromise)) return;
       useCoordinatorStore.getState().pushToast({
@@ -872,6 +1024,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     }
     if (get().activeBoard?.id === id || get().openBoardFailedId === id) {
       openBoardRequestSeq += 1;
+      refinementGeneration += 1;
     }
     // Wait for any already-dispatched save RPC to settle so it cannot resurrect the deleted board
     if (inFlightSavePromise) {
@@ -886,7 +1039,10 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
           ...cleanBoard(null),
           historyPast: [],
           historyFuture: [],
+          historyPastMeta: [],
+          historyFutureMeta: [],
           selectedNodeIds: [],
+          selectedConnectorId: null,
           swappingNodeId: null,
           activeBoardAgentTrace: [],
           activeBoardLastSummary: null,
@@ -951,7 +1107,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       const maxZ = nextNodes.reduce((m, n) => Math.max(m, n.zIndex), 0);
       const baseCenter = resolveBoardCenter(doc);
 
-      assetIds.forEach((assetId, idx) => {
+      const sizes = assetIds.map((assetId) => {
         const asset = resolvedAssets.get(assetId) ?? null;
         const ratio =
           asset && asset.pixelWidth > 0 && asset.pixelHeight > 0
@@ -959,7 +1115,18 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
             : 1.25;
         const width = 240;
         const height = Math.round(width / ratio);
-        const origin = findNonOverlappingOrigin(nextNodes, baseCenter, width, height);
+        return { width, height };
+      });
+      const dealt = dealFrames(sizes, baseCenter, occupiedNonGroupRects(nextNodes), 20);
+
+      assetIds.forEach((assetId, idx) => {
+        const asset = resolvedAssets.get(assetId) ?? null;
+        const frame = dealt[idx] ?? {
+          x: Math.round(baseCenter.x - sizes[idx].width * 0.5 + idx * 24),
+          y: Math.round(baseCenter.y - sizes[idx].height * 0.5 + idx * 20),
+          width: sizes[idx].width,
+          height: sizes[idx].height,
+        };
         nextNodes.push({
           id: makeUuid(),
           kind: {
@@ -972,7 +1139,12 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
                 : true,
             },
           },
-          frame: { x: origin.x, y: origin.y, width, height },
+          frame: {
+            x: Math.round(frame.x),
+            y: Math.round(frame.y),
+            width: Math.round(frame.width),
+            height: Math.round(frame.height),
+          },
           zIndex: maxZ + idx + 1,
           rotationDegrees: 0,
           flipHorizontal: false,
@@ -993,7 +1165,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         resolvedAssets,
       );
       if (raw === active && get().activeBoard === active) {
-        get().mutateActiveBoard(() => updatedDoc, { immediateSave: true });
+        get().mutateActiveBoard(() => updatedDoc, { immediateSave: true, actionName: '添加素材' });
         if (!(await inFlightSavePromise)) return;
       } else {
         const saved = normalizeMoodboardDocument(await getTransport().saveBoard(updatedDoc, doc));
@@ -1010,7 +1182,18 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
   },
 
   setSelectedNodeIds(ids) {
-    set({ selectedNodeIds: Array.from(new Set(ids)) });
+    const unique = Array.from(new Set(ids));
+    set((s) => ({
+      selectedNodeIds: unique,
+      selectedConnectorId: unique.length > 0 ? null : s.selectedConnectorId,
+    }));
+  },
+
+  setSelectedConnectorId(id) {
+    set((s) => ({
+      selectedConnectorId: id,
+      selectedNodeIds: id ? [] : s.selectedNodeIds,
+    }));
   },
 
   setSwappingNodeId(nodeId) {
@@ -1019,6 +1202,10 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
 
   setBoardClipboard(assetIds, isCut) {
     set({ clipboardAssetIds: Array.from(new Set(assetIds)), clipboardIsCut: isCut });
+  },
+
+  setBoardFragmentClipboard(json) {
+    set({ clipboardFragmentJson: json });
   },
 
   pushAgentStep(step) {
@@ -1046,6 +1233,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     if (!(await requestBoardLeave())) throw new DOMException('已取消离开', 'AbortError');
     await flushPendingBoardSaves();
     const requestSeq = ++openBoardRequestSeq;
+    refinementGeneration += 1;
     set({ curating: true, agentTrace: [], lastError: null });
     try {
       const proposal = await getTransport().curateMoodboard(request);
@@ -1054,7 +1242,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       latestViewportOverride = null;
       viewportDirty = false;
       await get().fetchBoards();
-      if (requestSeq !== openBoardRequestSeq || !(await requestBoardLeave())) throw new DOMException('已取消离开', 'AbortError');
+      if (requestSeq !== openBoardRequestSeq || !(await requestBoardLeave())) {
+        throw new DOMException('已取消离开', 'AbortError');
+      }
       set({
         curating: false,
         lastProposal: { ...proposal, draftDocument: saved },
@@ -1064,7 +1254,10 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         activeBoardLastSummary: proposal.curatedSummary || null,
         historyPast: [],
         historyFuture: [],
+        historyPastMeta: [],
+        historyFutureMeta: [],
         selectedNodeIds: [],
+        selectedConnectorId: null,
         swappingNodeId: null,
       });
       useCoordinatorStore.getState().setActiveMoodboardId(saved.id);
@@ -1086,10 +1279,18 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     }
   },
 
+  cancelRefinement() {
+    refinementGeneration += 1;
+    set({ isRefiningActiveBoard: false, curating: false });
+  },
+
   async refineActiveBoard(instruction, assetsById) {
     const currentBoard = get().activeBoard;
     const trimmed = instruction.trim();
     if (!currentBoard || !trimmed || get().isRefiningActiveBoard) return null;
+
+    const generation = ++refinementGeneration;
+    const startEditRevision = get().editRevision;
 
     set({
       isRefiningActiveBoard: true,
@@ -1131,11 +1332,30 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
 
     try {
       const proposal = await getTransport().curateMoodboard(request);
+      if (generation !== refinementGeneration) {
+        return null;
+      }
       // Guard against the user switching or closing the active board while AI refinement was in flight
       if (get().activeBoard?.id !== currentBoard.id) {
         set({ isRefiningActiveBoard: false, curating: false });
         return null;
       }
+      // Guard against concurrent manual edits made while AI refinement was in flight
+      if (get().editRevision !== startEditRevision) {
+        const msg = '精修期间画布已有新改动，已跳过覆盖以保护你的修改';
+        set({
+          isRefiningActiveBoard: false,
+          curating: false,
+          lastError: msg,
+        });
+        useCoordinatorStore.getState().pushToast({
+          message: msg,
+          tone: 'warning',
+          durationMs: 4200,
+        });
+        return null;
+      }
+
       const nextDraft = normalizeMoodboardDocument({
         ...proposal.draftDocument,
         id: currentBoard.id,
@@ -1155,7 +1375,11 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       });
 
       if (nextDraft.nodes.length > 0) {
-        get().mutateActiveBoard(() => nextDraft, { recordUndo: true, immediateSave: true });
+        get().mutateActiveBoard(() => nextDraft, {
+          recordUndo: true,
+          immediateSave: true,
+          actionName: 'AI 策展微调',
+        });
         if (assetsById && nextDraft.extractedPalette.length === 0) {
           get().syncBoardPalette(assetsById);
         }
@@ -1171,6 +1395,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       }
       return proposal;
     } catch (err) {
+      if (generation !== refinementGeneration) {
+        return null;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const stillOnBoard = get().activeBoard?.id === currentBoard.id;
       set({
@@ -1219,22 +1446,68 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       };
     }
 
+    const nowMs = Date.now();
     const stamped: MoodboardDocument = {
       ...updated,
       viewportCenter,
       viewportZoom,
-      updatedAt: msToCocoaSeconds(Date.now()),
-      updatedHLC: Date.now(),
+      updatedAt: msToCocoaSeconds(nowMs),
+      updatedHLC: nowMs,
     };
 
-    set((s) => ({
-      activeBoard: stamped,
-      boards: upsertBoardSummary(s.boards, stamped),
-      historyPast: recordUndo
-        ? [...s.historyPast.slice(-(MAX_UNDO_HISTORY - 1)), current]
-        : s.historyPast,
-      historyFuture: recordUndo ? [] : s.historyFuture,
-    }));
+    set((s) => {
+      if (!recordUndo) {
+        return {
+          activeBoard: stamped,
+          boards: upsertBoardSummary(s.boards, stamped),
+        };
+      }
+      // Keep parallel meta arrays aligned even if tests reset historyPast directly
+      const alignedMeta: MoodboardUndoMeta[] =
+        s.historyPastMeta.length === s.historyPast.length
+          ? s.historyPastMeta
+          : s.historyPast.map(() => ({ timestamp: 0 }));
+      const topMeta = alignedMeta[alignedMeta.length - 1];
+      const canCoalesce = Boolean(
+        opts.coalescingKey &&
+          topMeta?.coalescingKey &&
+          topMeta.coalescingKey === opts.coalescingKey &&
+          nowMs - topMeta.timestamp <= UNDO_COALESCE_WINDOW_MS &&
+          s.historyPast.length > 0,
+      );
+      if (canCoalesce) {
+        const nextMeta = [...alignedMeta];
+        nextMeta[nextMeta.length - 1] = {
+          actionName: opts.actionName ?? topMeta?.actionName,
+          coalescingKey: opts.coalescingKey,
+          timestamp: nowMs,
+        };
+        return {
+          activeBoard: stamped,
+          boards: upsertBoardSummary(s.boards, stamped),
+          historyPastMeta: nextMeta,
+          historyFuture: [],
+          historyFutureMeta: [],
+        };
+      }
+      const nextPast = [...s.historyPast.slice(-(MAX_UNDO_HISTORY - 1)), current];
+      const nextPastMeta = [
+        ...alignedMeta.slice(-(MAX_UNDO_HISTORY - 1)),
+        {
+          actionName: opts.actionName,
+          coalescingKey: opts.coalescingKey,
+          timestamp: nowMs,
+        },
+      ];
+      return {
+        activeBoard: stamped,
+        boards: upsertBoardSummary(s.boards, stamped),
+        historyPast: nextPast,
+        historyPastMeta: nextPastMeta,
+        historyFuture: [],
+        historyFutureMeta: [],
+      };
+    });
 
     recordEdit(current, opts.immediateSave);
   },
@@ -1247,7 +1520,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       x: finiteOr(center.x, current.viewportCenter.x),
       y: finiteOr(center.y, current.viewportCenter.y),
     };
-    const safeZoom = Math.max(0.2, Math.min(3.0, finiteOr(zoom, current.viewportZoom)));
+    const safeZoom = clampMoodboardZoom(finiteOr(zoom, current.viewportZoom));
     const boardId = current.id;
     latestViewportOverride = { boardId, center: safeCenter, zoom: safeZoom };
     viewportDirty = true;
@@ -1265,61 +1538,157 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
   },
 
   undo() {
-    const { historyPast, activeBoard, historyFuture, selectedNodeIds, swappingNodeId } = get();
+    const {
+      historyPast,
+      historyPastMeta,
+      activeBoard,
+      historyFuture,
+      historyFutureMeta,
+      selectedNodeIds,
+      selectedConnectorId,
+      swappingNodeId,
+    } = get();
     if (!activeBoard || historyPast.length === 0) return;
     const prevBase = historyPast[historyPast.length - 1];
-    const preserveVp =
+    const alignedPastMeta: MoodboardUndoMeta[] =
+      historyPastMeta.length === historyPast.length
+        ? historyPastMeta
+        : historyPast.map(() => ({ timestamp: 0 }));
+    const alignedFutureMeta: MoodboardUndoMeta[] =
+      historyFutureMeta.length === historyFuture.length
+        ? historyFutureMeta
+        : historyFuture.map(() => ({ timestamp: 0 }));
+    const poppedMeta = alignedPastMeta[alignedPastMeta.length - 1] ?? { timestamp: Date.now() };
+
+    const liveViewport =
       latestViewportOverride && latestViewportOverride.boardId === prevBase.id
         ? {
             viewportCenter: latestViewportOverride.center,
             viewportZoom: latestViewportOverride.zoom,
           }
-        : {};
+        : {
+            viewportCenter: activeBoard.viewportCenter,
+            viewportZoom: activeBoard.viewportZoom,
+          };
+    const nowMs = Date.now();
     const prev: MoodboardDocument = {
       ...prevBase,
-      ...preserveVp,
-      updatedAt: msToCocoaSeconds(Date.now()),
-      updatedHLC: Date.now(),
+      ...liveViewport,
+      pinnedOffline: activeBoard.pinnedOffline,
+      candidateAssetIDs: activeBoard.candidateAssetIDs,
+      updatedAt: msToCocoaSeconds(nowMs),
+      updatedHLC: nowMs,
     };
     const validIds = new Set(prev.nodes.map((n) => n.id));
+    const validConnIds = new Set(prev.connectors.map((c) => c.id));
     set((s) => ({
       activeBoard: prev,
       boards: upsertBoardSummary(s.boards, prev),
       historyPast: historyPast.slice(0, -1),
+      historyPastMeta: alignedPastMeta.slice(0, -1),
       historyFuture: [activeBoard, ...historyFuture].slice(0, MAX_UNDO_HISTORY),
+      historyFutureMeta: [poppedMeta, ...alignedFutureMeta].slice(0, MAX_UNDO_HISTORY),
       selectedNodeIds: selectedNodeIds.filter((id) => validIds.has(id)),
+      selectedConnectorId:
+        selectedConnectorId && validConnIds.has(selectedConnectorId) ? selectedConnectorId : null,
       swappingNodeId: swappingNodeId && validIds.has(swappingNodeId) ? swappingNodeId : null,
     }));
     recordEdit(activeBoard, true);
   },
 
   redo() {
-    const { historyPast, activeBoard, historyFuture, selectedNodeIds, swappingNodeId } = get();
+    const {
+      historyPast,
+      historyPastMeta,
+      activeBoard,
+      historyFuture,
+      historyFutureMeta,
+      selectedNodeIds,
+      selectedConnectorId,
+      swappingNodeId,
+    } = get();
     if (!activeBoard || historyFuture.length === 0) return;
     const nextBase = historyFuture[0];
-    const preserveVp =
+    const alignedPastMeta: MoodboardUndoMeta[] =
+      historyPastMeta.length === historyPast.length
+        ? historyPastMeta
+        : historyPast.map(() => ({ timestamp: 0 }));
+    const alignedFutureMeta: MoodboardUndoMeta[] =
+      historyFutureMeta.length === historyFuture.length
+        ? historyFutureMeta
+        : historyFuture.map(() => ({ timestamp: 0 }));
+    const shiftedMeta = alignedFutureMeta[0] ?? { timestamp: Date.now() };
+
+    const liveViewport =
       latestViewportOverride && latestViewportOverride.boardId === nextBase.id
         ? {
             viewportCenter: latestViewportOverride.center,
             viewportZoom: latestViewportOverride.zoom,
           }
-        : {};
+        : {
+            viewportCenter: activeBoard.viewportCenter,
+            viewportZoom: activeBoard.viewportZoom,
+          };
+    const nowMs = Date.now();
     const next: MoodboardDocument = {
       ...nextBase,
-      ...preserveVp,
-      updatedAt: msToCocoaSeconds(Date.now()),
-      updatedHLC: Date.now(),
+      ...liveViewport,
+      pinnedOffline: activeBoard.pinnedOffline,
+      candidateAssetIDs: activeBoard.candidateAssetIDs,
+      updatedAt: msToCocoaSeconds(nowMs),
+      updatedHLC: nowMs,
     };
     const validIds = new Set(next.nodes.map((n) => n.id));
+    const validConnIds = new Set(next.connectors.map((c) => c.id));
     set((s) => ({
       activeBoard: next,
       boards: upsertBoardSummary(s.boards, next),
       historyPast: [...historyPast, activeBoard].slice(-MAX_UNDO_HISTORY),
+      historyPastMeta: [...alignedPastMeta, shiftedMeta].slice(-MAX_UNDO_HISTORY),
       historyFuture: historyFuture.slice(1),
+      historyFutureMeta: alignedFutureMeta.slice(1),
       selectedNodeIds: selectedNodeIds.filter((id) => validIds.has(id)),
+      selectedConnectorId:
+        selectedConnectorId && validConnIds.has(selectedConnectorId) ? selectedConnectorId : null,
       swappingNodeId: swappingNodeId && validIds.has(swappingNodeId) ? swappingNodeId : null,
     }));
     recordEdit(activeBoard, true);
+  },
+
+  cancelEmptyNodeCreation(nodeId, expectedActionName) {
+    const state = get();
+    const current = state.activeBoard;
+    if (!current || !current.nodes.some((n) => n.id === nodeId)) return;
+
+    // Pop matching ghost undo snapshot if the top entry was the creation of this node
+    set((s) => {
+      const topSnap = s.historyPast[s.historyPast.length - 1];
+      const topMeta = s.historyPastMeta[s.historyPastMeta.length - 1];
+      const matchesAction =
+        !expectedActionName || !topMeta?.actionName || topMeta.actionName === expectedActionName;
+      const shouldPopTop =
+        Boolean(topSnap) && matchesAction && !topSnap.nodes.some((n) => n.id === nodeId);
+      return {
+        selectedNodeIds: s.selectedNodeIds.filter((id) => id !== nodeId),
+        ...(shouldPopTop
+          ? {
+              historyPast: s.historyPast.slice(0, -1),
+              historyPastMeta: s.historyPastMeta.slice(0, -1),
+            }
+          : {}),
+      };
+    });
+
+    get().mutateActiveBoard(
+      (doc) => ({
+        ...doc,
+        nodes: doc.nodes.filter((n) => n.id !== nodeId),
+        connectors: doc.connectors.filter(
+          (c) => c.fromNodeID !== nodeId && c.toNodeID !== nodeId,
+        ),
+      }),
+      { recordUndo: false, immediateSave: true },
+    );
   },
 
   swapNodeAsset(nodeId, replacementAssetId, assetsById) {
@@ -1356,7 +1725,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         };
         return applySyncedPaletteToDoc(nextDoc, resolvedAssets);
       },
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '替换素材' },
     );
 
     set({ swappingNodeId: null });
@@ -1429,13 +1798,14 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
           resolvedAssets,
         );
       },
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '添加素材' },
     );
   },
 
-  addNoteNode(style = 'warm', point) {
+  addNoteNode(style = 'warm', point, opts) {
     const now = msToCocoaSeconds(Date.now());
     const id = makeUuid();
+    const isEmpty = Boolean(opts?.empty);
     get().mutateActiveBoard(
       (doc) => {
         const maxOrder = doc.nodes.reduce((m, n) => Math.max(m, n.editorialOrder), -1);
@@ -1446,8 +1816,8 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
           id,
           kind: {
             note: {
-              title: '灵感便签',
-              text: '记录构图、材质、光影或排版思路…',
+              title: isEmpty ? null : '灵感便签',
+              text: isEmpty ? '' : '记录构图、材质、光影或排版思路…',
               style,
               fontSize: 14,
             },
@@ -1463,9 +1833,10 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         };
         return { ...doc, nodes: [...doc.nodes, node] };
       },
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: opts?.actionName ?? '新增便签' },
     );
-    set({ selectedNodeIds: [id] });
+    set({ selectedNodeIds: [id], selectedConnectorId: null });
+    return id;
   },
 
   addGroupFrameNode(tint = 'sand', point) {
@@ -1491,9 +1862,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         };
         return { ...doc, nodes: [node, ...doc.nodes] };
       },
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '添加分组' },
     );
-    set({ selectedNodeIds: [id] });
+    set({ selectedNodeIds: [id], selectedConnectorId: null });
   },
 
   addPaletteStripNode(point) {
@@ -1531,9 +1902,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         };
         return { ...doc, nodes: [...doc.nodes, node] };
       },
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '添加色卡条' },
     );
-    set({ selectedNodeIds: [id] });
+    set({ selectedNodeIds: [id], selectedConnectorId: null });
   },
 
   addConnector(conn) {
@@ -1543,7 +1914,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         ...doc,
         connectors: [...doc.connectors, { ...conn, id: makeUuid(), updatedAt: now }],
       }),
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '添加连线' },
     );
   },
 
@@ -1558,7 +1929,36 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
             : c,
         ),
       }),
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '编辑连线标签' },
+    );
+  },
+
+  updateConnector(connectorId, patch) {
+    get().mutateActiveBoard(
+      (doc) => ({
+        ...doc,
+        connectors: doc.connectors.map((c) =>
+          c.id === connectorId
+            ? {
+                ...c,
+                ...patch,
+                label:
+                  patch.label !== undefined
+                    ? (patch.label?.trim() ? patch.label.trim() : null)
+                    : c.label,
+                updatedAt: msToCocoaSeconds(Date.now()),
+              }
+            : c,
+        ),
+      }),
+      { recordUndo: true, immediateSave: true, actionName: '编辑连线' },
+    );
+  },
+
+  reverseConnector(connectorId) {
+    get().mutateActiveBoard(
+      (doc) => reverseBoardConnector(doc, connectorId),
+      { recordUndo: true, immediateSave: true, actionName: '反转连线方向' },
     );
   },
 
@@ -1568,8 +1968,11 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         ...doc,
         connectors: doc.connectors.filter((c) => c.id !== connectorId),
       }),
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '删除连线' },
     );
+    set((s) => ({
+      selectedConnectorId: s.selectedConnectorId === connectorId ? null : s.selectedConnectorId,
+    }));
   },
 
   addInkStroke(stroke) {
@@ -1587,7 +1990,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
           },
         ],
       }),
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '手绘批注' },
     );
   },
 
@@ -1601,7 +2004,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         inkStrokes: doc.inkStrokes.filter((s) => !dropStrokes.has(s.id)),
         connectors: doc.connectors.filter((c) => !dropConns.has(c.id)),
       }),
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '擦除批注' },
     );
   },
 
@@ -1624,7 +2027,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         };
         return applySyncedPaletteToDoc(filteredDoc, resolvedAssets);
       },
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '删除节点' },
     );
     set((s) => ({
       selectedNodeIds: s.selectedNodeIds.filter((id) => !drop.has(id)),
@@ -1666,13 +2069,138 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
           },
         };
       },
-      { recordUndo: true, immediateSave: true },
+      { recordUndo: true, immediateSave: true, actionName: '切换画布模式' },
     );
   },
 
   tidyActiveBoard(assetsById) {
     const selected = new Set(get().selectedNodeIds);
-    get().mutateActiveBoard((doc) => tidyNodesInFreeform(doc, selected, assetsById));
+    get().mutateActiveBoard(
+      (doc) => tidyNodesInFreeform(doc, selected, assetsById),
+      { recordUndo: true, immediateSave: true, actionName: '整理画布' },
+    );
+  },
+
+  alignSelectedNodes(edge) {
+    const ids = new Set(get().selectedNodeIds);
+    if (ids.size < 2) return;
+    get().mutateActiveBoard(
+      (doc) => alignBoardNodes(doc, ids, edge),
+      { recordUndo: true, immediateSave: true, actionName: '对齐节点' },
+    );
+  },
+
+  distributeSelectedNodes(axis) {
+    const ids = new Set(get().selectedNodeIds);
+    if (ids.size < 3) return;
+    get().mutateActiveBoard(
+      (doc) => distributeBoardNodes(doc, ids, axis),
+      { recordUndo: true, immediateSave: true, actionName: '分布节点' },
+    );
+  },
+
+  moveSelectedLayer(action) {
+    const ids = new Set(get().selectedNodeIds);
+    if (ids.size === 0) return;
+    get().mutateActiveBoard(
+      (doc) => moveBoardNodeLayer(doc, ids, action),
+      { recordUndo: true, immediateSave: true, actionName: '调整图层顺序' },
+    );
+  },
+
+  scaleSelectedNodes(factor, anchor) {
+    const ids = new Set(get().selectedNodeIds);
+    if (ids.size === 0) return;
+    get().mutateActiveBoard(
+      (doc) => scaleBoardNodes(doc, ids, factor, anchor),
+      { recordUndo: true, immediateSave: true, actionName: '缩放选区' },
+    );
+  },
+
+  groupSelectedNodes(title = '新建分组', tint = 'neutral') {
+    const current = get().activeBoard;
+    const ids = new Set(get().selectedNodeIds);
+    if (!current || ids.size === 0) return null;
+    const result = groupBoardNodes(current, ids, title, tint);
+    if ('error' in result) {
+      if (result.error === 'nested-group') {
+        useCoordinatorStore.getState().pushToast({
+          message: '暂不支持在分组内再嵌套分组',
+          tone: 'info',
+          durationMs: 2400,
+        });
+      }
+      return null;
+    }
+    get().mutateActiveBoard(() => result.doc, {
+      recordUndo: true,
+      immediateSave: true,
+      actionName: '编组',
+    });
+    set({ selectedNodeIds: [result.groupId], selectedConnectorId: null });
+    return result.groupId;
+  },
+
+  ungroupSelectedNodes() {
+    const current = get().activeBoard;
+    const ids = new Set(get().selectedNodeIds);
+    if (!current || ids.size === 0) return;
+    const hasGroup = current.nodes.some((n) => ids.has(n.id) && 'groupFrame' in n.kind);
+    if (!hasGroup) return;
+    get().mutateActiveBoard(
+      (doc) => ungroupBoardNodes(doc, ids),
+      { recordUndo: true, immediateSave: true, actionName: '取消编组' },
+    );
+    set((s) => ({
+      selectedNodeIds: s.selectedNodeIds.filter(
+        (id) => !current.nodes.some((n) => n.id === id && 'groupFrame' in n.kind),
+      ),
+    }));
+  },
+
+  nudgeSelectedNodes(dx, dy) {
+    const ids = new Set(get().selectedNodeIds);
+    if (ids.size === 0 || (dx === 0 && dy === 0)) return;
+    get().mutateActiveBoard(
+      (doc) => nudgeBoardNodes(doc, ids, dx, dy),
+      {
+        recordUndo: true,
+        immediateSave: false,
+        actionName: '微调位置',
+        coalescingKey: 'canvas-nudge',
+      },
+    );
+  },
+
+  duplicateSelectedNodes(offset = { x: 24, y: 24 }) {
+    const current = get().activeBoard;
+    const ids = new Set(get().selectedNodeIds);
+    if (!current || ids.size === 0) return [];
+    const { doc, pastedIds } = duplicateBoardNodes(current, ids, offset);
+    if (pastedIds.length === 0) return [];
+    const resolvedAssets = resolveAssetsMap();
+    get().mutateActiveBoard(() => applySyncedPaletteToDoc(doc, resolvedAssets), {
+      recordUndo: true,
+      immediateSave: true,
+      actionName: '创建副本',
+    });
+    set({ selectedNodeIds: pastedIds, selectedConnectorId: null });
+    return pastedIds;
+  },
+
+  pasteBoardFragment(fragment, targetCenter, assetsById) {
+    const current = get().activeBoard;
+    if (!current || fragment.nodes.length === 0) return [];
+    const { doc, pastedIds } = pasteBoardFragment(current, fragment, targetCenter);
+    if (pastedIds.length === 0) return [];
+    const resolvedAssets = resolveAssetsMap(assetsById);
+    get().mutateActiveBoard(() => applySyncedPaletteToDoc(doc, resolvedAssets), {
+      recordUndo: true,
+      immediateSave: true,
+      actionName: '粘贴画布元素',
+    });
+    set({ selectedNodeIds: pastedIds, selectedConnectorId: null });
+    return pastedIds;
   },
 }));
 

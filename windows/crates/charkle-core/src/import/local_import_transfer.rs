@@ -398,19 +398,85 @@ impl LocalImportTransfer {
         report
     }
 
-    /// Formats the canonical Chinese move summary (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §5.2.4).
-    pub fn format_move_summary(report: LocalImportMoveReport) -> String {
-        let mut parts = vec![format!("已把 {} 项原文件移到废纸篓", report.moved)];
+    /// Formats the canonical Chinese move summary (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §5.2.4
+    /// & macOS `305de02`), preserving an optional import destination prefix (`imported_summary`)
+    /// so users never confuse moving source files to the OS Recycle Bin with trashing imported assets.
+    pub fn format_move_summary_with_prefix(
+        report: LocalImportMoveReport,
+        imported_summary: Option<&str>,
+    ) -> String {
+        let prefix = imported_summary.map(str::trim).filter(|s| !s.is_empty());
+        let has_unmoved = report.unverified > 0 || report.failed > 0;
+
+        if !has_unmoved {
+            if report.moved > 0 {
+                if let Some(p) = prefix {
+                    return format!("{p}，原文件已移至系统回收站");
+                }
+                return format!("已导入素材，{} 项原文件已移至系统回收站", report.moved);
+            }
+            return prefix.unwrap_or("已导入素材").to_string();
+        }
+
+        let mut details: Vec<String> = Vec::new();
+        if report.moved > 0 {
+            details.push(format!("{} 项原文件已移至系统回收站", report.moved));
+        }
         if report.unverified > 0 {
-            parts.push(format!(
+            details.push(format!(
                 "{} 项与导入内容不一致，已保留原文件",
                 report.unverified
             ));
         }
         if report.failed > 0 {
-            parts.push(format!("{} 项无法移到废纸篓，已保留原文件", report.failed));
+            details.push(format!(
+                "{} 项无法移至系统回收站，已保留原文件",
+                report.failed
+            ));
         }
-        parts.join("；")
+        let detail_text = details.join("；");
+        if let Some(p) = prefix {
+            format!("{p}；{detail_text}")
+        } else {
+            format!("已导入素材；{detail_text}")
+        }
+    }
+
+    /// Formats the canonical Chinese link-import summary while preserving an optional import
+    /// destination prefix (matching macOS `305de02`).
+    pub fn format_link_summary_with_prefix(
+        linked_count: usize,
+        copied_count: usize,
+        imported_summary: Option<&str>,
+    ) -> Option<String> {
+        let prefix = imported_summary.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(p) = prefix {
+            if linked_count > 0 && copied_count == 0 {
+                return Some(format!("{p}，已连接原文件"));
+            } else if linked_count > 0 {
+                return Some(format!(
+                    "{p}（{linked_count} 项已连接，{copied_count} 项已复制）"
+                ));
+            } else {
+                return Some(p.to_string());
+            }
+        }
+        if linked_count > 0 && copied_count == 0 {
+            Some(format!(
+                "已连接导入 {linked_count} 项素材，原文件保留在原目录"
+            ))
+        } else if linked_count > 0 {
+            Some(format!(
+                "已连接导入 {linked_count} 项素材，其余 {copied_count} 项已复制入库"
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Formats the canonical Chinese move summary without a custom destination prefix.
+    pub fn format_move_summary(report: LocalImportMoveReport) -> String {
+        Self::format_move_summary_with_prefix(report, None)
     }
 }
 

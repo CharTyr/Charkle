@@ -10,8 +10,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **macOS 原生端** | `Sources/` | **`v1.6.1`**（Build 15） | Swift 6.2 · SwiftUI + AppKit + Metal · `CharkleCore` | `Charkle-*-arm64.dmg` + 应用内自更新 |
 | **iOS / iPadOS 原生端** | `ios/` | **`v1.6.1`**（Build 15） | Swift 6.2 · SwiftUI + UIKit · 共享 `CharkleCore` | Xcode / TestFlight / IPA |
-| **Windows 原生端** | `windows/` | **`v1.6.0`** | Tauri v2 · Rust 1.85 (`charkle-core`) · React 19 Fluent 2 | `Charkle_*_x64-setup.exe`（NSIS）+ 应用内自更新 |
-| **Android 原生端** | `android/` | **`v1.6.0`** | Kotlin · Jetpack Compose M3 Expressive · UniFFI 共享 `charkle-core` | Debug / Release APK（arm64-v8a / x86_64） |
+| **Windows 原生端** | `windows/` | **`v1.6.1`** | Tauri v2 · Rust 1.85 (`charkle-core`) · React 19 Fluent 2 | `Charkle_*_x64-setup.exe`（NSIS）+ 应用内自更新 |
+| **Android 原生端** | `android/` | **`v1.6.1`**（versionCode 3） | Kotlin · Jetpack Compose M3 Expressive · UniFFI 共享 `charkle-core` | Debug / Release APK（arm64-v8a / x86_64） |
 | **Web / Cloudflare Workers** | `web/` | **`v1.0` + R4 / R2 演进** | TypeScript · Node.js `node:sqlite` + Hono + React 19 / Cloudflare DO + R2 | Docker 镜像 / Cloudflare Workers |
 | **浏览器扩展** | `Resources/BrowserExtension/` | **`v1.4.0`** | Manifest V3（零构建 JS）+ macOS Safari `.appex` | 随桌面包内置 / Chromium 解压加载 |
 | **Figma / FigJam 桥接** | `Resources/FigmaPlugin/` ≡ `web/figma-plugin/` | **`v1.0`** | Figma Plugin API (`dynamic-page`) | 随桌面与 Web 包内置 |
@@ -30,6 +30,7 @@
 | **文档版本历史（`历史版本`）、原生 Office/PDF 解析与多模态差异/双向合并** | ✅ | ✅ | ✅（`77ca01bc` 原生解析/FTS5/SimHash/多模态 Diff/方案 B 合并/文档工作室与视觉并排/卷帘对比 + `5dfc475` 第 5 视图 `compactList` 与历史版本弹层） | 📋 | 📋 |
 | **收件箱清理台（快捷键 / 逐张归档 / 推荐目录 / 版本栈原子性）** | ✅（`1–9` 闪电归档） | ✅（逐张归档 / 瀑布流双模） | ✅（`1–9` 闪电归档） | 🚧（手势归档 + 作品主色融合） | ✅ |
 | **统一搜图（FTS5 + 拼音 + 离线 OCR + CIELAB 筛色 + 相似图）** | ✅（Apple Vision） | ✅（Apple Vision） | ✅（WinRT OCR + 本地指纹） | 🚧（ML Kit + Rust 指纹） | ✅（FTS5 + 颜色） |
+| **快速提取主体与去除背景（Subject Cutout）** | 已实现（dev，`537e376`，Apple Vision 四模式） | 已实现（dev，`537e376`） | 📋（暂跳过） | 📋 | — |
 | **Quick Look 全格式预览、左侧放大/影院模式、8 类格式规则与视觉版本对比** | ✅（同步 300pt 检查器 + 影院隐藏栏 + 非文档并排/卷帘对比） | ✅（原图缩放 + Office/差异预览 + 触屏影院模式 + 8 类格式规则 + 非文档并排/卷帘对比） | ✅（同步 300px 检查器 + 影院隐藏栏 + 视觉版本并排/卷帘对比） | 🚧（Zone B 作品主色 + 原色校对） | ✅（同步 300px 检查器） |
 | **视频书签（YouTube / B站 / 抖音）与通用网页批量提取** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **抖音社媒/视频同步（900×1440 竖卡）+ 未知平台无损容错** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
@@ -39,14 +40,15 @@
 | **侧栏/检查器定制（分组重排、板块显隐/默认折叠、预览调高、暗色透明图、低焦虑收件箱、标签复制、`⌃Tab`）** | ✅（全部齐备） | ✅（检查器定制与视频规格 + iPad 侧栏分组重排/预览调高 + 暗色透明图 + 标签复制 + 弱焦虑收件箱） | ✅（`f20f238` 暗色透明图、检查器折叠/预览调高与侧栏重排 + `5dfc475` 低焦虑收件箱计数、标签单击复制、折叠侧栏文件夹悬停预览、`Ctrl+Tab` 与检查器板块显隐） | 📋 | 📋 |
 | **TypeSafe Jev 零幻觉闭集自动打标（VLM 跳过加速）** | ✅ | ✅（设置页 + 单张/批量打标） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **双模情绪板工作室（自动 ⇄ 自由、便签、分组、连线、手绘）** | ✅ | ✅ | ✅ | 🚧 | ✅ |
-| **情绪板互通导出（高清 PNG / `.charkleboard` Figma / PureRef `.pur`）** | ✅（全部 3 种） | ✅（全部 3 种） | ✅（全部 3 种） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
+| **情绪板 v2 升级（Tidy v2 整理、成组落位、全节点富剪贴板、屏幕空间便签与 140ms 动效、缩放 LOD / HUD 避让、选区感知检查器）** | 已实现（dev，`e6d19b9`–`cd6a985` / `30b4a8a`） | 📋 | 已实现（dev，含 80 步语义撤销与 AI 并发修订守卫） | 📋 | 📋 |
+| **情绪板互通导出（高清 PNG / JPG / 矢量与透明底 PDF / `.charkleboard` Figma / PureRef `.pur`）** | 已实现（dev，含透明底 PDF 与选区导出） | ✅（PNG / `.charkleboard` / `.pur`） | 已实现（dev，含透明底 PDF、1×/2×/3× 与选区导出） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
 | **Pinterest 无限 2D 空间浏览器、托盘与按板批量导入** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | — |
 | **无 AI 全媒体智能去重（8 类媒体、保最高质量、无损合并）** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **`.eaglepack` / `.library` 素材包无损导入** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **多后端 `/.charkle/` 同步（GDrive / iCloud / WebDAV / Local + 片段 HLC 合并）** | ✅（含 `gdirect`） | ✅（含 iCloud 原生容器） | ✅（含 Win iCloud / `gdirect`） | 🚧（GDrive / WebDAV / SAF） | ✅（GDrive / WebDAV / R2） |
-| **可读原文件、旧布局迁移与缓存保护** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 📋 | 📋 | — |
-| **原件内容替换与同步冲突入历史版本** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 📋 | 📋 | — |
-| **原位外部编辑检测与自动刷新** | ✅（`v1.6.1`） | —（系统打开交接） | 📋 | —（私有原件只读交接） | — |
+| **可读原文件、旧布局迁移与缓存保护** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | 已实现（dev，`c1add8e` / `e244448`） | — |
+| **原件内容替换与同步冲突入历史版本** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | 已实现（dev，`c1add8e` / `e244448`） | — |
+| **原位外部编辑检测与自动刷新** | ✅（`v1.6.1`） | —（系统打开交接） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | —（私有原件只读交接） | — |
 | **系统打开原件、标题联动改名与本地导入复制/移动** | ✅（`v1.6.1`） | ✅（`v1.6.1`，系统打开方式与「文件」导入） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
 | **连接（索引）式本地素材导入与仅云同步携带原件** | ✅（`v1.6.1`，`c1ecdbf` 同步加固） | —（移动端沙盒不适用） | 已实现（dev，`e244448` / `53b7f22`） | —（移动端沙盒不适用） | — |
 | **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | ✅（`v1.6.1`） | ✅（Core 租约与单飞进度） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | 已实现（dev，`c1add8e` / `e244448`） | — |
@@ -79,9 +81,10 @@
 
 以下任务单位于仓库 `.trellis/tasks/`，新成员可直接按需认领或查看历史交接背景：
 
-### 当前待推进 / 进行中重点任务（共 23 项）
+### 当前待推进 / 进行中重点任务（共 24 项）
 | 任务目录 | 目标平台 | 状态 | 核心内容 |
 | :--- | :--- | :--- | :--- |
+| [`12-03-windows-subject-cutout`](../.trellis/tasks/12-03-windows-subject-cutout/prd.md) | Windows | **暂跳过（待后续按需启用）** | Windows 端快速提取主体与去除背景（ONNX Runtime DirectML + `BiRefNet_lite` / `isnet-general-use` 四模式输出） |
 | [`12-03-windows-first-run-quickstart`](../.trellis/tasks/12-03-windows-first-run-quickstart/prd.md) | Windows / Rust Core | **已随 `e244448` / `53b7f22` 合入 `dev`（待 Windows 真机验收归档）** | 停止预置示例内容（移除 `charkle-core` 种子）、首启向导收拢为两屏、空库上手卡片与 H1–H3 一次性情境小提示 |
 | [`12-03-android-first-run-quickstart`](../.trellis/tasks/12-03-android-first-run-quickstart/prd.md) | Android / Rust Core | **已随 `e244448` 合入 `dev`（待 Android 真机验收归档）** | 停止预置示例内容（移除 `charkle-core` 种子）、空库上手卡片（相册/链接/云同步/系统分享说明）与首次入库长按一次性小提示 |
 | [`12-03-cross-platform-data-safety-failure-states`](../.trellis/tasks/12-03-cross-platform-data-safety-failure-states/prd.md) | 全原生端（父任务） | **四端代码均已合入 `dev`（macOS + iOS 含 `c1ecdbf` WAL 只读加固，Windows + Android 随 `e244448` / `53b7f22` 落地；待 Win/Android 真机验收收口）** | P0 数据安全与故障态统一契约（C1–C6 / D1–D6）：R4 废纸篓永久删除守卫、R2 阻断式恢复页与零写入隔离、R3 iOS 分享失败保留重试、R1 情绪板保稿/退避自动重试/离开拦截 |
@@ -91,8 +94,8 @@
 | [`12-03-windows-linked-original-import-cloud-sync`](../.trellis/tasks/12-03-windows-linked-original-import-cloud-sync/prd.md) | Windows | **已随 `e244448` / `53b7f22` 合入 `dev`（Apple 同源同步安全随 `c1ecdbf` 同步加固；待 Windows 真机验收归档）** | 连接（索引）式本地素材导入：不移动、不复制源文件，NTFS `OpenFileById` 移位自愈回写 SQLite，`LocalOnly` 零外拷、仅云同步快照上传与墓碑/切账号安全（见 [`LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md`](LINKED_ORIGINAL_IMPORT_SYNC_SPEC.md)） |
 | [`12-01-windows-batch-export-drag-copy-originals`](../.trellis/tasks/12-01-windows-batch-export-drag-copy-originals/prd.md) | Windows | **已随 `3e26817` 落地（待负责人验收归档）** | 无上限原件拖出与 `Ctrl+C` 并发准备、OLE 虚拟文件 + 悬停零阻塞延迟 `CF_HDROP` 云端单次交付、缓存租约与 Fluent 2 下载活动面板 |
 | [`12-01-android-batch-export-share-and-download-activity`](../.trellis/tasks/12-01-android-batch-export-share-and-download-activity/prd.md) | Android | **规划待认领** | 移除分享/外开缩略图回退、画廊多选无上限批量原件分享（`ClipData` 读授权 + 5 分钟缓存租约）与 M3 下载活动浮层 |
-| [`12-01-windows-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-windows-readable-originals-edit-sync-import-mode/prd.md) | Windows | **规划待认领** | 可读原件、外改监听、冲突版本、系统打开、联动改名与回收导入 |
-| [`12-01-android-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-android-readable-originals-edit-sync-import-mode/prd.md) | Android | **规划待认领** | 复用 Rust Core，提供详情打开、联动改名及按权限和来源能力回收导入 |
+| [`12-01-windows-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-windows-readable-originals-edit-sync-import-mode/prd.md) | Windows | **已随 `3e26817` / `e244448` / `53b7f22` 落地（待 Windows 真机验收归档）** | 可读原件、外改监听、冲突版本、系统打开、联动改名与回收导入 |
+| [`12-01-android-readable-originals-edit-sync-import-mode`](../.trellis/tasks/12-01-android-readable-originals-edit-sync-import-mode/prd.md) | Android | **已随 `c1add8e` / `e244448` 落地（待 Android 真机验收归档）** | 复用 Rust Core，提供详情打开、联动改名及按权限和来源能力回收导入 |
 | [`11-30-windows-sidebar-inspector-calm-inbox-parity`](../.trellis/tasks/11-30-windows-sidebar-inspector-calm-inbox-parity/prd.md) | Windows | **已随 `5dfc475` 落地（低焦虑收件箱计数、标签单击复制、折叠文件夹悬停预览、`Ctrl+Tab`；待负责人验收归档）** | 收件箱弱焦虑中性计数（移除高饱和气泡与蓝点）、点击标签文字即复制、左侧边栏收起态悬停文件夹即时弹出目录名浮层（`160ms`/`110ms`）与 `Ctrl+Tab` 最近双文件夹来回跳转 |
 | [`11-29-windows-hover-tooltip-standard`](../.trellis/tasks/11-29-windows-hover-tooltip-standard/prd.md) | Windows | **已随 `5dfc475` 落地（`hoverIntent.ts` 统一悬停意图与速度门控、`HoverCard` 700/300ms、非原生 Tooltip；待负责人验收归档）** | 统一悬停与提示标准（Label `500/0/400/140/60`、Card `700/300`、边缘浮窗空指针 `500/400`、画廊视频/GIF 悬停预览 `500/60/250/140` + 速度门控）、检查器快捷行与 0 原生 `title=` |
 | [`11-29-windows-context-menu-tag-autocomplete-sync-fastpath`](../.trellis/tasks/11-29-windows-context-menu-tag-autocomplete-sync-fastpath/prd.md) | Windows | **已全部落地（§2.4 随 `fcf2e81`/`77ca01bc`；§2.1–2.3 右键菜单精简、固定宽同步指示与拼音标签联想随 `5dfc475`；待负责人验收归档）** | 全画廊/情绪板/侧栏右键菜单精简与去冗余文案、底部状态栏固定宽同步指示、手动打标中英/拼音/首字母/逗号多标签实时联想 |

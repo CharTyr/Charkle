@@ -2752,6 +2752,15 @@ fn split_valid_storage_extension(cleaned: &str) -> (&str, &str) {
 /// and whitespace from the stem, caps the total length to 255 UTF-8 bytes on grapheme boundaries,
 /// and falls back to `"Original"` (+ extension) when the stem is empty.
 pub fn storage_file_name(file_name: &str) -> String {
+    let mut current = storage_file_name_once(file_name);
+    let second = storage_file_name_once(&current);
+    if second != current {
+        current = second;
+    }
+    current
+}
+
+fn storage_file_name_once(file_name: &str) -> String {
     let replaced: String = file_name
         .chars()
         .map(|c| {
@@ -2764,9 +2773,11 @@ pub fn storage_file_name(file_name: &str) -> String {
         .collect();
     let cleaned = replaced.trim();
     let (raw_stem, suffix) = split_valid_storage_extension(cleaned);
-    let trimmed_stem = raw_stem.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    let trimmed_stem = raw_stem
+        .trim_start_matches(|c: char| c == '.' || c.is_whitespace())
+        .trim_end();
     let max_stem_bytes = 255usize.saturating_sub(suffix.len());
-    let bounded_stem = truncate_utf8_graphemes(trimmed_stem, max_stem_bytes, usize::MAX);
+    let bounded_stem = truncate_utf8_graphemes(trimmed_stem, max_stem_bytes, usize::MAX).trim_end();
     if bounded_stem.is_empty() {
         format!("Original{suffix}")
     } else {
@@ -2810,6 +2821,18 @@ fn is_windows_reserved_device_stem(stem: &str) -> bool {
 /// This is applied ONLY to the local filesystem path inside `Originals/<UUID>/` on Windows and
 /// NEVER modifies the logical synced `AssetRecord.file_name`.
 pub fn windows_disk_storage_file_name(logical_name: &str, max_component_utf16: usize) -> String {
+    let mut current = windows_disk_storage_file_name_once(logical_name, max_component_utf16);
+    for _ in 0..2 {
+        let next = windows_disk_storage_file_name_once(&current, max_component_utf16);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn windows_disk_storage_file_name_once(logical_name: &str, max_component_utf16: usize) -> String {
     let base = storage_file_name(logical_name);
     let win_cleaned: String = base
         .chars()

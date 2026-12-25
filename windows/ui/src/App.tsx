@@ -372,11 +372,13 @@ export const App: React.FC = () => {
 
       if (target?.kind === 'moodboardCanvas' && mb.activeBoard) {
         try {
+          const boardTitle = mb.activeBoard.title || '情绪板';
           const created = await lib.importLocalFilesWithMode(paths, {
             targetFolderId: null,
             destination: coord.destination,
             surface: 'mainWindow',
             overrideMode,
+            summaryFormatter: (count) => `已导入并上板 ${count} 项素材到「${boardTitle}」`,
           });
           if (created.length > 0) {
             window.dispatchEvent(
@@ -388,10 +390,6 @@ export const App: React.FC = () => {
                 },
               }),
             );
-            coord.pushToast({
-              message: `已导入并上板 ${created.length} 项素材`,
-              tone: 'success',
-            });
           }
         } catch (err) {
           coord.pushToast({
@@ -404,22 +402,20 @@ export const App: React.FC = () => {
 
       if (target?.kind === 'board') {
         try {
+          const boardLabel = target.label ?? '情绪板';
           const created = await lib.importLocalFilesWithMode(paths, {
             targetFolderId: null,
             targetBoardId: mb.activeBoard?.id === target.id ? null : target.id,
             destination: coord.destination,
             surface: 'mainWindow',
             overrideMode,
+            summaryFormatter: (count) => `已导入 ${count} 项到情绪板「${boardLabel}」`,
           });
           if (created.length > 0) {
             await mb.fetchBoards();
             if (mb.activeBoard?.id === target.id) {
               await mb.addAssetsToBoard(target.id, created.map((asset) => asset.id));
             }
-            coord.pushToast({
-              message: `已导入 ${created.length} 项到情绪板「${target.label ?? '情绪板'}」`,
-              tone: 'success',
-            });
           }
         } catch (err) {
           coord.pushToast({

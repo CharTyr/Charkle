@@ -3809,12 +3809,13 @@ impl LibraryDatabase {
         let delta = BoardChanges::diff(board, Some(base))?;
         self.with_transaction(|conn| {
             let not_found = || CoreError::NotFound(format_swift_uuid(&board.id));
-            let current = Self::board_by_id_conn(conn, board.id)?.ok_or_else(not_found)?;
-            if delta.is_empty() {
-                return Ok(current);
+            let _ = Self::board_by_id_conn(conn, board.id)?.ok_or_else(not_found)?;
+            if !delta.is_empty() {
+                Self::record_conn(conn, SyncOperationChange::Board(delta), true)?;
             }
-            Self::record_conn(conn, SyncOperationChange::Board(delta), true)?;
-            Self::board_by_id_conn(conn, board.id)?.ok_or_else(not_found)
+            let mut stored = Self::board_by_id_conn(conn, board.id)?.ok_or_else(not_found)?;
+            Self::persist_local_board_viewport_conn(conn, &mut stored, board)?;
+            Ok(stored)
         })
     }
 
@@ -3830,7 +3831,38 @@ impl LibraryDatabase {
         if !delta.is_empty() {
             Self::record_conn(conn, SyncOperationChange::Board(delta), true)?;
         }
-        Ok(Self::board_by_id_conn(conn, board.id)?.unwrap_or_else(|| board.clone()))
+        let mut stored = Self::board_by_id_conn(conn, board.id)?.unwrap_or_else(|| board.clone());
+        Self::persist_local_board_viewport_conn(conn, &mut stored, board)?;
+        Ok(stored)
+    }
+
+    fn persist_local_board_viewport_conn(
+        conn: &Connection,
+        stored: &mut MoodboardDocument,
+        incoming: &MoodboardDocument,
+    ) -> CoreResult<()> {
+        let clamped_zoom = crate::models::moodboard::clamp_moodboard_zoom(incoming.viewport_zoom);
+        let clamped_center = crate::models::moodboard::BoardPoint {
+            x: if incoming.viewport_center.x.is_finite() {
+                incoming.viewport_center.x.clamp(-1_000_000.0, 1_000_000.0)
+            } else {
+                stored.viewport_center.x
+            },
+            y: if incoming.viewport_center.y.is_finite() {
+                incoming.viewport_center.y.clamp(-1_000_000.0, 1_000_000.0)
+            } else {
+                stored.viewport_center.y
+            },
+        };
+        if (stored.viewport_center.x - clamped_center.x).abs() > 1e-6
+            || (stored.viewport_center.y - clamped_center.y).abs() > 1e-6
+            || (stored.viewport_zoom - clamped_zoom).abs() > 1e-6
+        {
+            stored.viewport_center = clamped_center;
+            stored.viewport_zoom = clamped_zoom;
+            Self::put_board_conn(conn, stored)?;
+        }
+        Ok(())
     }
 
     /// Atomically resolves duplicate groups inside a single `BEGIN IMMEDIATE` transaction:

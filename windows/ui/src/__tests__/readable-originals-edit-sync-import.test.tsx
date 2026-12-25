@@ -136,10 +136,16 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
     expect(resolveLocalImportMode('copy', 'background', 'move', true)).toBe('move');
 
     expect(formatLocalImportMoveSummary({ moved: 2, unverified: 0, failed: 0 })).toBe(
-      '已把 2 项原文件移到废纸篓',
+      '已导入素材，2 项原文件已移至系统回收站',
     );
+    expect(
+      formatLocalImportMoveSummary(
+        { moved: 2, unverified: 0, failed: 0 },
+        '已导入「场景参考」(2 项)',
+      ),
+    ).toBe('已导入「场景参考」(2 项)，原文件已移至系统回收站');
     expect(formatLocalImportMoveSummary({ moved: 1, unverified: 2, failed: 3 })).toBe(
-      '已把 1 项原文件移到废纸篓；2 项与导入内容不一致，已保留原文件；3 项无法移到废纸篓，已保留原文件',
+      '已导入素材；1 项原文件已移至系统回收站；2 项与导入内容不一致，已保留原文件；3 项无法移至系统回收站，已保留原文件',
     );
   });
 
@@ -284,7 +290,9 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
     expect(mock.mockAppPreferences.localImportMode).toBe('link');
     expect(created.map((a) => a.linkedOriginalPath)).toEqual(['readonly.png', null]);
     expect(mock.mockTrashedBatches).toHaveLength(0);
-    expect(useCoordinatorStore.getState().toasts.at(-1)?.message).toBe('已连接导入 1 项素材，其余 1 项已复制入库');
+    expect(useCoordinatorStore.getState().toasts.at(-1)?.message).toBe(
+      '已导入「收件箱」(2 项)（1 项已连接，1 项已复制）',
+    );
   });
 
   it('keeps the linked source name on title edits', async () => {
@@ -343,7 +351,7 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
     expect(mock.mockTrashedBatches).toHaveLength(1);
     const lastToast = useCoordinatorStore.getState().toasts.at(-1);
     expect(lastToast?.message).toBe(
-      '已把 1 项原文件移到废纸篓；1 项与导入内容不一致，已保留原文件',
+      '已导入「收件箱」(2 项)；1 项原文件已移至系统回收站；1 项与导入内容不一致，已保留原文件',
     );
     expect(lastToast?.tone).toBe('warning');
   });

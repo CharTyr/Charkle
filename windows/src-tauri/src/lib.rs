@@ -366,8 +366,11 @@ pub fn run() {
             // M4 Moodboard Studio, Curator Harness & Exporters
             commands::moodboard::curate_moodboard,
             commands::moodboard::solve_editorial_layout,
+            commands::moodboard::export_board_file,
             commands::moodboard::export_board_image_file,
             commands::moodboard::copy_board_image_to_clipboard,
+            commands::moodboard::write_board_fragment_clipboard,
+            commands::moodboard::read_board_fragment_clipboard,
             commands::moodboard::export_board_figma_bridge,
             commands::moodboard::export_moodboard_to_pureref,
             // v1.5.0 PureRef Bidirectional Scenes & Link Media / Video Extraction

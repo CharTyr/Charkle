@@ -4,6 +4,15 @@ import { MoodboardUnsavedIndicator } from './MoodboardUnsavedGuard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Add16Regular,
+  AlignBottom16Regular,
+  AlignCenterHorizontal16Regular,
+  AlignCenterVertical16Regular,
+  AlignDistributeLeft16Regular,
+  AlignDistributeTop16Regular,
+  AlignLeft16Regular,
+  AlignRight16Regular,
+  AlignTop16Regular,
+  ArrowBidirectionalLeftRight16Regular,
   ArrowDownload16Regular,
   ArrowLeft16Regular,
   ArrowRedo16Regular,
@@ -14,6 +23,8 @@ import {
   ArrowUndo16Regular,
   ArrowUpload16Regular,
   ArrowUpRight16Regular,
+  Checkmark16Regular,
+  ChevronDown16Regular,
   Clipboard16Regular,
   Color16Regular,
   CompassNorthwest16Regular,
@@ -23,6 +34,7 @@ import {
   Cursor16Regular,
   Cut16Regular,
   Delete16Regular,
+  DocumentPdf16Regular,
   DocumentText16Regular,
   Edit16Regular,
   Eraser20Regular,
@@ -48,6 +60,8 @@ import {
   Search16Regular,
   Sparkle16Regular,
   SquareHint16Regular,
+  Stack16Regular,
+  StackOff16Regular,
   Star16Filled,
   Star16Regular,
   Subtract16Regular,
@@ -79,6 +93,7 @@ import {
   isAutoEditorialMode,
   msToCocoaSeconds,
   type AssetRecord,
+  type BoardExportBackground,
   type BoardImageFormat,
   type BoardNode,
   type BoardPoint,
@@ -99,6 +114,14 @@ import {
   registerPointerDragHandlers,
   wasRecentPointerDrag,
 } from '../dnd/PointerDragContext';
+import {
+  clampMoodboardZoom,
+  contentBoundingBox,
+  extractBoardFragment,
+  parseBoardFragmentJson,
+  scaleBoardNodes,
+  unionNodeBoundingBox,
+} from './boardCommands';
 import { CANDIDATE_DRAG_MIME, CandidatePoolPanel } from './CandidatePoolPanel';
 import {
   GROUP_TINT_PALETTE,
@@ -113,7 +136,14 @@ import {
   sanitizeExportFileName,
   solveEditorialLayout,
 } from './editorial';
+import {
+  computeDotGridMetrics,
+  resolveZoomLodTier,
+  solveMoodboardHUDLayout,
+  type ZoomLodTier,
+} from './hudLayout';
 import { MoodboardGeneratorModal } from './MoodboardGeneratorModal';
+import { NoteEditOverlay } from './NoteEditOverlay';
 
 type CanvasTool = 'select' | 'hand' | 'connector' | 'ink' | 'eraser';
 type ResizeCorner = 'topLeading' | 'topTrailing' | 'bottomLeading' | 'bottomTrailing';
@@ -136,6 +166,7 @@ interface LiveDragState {
   dx: number;
   dy: number;
   started: boolean;
+  altDuplicate?: boolean;
 }
 
 interface LiveResizeState {
@@ -150,6 +181,16 @@ interface LiveResizeState {
   kindKey: 'assetRef' | 'note' | 'groupFrame' | 'paletteStrip';
   enclosedChildIds: string[];
   reflowedChildren: Record<string, BoardRect>;
+}
+
+interface LiveMultiScaleState {
+  nodeIds: string[];
+  corner: ResizeCorner;
+  origBounds: BoardRect;
+  anchorWorld: BoardPoint;
+  startDist: number;
+  factor: number;
+  previewFrames: Record<string, BoardRect>;
 }
 
 interface LiveRotateState {
@@ -338,6 +379,7 @@ interface BoardAssetMediaProps {
   asset: AssetRecord | undefined;
   libraryBootstrapped: boolean;
   weight: number;
+  preferHighRes?: boolean;
   autoplayLoop: boolean;
   cropStyle: React.CSSProperties;
   onRemoveMissing: () => void;
@@ -348,6 +390,7 @@ const BoardAssetMedia: React.FC<BoardAssetMediaProps> = ({
   asset,
   libraryBootstrapped,
   weight,
+  preferHighRes = false,
   autoplayLoop,
   cropStyle,
   onRemoveMissing,
@@ -355,7 +398,7 @@ const BoardAssetMedia: React.FC<BoardAssetMediaProps> = ({
   const transport = getTransport();
   const isMissing = libraryBootstrapped && !asset;
   const isSwatch = Boolean(asset?.fileName.toLowerCase().endsWith('.swatch'));
-  const thumbTier = weight >= 2 ? 'preview1400' : 'grid520';
+  const thumbTier = weight >= 2 || preferHighRes ? 'preview1400' : 'grid520';
   const thumbUrl =
     isMissing || isSwatch
       ? ''
@@ -518,22 +561,30 @@ export const MoodboardStudioView: React.FC = () => {
   const historyPast = useMoodboardStore((s) => s.historyPast);
   const historyFuture = useMoodboardStore((s) => s.historyFuture);
   const selectedNodeIds = useMoodboardStore((s) => s.selectedNodeIds);
+  const selectedConnectorId = useMoodboardStore((s) => s.selectedConnectorId);
   const swappingNodeId = useMoodboardStore((s) => s.swappingNodeId);
   const clipboardAssetIds = useMoodboardStore((s) => s.clipboardAssetIds);
   const clipboardIsCut = useMoodboardStore((s) => s.clipboardIsCut);
+  const clipboardFragmentJson = useMoodboardStore((s) => s.clipboardFragmentJson);
   const setSelectedNodeIds = useMoodboardStore((s) => s.setSelectedNodeIds);
+  const setSelectedConnectorId = useMoodboardStore((s) => s.setSelectedConnectorId);
   const setSwappingNodeId = useMoodboardStore((s) => s.setSwappingNodeId);
   const setBoardClipboard = useMoodboardStore((s) => s.setBoardClipboard);
+  const setBoardFragmentClipboard = useMoodboardStore((s) => s.setBoardFragmentClipboard);
   const mutateActiveBoard = useMoodboardStore((s) => s.mutateActiveBoard);
   const persistViewportQuietly = useMoodboardStore((s) => s.persistViewportQuietly);
+  const retrySaveNow = useMoodboardStore((s) => s.retrySaveNow);
   const undo = useMoodboardStore((s) => s.undo);
   const redo = useMoodboardStore((s) => s.redo);
+  const cancelEmptyNodeCreation = useMoodboardStore((s) => s.cancelEmptyNodeCreation);
   const addAssetNodeAt = useMoodboardStore((s) => s.addAssetNodeAt);
   const addNoteNode = useMoodboardStore((s) => s.addNoteNode);
   const addGroupFrameNode = useMoodboardStore((s) => s.addGroupFrameNode);
   const addPaletteStripNode = useMoodboardStore((s) => s.addPaletteStripNode);
   const addConnector = useMoodboardStore((s) => s.addConnector);
   const updateConnectorLabel = useMoodboardStore((s) => s.updateConnectorLabel);
+  const updateConnector = useMoodboardStore((s) => s.updateConnector);
+  const reverseConnector = useMoodboardStore((s) => s.reverseConnector);
   const removeConnector = useMoodboardStore((s) => s.removeConnector);
   const addInkStroke = useMoodboardStore((s) => s.addInkStroke);
   const eraseInkAndConnectors = useMoodboardStore((s) => s.eraseInkAndConnectors);
@@ -541,6 +592,14 @@ export const MoodboardStudioView: React.FC = () => {
   const switchBoardMode = useMoodboardStore((s) => s.switchBoardMode);
   const tidyActiveBoard = useMoodboardStore((s) => s.tidyActiveBoard);
   const syncBoardPalette = useMoodboardStore((s) => s.syncBoardPalette);
+  const alignSelectedNodes = useMoodboardStore((s) => s.alignSelectedNodes);
+  const distributeSelectedNodes = useMoodboardStore((s) => s.distributeSelectedNodes);
+  const moveSelectedLayer = useMoodboardStore((s) => s.moveSelectedLayer);
+  const groupSelectedNodes = useMoodboardStore((s) => s.groupSelectedNodes);
+  const ungroupSelectedNodes = useMoodboardStore((s) => s.ungroupSelectedNodes);
+  const nudgeSelectedNodes = useMoodboardStore((s) => s.nudgeSelectedNodes);
+  const duplicateSelectedNodes = useMoodboardStore((s) => s.duplicateSelectedNodes);
+  const pasteBoardFragment = useMoodboardStore((s) => s.pasteBoardFragment);
 
   const isDark = useResolvedIsDark();
   const transport = getTransport();
@@ -548,23 +607,26 @@ export const MoodboardStudioView: React.FC = () => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const exportBtnRef = useRef<HTMLButtonElement | null>(null);
   const cropBtnRef = useRef<HTMLButtonElement | null>(null);
+  const alignBtnRef = useRef<HTMLButtonElement | null>(null);
+  const layerBtnRef = useRef<HTMLButtonElement | null>(null);
+  const zoomBtnRef = useRef<HTMLButtonElement | null>(null);
+  const noteOverlayFlushRef = useRef<(() => void) | null>(null);
+  const hoverSuspendTimerRef = useRef<number | null>(null);
+  const hoverDwellTimerRef = useRef<number | null>(null);
+  const lastWheelZoomAtRef = useRef<number>(0);
 
   const [stageSize, setStageSize] = useState({ width: 1060, height: 720 });
   const [tool, setTool] = useState<CanvasTool>('select');
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
-  const [selectedConnectorId, setSelectedConnectorId] = useState<string | null>(null);
+  const [hoveredDwellNodeId, setHoveredDwellNodeId] = useState<string | null>(null);
+  const [hoverSuspended, setHoverSuspended] = useState(false);
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingNoteIsNew, setEditingNoteIsNew] = useState(false);
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [groupTitleDraft, setGroupTitleDraft] = useState<{ nodeId: string; title: string } | null>(
     null,
   );
   const groupTitleDraftRef = useRef<{ nodeId: string; title: string } | null>(null);
-  const [noteDraft, setNoteDraft] = useState<{
-    nodeId: string;
-    title: string;
-    text: string;
-  } | null>(null);
-  const noteDraftRef = useRef<{ nodeId: string; title: string; text: string } | null>(null);
   const [cropDraft, setCropDraft] = useState<{
     nodeId: string;
     crop: NormalizedCropRect | null;
@@ -580,13 +642,54 @@ export const MoodboardStudioView: React.FC = () => {
   const [genOpen, setGenOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [cropOpen, setCropOpen] = useState(false);
+  const [alignMenuOpen, setAlignMenuOpen] = useState(false);
+  const [layerMenuOpen, setLayerMenuOpen] = useState(false);
+  const [zoomMenuOpen, setZoomMenuOpen] = useState(false);
+  const [showDotGrid, setShowDotGrid] = useState(true);
   const [titleDraft, setTitleDraft] = useState(activeBoard?.title ?? '');
   const [copiedPaletteHex, setCopiedPaletteHex] = useState<string | null>(null);
 
-  // Camera state (center + zoom matching macOS FreeformCameraState)
+  // Camera state (center + zoom [0.05, 8.0] + hysteresis Zoom LOD)
   const [camera, setCamera] = useState<CameraState>({ center: { x: 520, y: 340 }, zoom: 1 });
+  const [zoomLod, setZoomLod] = useState<ZoomLodTier>('normal');
   const [cameraAnimated, setCameraAnimated] = useState(false);
   const cameraAnimTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setZoomLod((prev) => resolveZoomLodTier(prev, camera.zoom));
+  }, [camera.zoom]);
+
+  const suspendHoverBriefly = useCallback(() => {
+    setHoverSuspended(true);
+    if (hoverSuspendTimerRef.current !== null) {
+      window.clearTimeout(hoverSuspendTimerRef.current);
+    }
+    hoverSuspendTimerRef.current = window.setTimeout(() => {
+      hoverSuspendTimerRef.current = null;
+      setHoverSuspended(false);
+    }, 150);
+  }, []);
+
+  useEffect(() => {
+    if (hoverDwellTimerRef.current !== null) {
+      window.clearTimeout(hoverDwellTimerRef.current);
+      hoverDwellTimerRef.current = null;
+    }
+    if (!hoveredNodeId || hoverSuspended) {
+      setHoveredDwellNodeId(null);
+      return;
+    }
+    hoverDwellTimerRef.current = window.setTimeout(() => {
+      hoverDwellTimerRef.current = null;
+      setHoveredDwellNodeId(hoveredNodeId);
+    }, 130);
+    return () => {
+      if (hoverDwellTimerRef.current !== null) {
+        window.clearTimeout(hoverDwellTimerRef.current);
+        hoverDwellTimerRef.current = null;
+      }
+    };
+  }, [hoveredNodeId, hoverSuspended]);
 
   // Spacebar tap-for-QuickLook vs hold-and-drag-for-pan
   const [spacePressed, setSpacePressed] = useState(false);
@@ -597,6 +700,7 @@ export const MoodboardStudioView: React.FC = () => {
   const [guides, setGuides] = useState<AlignmentGuides>({ vertical: null, horizontal: null });
   const [liveDrag, setLiveDrag] = useState<LiveDragState | null>(null);
   const [liveResize, setLiveResize] = useState<LiveResizeState | null>(null);
+  const [liveMultiScale, setLiveMultiScale] = useState<LiveMultiScaleState | null>(null);
   const [liveRotate, setLiveRotate] = useState<LiveRotateState | null>(null);
   const [livePortConn, setLivePortConn] = useState<LivePortConnectorState | null>(null);
   const [livePan, setLivePan] = useState<LivePanState | null>(null);
@@ -607,6 +711,7 @@ export const MoodboardStudioView: React.FC = () => {
   // Refs synced to latest gesture state so window listeners NEVER tear down/reattach mid-drag
   const liveDragRef = useRef<LiveDragState | null>(null);
   const liveResizeRef = useRef<LiveResizeState | null>(null);
+  const liveMultiScaleRef = useRef<LiveMultiScaleState | null>(null);
   const liveRotateRef = useRef<LiveRotateState | null>(null);
   const livePortConnRef = useRef<LivePortConnectorState | null>(null);
   const livePanRef = useRef<LivePanState | null>(null);
@@ -638,12 +743,13 @@ export const MoodboardStudioView: React.FC = () => {
   const [inkColor, setInkColor] = useState(CALM_INK_SWATCHES[0].hex);
   const [inkWidth, setInkWidth] = useState(3.5);
 
-  // Export popover options
-  const [exportScale, setExportScale] = useState<'1' | '2'>('2');
+  // Export popover options (Moodboard v2: PNG / JPG / PDF + 1x/2x/3x + 4 backgrounds + selection-only)
+  const [exportScale, setExportScale] = useState<'1' | '2' | '3'>('2');
   const [exportFormat, setExportFormat] = useState<BoardImageFormat>('png');
+  const [exportBackground, setExportBackground] = useState<BoardExportBackground>('matchAppearance');
+  const [exportSelectionOnly, setExportSelectionOnly] = useState(false);
   const [exportAnnotations, setExportAnnotations] = useState(true);
   const [exportPalette, setExportPalette] = useState(true);
-  const [exportDark, setExportDark] = useState(isDark);
   const [exporting, setExporting] = useState(false);
 
   const safeNodes = useMemo(
@@ -700,6 +806,9 @@ export const MoodboardStudioView: React.FC = () => {
 
   const effectiveFrame = useCallback(
     (node: BoardNode): BoardRect => {
+      if (liveMultiScale && liveMultiScale.previewFrames[node.id]) {
+        return liveMultiScale.previewFrames[node.id];
+      }
       if (liveResize && liveResize.nodeId === node.id) {
         return liveResize.liveRect;
       }
@@ -707,7 +816,13 @@ export const MoodboardStudioView: React.FC = () => {
         return liveResize.reflowedChildren[node.id];
       }
       const base = baseFrames.get(node.id) ?? node.frame;
-      if (liveDrag && liveDrag.started && liveDrag.movingIds.has(node.id) && !node.isLocked) {
+      if (
+        liveDrag &&
+        liveDrag.started &&
+        !liveDrag.altDuplicate &&
+        liveDrag.movingIds.has(node.id) &&
+        !node.isLocked
+      ) {
         return {
           x: base.x + liveDrag.dx,
           y: base.y + liveDrag.dy,
@@ -717,7 +832,7 @@ export const MoodboardStudioView: React.FC = () => {
       }
       return base;
     },
-    [baseFrames, liveDrag, liveResize],
+    [baseFrames, liveDrag, liveMultiScale, liveResize],
   );
 
   const effectiveRotation = useCallback(
@@ -767,10 +882,23 @@ export const MoodboardStudioView: React.FC = () => {
   const isAnyGestureActive = Boolean(
     liveDrag ||
       liveResize ||
+      liveMultiScale ||
       liveRotate ||
       livePortConn ||
       livePan ||
       liveMarquee ||
+      liveStroke ||
+      liveEraser,
+  );
+
+  const isActiveCanvasManipulation = Boolean(
+    liveDrag?.started ||
+      liveResize ||
+      liveMultiScale ||
+      liveRotate ||
+      livePortConn ||
+      livePan ||
+      liveMarquee?.started ||
       liveStroke ||
       liveEraser,
   );
@@ -806,7 +934,7 @@ export const MoodboardStudioView: React.FC = () => {
   useEffect(() => {
     if (!activeBoard) return;
     const nodes = Array.isArray(activeBoard.nodes) ? activeBoard.nodes : [];
-    const initialZoom = Math.max(0.2, Math.min(3.0, activeBoard.viewportZoom > 0 ? activeBoard.viewportZoom : 1));
+    const initialZoom = clampMoodboardZoom(activeBoard.viewportZoom > 0 ? activeBoard.viewportZoom : 1);
     let initialCenter = activeBoard.viewportCenter ?? { x: 520, y: 340 };
     if (initialCenter.x === 0 && initialCenter.y === 0 && nodes.length > 0) {
       const minX = Math.min(...nodes.map((n) => n.frame.x));
@@ -821,6 +949,7 @@ export const MoodboardStudioView: React.FC = () => {
     cameraRef.current = next;
     liveDragRef.current = null;
     liveResizeRef.current = null;
+    liveMultiScaleRef.current = null;
     liveRotateRef.current = null;
     livePortConnRef.current = null;
     livePanRef.current = null;
@@ -829,6 +958,7 @@ export const MoodboardStudioView: React.FC = () => {
     liveEraserRef.current = null;
     setLiveDrag(null);
     setLiveResize(null);
+    setLiveMultiScale(null);
     setLiveRotate(null);
     setLivePortConn(null);
     setLivePan(null);
@@ -838,9 +968,13 @@ export const MoodboardStudioView: React.FC = () => {
     setGuides({ vertical: null, horizontal: null });
     setContextMenu(null);
     setCropOpen(false);
+    setAlignMenuOpen(false);
+    setLayerMenuOpen(false);
+    setZoomMenuOpen(false);
     setSelectedConnectorId(null);
     setEditingConnector(null);
     setEditingNoteId(null);
+    setEditingNoteIsNew(false);
     setEditingGroupId(null);
     setPendingConnector(null);
     setTool('select');
@@ -854,10 +988,19 @@ export const MoodboardStudioView: React.FC = () => {
     setPendingConnector(null);
   }, [isEditorial]);
 
-  // Sync dark export default when appearance changes
+  // Reset transparent background when switching to JPEG (PNG & PDF both support transparent!)
   useEffect(() => {
-    setExportDark(isDark);
-  }, [isDark]);
+    if (exportFormat === 'jpeg' && exportBackground === 'transparent') {
+      setExportBackground('matchAppearance');
+    }
+  }, [exportFormat, exportBackground]);
+
+  // Reset selection-only export when selection clears
+  useEffect(() => {
+    if (selectedNodeIds.length === 0 && exportSelectionOnly) {
+      setExportSelectionOnly(false);
+    }
+  }, [selectedNodeIds.length, exportSelectionOnly]);
 
   const commitGroupTitleDraft = useCallback(() => {
     const pending = groupTitleDraftRef.current;
@@ -867,39 +1010,22 @@ export const MoodboardStudioView: React.FC = () => {
     const existing = safeNodesRef.current.find((n) => n.id === pending.nodeId);
     if (!existing || !('groupFrame' in existing.kind)) return;
     if (existing.kind.groupFrame.title === pending.title) return;
-    mutateActiveBoard((doc) => ({
-      ...doc,
-      nodes: doc.nodes.map((n) =>
-        n.id === pending.nodeId && 'groupFrame' in n.kind
-          ? { ...n, kind: { groupFrame: { ...n.kind.groupFrame, title: pending.title } } }
-          : n,
-      ),
-    }));
+    mutateActiveBoard(
+      (doc) => ({
+        ...doc,
+        nodes: doc.nodes.map((n) =>
+          n.id === pending.nodeId && 'groupFrame' in n.kind
+            ? { ...n, kind: { groupFrame: { ...n.kind.groupFrame, title: pending.title } } }
+            : n,
+        ),
+      }),
+      { actionName: '重命名分组', coalescingKey: `group-${pending.nodeId}` },
+    );
   }, [mutateActiveBoard]);
 
   const commitNoteDraft = useCallback(() => {
-    const pending = noteDraftRef.current;
-    if (!pending) return;
-    noteDraftRef.current = null;
-    setNoteDraft(null);
-    const existing = safeNodesRef.current.find((n) => n.id === pending.nodeId);
-    if (!existing || !('note' in existing.kind)) return;
-    const nextTitle = pending.title || null;
-    if (
-      (existing.kind.note.title ?? null) === nextTitle &&
-      existing.kind.note.text === pending.text
-    ) {
-      return;
-    }
-    mutateActiveBoard((doc) => ({
-      ...doc,
-      nodes: doc.nodes.map((n) =>
-        n.id === pending.nodeId && 'note' in n.kind
-          ? { ...n, kind: { note: { ...n.kind.note, title: nextTitle, text: pending.text } } }
-          : n,
-      ),
-    }));
-  }, [mutateActiveBoard]);
+    noteOverlayFlushRef.current?.();
+  }, []);
 
   const commitCropDraft = useCallback(() => {
     const pending = cropDraftRef.current;
@@ -919,14 +1045,17 @@ export const MoodboardStudioView: React.FC = () => {
         Math.abs(cur.width - nxt.width) < 1e-4 &&
         Math.abs(cur.height - nxt.height) < 1e-4);
     if (unchanged) return;
-    mutateActiveBoard((doc) => ({
-      ...doc,
-      nodes: doc.nodes.map((n) =>
-        n.id === pending.nodeId && 'assetRef' in n.kind
-          ? { ...n, kind: { assetRef: { ...n.kind.assetRef, crop: nxt } } }
-          : n,
-      ),
-    }));
+    mutateActiveBoard(
+      (doc) => ({
+        ...doc,
+        nodes: doc.nodes.map((n) =>
+          n.id === pending.nodeId && 'assetRef' in n.kind
+            ? { ...n, kind: { assetRef: { ...n.kind.assetRef, crop: nxt } } }
+            : n,
+        ),
+      }),
+      { actionName: '调整裁切' },
+    );
   }, [mutateActiveBoard]);
 
   useEffect(() => {
@@ -945,43 +1074,41 @@ export const MoodboardStudioView: React.FC = () => {
     }
   }, [editingGroupId, commitGroupTitleDraft]);
 
-  useEffect(() => {
-    if (!editingNoteId) {
-      commitNoteDraft();
-      return;
-    }
-    if (noteDraftRef.current && noteDraftRef.current.nodeId !== editingNoteId) {
-      commitNoteDraft();
-    }
-    const target = safeNodesRef.current.find((n) => n.id === editingNoteId);
-    if (target && 'note' in target.kind) {
-      const seed = {
-        nodeId: editingNoteId,
-        title: target.kind.note.title ?? '',
-        text: target.kind.note.text,
-      };
-      noteDraftRef.current = seed;
-      setNoteDraft(seed);
-    }
-  }, [editingNoteId, commitNoteDraft]);
-
   const commitTitleDraft = useCallback(() => {
     const trimmed = titleDraft.trim();
     const live = useMoodboardStore.getState().activeBoard;
     if (live && live.id === activeBoard?.id && trimmed && trimmed !== live.title && titleDraft !== activeBoard.title) {
-      mutateActiveBoard((doc) => ({ ...doc, title: trimmed }), { immediateSave: true });
+      mutateActiveBoard((doc) => ({ ...doc, title: trimmed }), {
+        immediateSave: true,
+        actionName: '编辑标题',
+        coalescingKey: 'boardHeader',
+      });
     }
   }, [titleDraft, activeBoard?.id, activeBoard?.title, mutateActiveBoard]);
 
-  React.useLayoutEffect(() => registerBoardDrafts(() => {
-    commitTitleDraft();
-    commitGroupTitleDraft();
-    commitNoteDraft();
-    commitCropDraft();
-  }, !!(groupTitleDraft || noteDraft || cropDraft || titleDraft !== activeBoard?.title)), [
-    commitTitleDraft, commitGroupTitleDraft, commitNoteDraft, commitCropDraft,
-    groupTitleDraft, noteDraft, cropDraft, titleDraft, activeBoard?.title,
-  ]);
+  React.useLayoutEffect(
+    () =>
+      registerBoardDrafts(
+        () => {
+          commitTitleDraft();
+          commitGroupTitleDraft();
+          commitNoteDraft();
+          commitCropDraft();
+        },
+        !!(groupTitleDraft || editingNoteId || cropDraft || titleDraft !== activeBoard?.title),
+      ),
+    [
+      commitTitleDraft,
+      commitGroupTitleDraft,
+      commitNoteDraft,
+      commitCropDraft,
+      groupTitleDraft,
+      editingNoteId,
+      cropDraft,
+      titleDraft,
+      activeBoard?.title,
+    ],
+  );
 
   // Clean up timers, active gesture refs, and flush pending debounced saves on unmount
   useEffect(() => {
@@ -989,11 +1116,18 @@ export const MoodboardStudioView: React.FC = () => {
       if (cameraAnimTimerRef.current !== null) {
         window.clearTimeout(cameraAnimTimerRef.current);
       }
+      if (hoverSuspendTimerRef.current !== null) {
+        window.clearTimeout(hoverSuspendTimerRef.current);
+      }
+      if (hoverDwellTimerRef.current !== null) {
+        window.clearTimeout(hoverDwellTimerRef.current);
+      }
       commitGroupTitleDraft();
       commitNoteDraft();
       commitCropDraft();
       liveDragRef.current = null;
       liveResizeRef.current = null;
+      liveMultiScaleRef.current = null;
       liveRotateRef.current = null;
       livePortConnRef.current = null;
       livePanRef.current = null;
@@ -1055,10 +1189,11 @@ export const MoodboardStudioView: React.FC = () => {
 
   const applyZoomAtScreenPoint = useCallback(
     (factor: number, sx: number, sy: number, animate = false) => {
+      suspendHoverBriefly();
       const update = (prev: CameraState): CameraState => {
         const size = stageSizeRef.current;
         const worldBefore = screenToWorld({ x: sx, y: sy }, prev, size);
-        const nextZoom = Math.max(0.2, Math.min(3.0, prev.zoom * factor));
+        const nextZoom = clampMoodboardZoom(prev.zoom * factor);
         const nextCam: CameraState = { center: prev.center, zoom: nextZoom };
         const worldAfter = screenToWorld({ x: sx, y: sy }, nextCam, size);
         return {
@@ -1081,47 +1216,94 @@ export const MoodboardStudioView: React.FC = () => {
         });
       }
     },
-    [persistViewportQuietly, triggerSmoothCameraUpdate],
+    [persistViewportQuietly, suspendHoverBriefly, triggerSmoothCameraUpdate],
+  );
+
+  const fitRectToScreen = useCallback(
+    (bounds: BoardRect | null) => {
+      const size = stageSizeRef.current;
+      if (!bounds) {
+        triggerSmoothCameraUpdate(() => ({
+          center: { x: size.width * 0.5, y: size.height * 0.5 },
+          zoom: 1,
+        }));
+        return;
+      }
+      const w = Math.max(160, bounds.width);
+      const h = Math.max(160, bounds.height);
+      const fitZoom = Math.min((size.width - 120) / w, (size.height - 160) / h);
+      triggerSmoothCameraUpdate(() => ({
+        center: { x: bounds.x + bounds.width * 0.5, y: bounds.y + bounds.height * 0.5 },
+        zoom: Math.max(0.08, Math.min(2.0, fitZoom)),
+      }));
+    },
+    [triggerSmoothCameraUpdate],
   );
 
   const fitBoardToScreen = useCallback(() => {
-    const nodes = safeNodesRef.current;
-    const size = stageSizeRef.current;
-    if (nodes.length === 0) {
-      triggerSmoothCameraUpdate(() => ({
-        center: { x: size.width * 0.5, y: size.height * 0.5 },
-        zoom: 1,
-      }));
+    const doc = useMoodboardStore.getState().activeBoard;
+    fitRectToScreen(doc ? contentBoundingBox(doc) : null);
+  }, [fitRectToScreen]);
+
+  const fitSelectionToScreen = useCallback(() => {
+    const selected = safeNodesRef.current.filter((n) =>
+      useMoodboardStore.getState().selectedNodeIds.includes(n.id),
+    );
+    if (selected.length === 0) {
+      fitBoardToScreen();
       return;
     }
-    const minX = Math.min(...nodes.map((n) => n.frame.x));
-    const minY = Math.min(...nodes.map((n) => n.frame.y));
-    const maxX = Math.max(...nodes.map((n) => n.frame.x + n.frame.width));
-    const maxY = Math.max(...nodes.map((n) => n.frame.y + n.frame.height));
-    const w = Math.max(200, maxX - minX);
-    const h = Math.max(200, maxY - minY);
-    const fitZoom = Math.min((size.width - 120) / w, (size.height - 160) / h);
-    triggerSmoothCameraUpdate(() => ({
-      center: { x: (minX + maxX) * 0.5, y: (minY + maxY) * 0.5 },
-      zoom: Math.max(0.22, Math.min(1.8, fitZoom)),
-    }));
-  }, [triggerSmoothCameraUpdate]);
+    fitRectToScreen(unionNodeBoundingBox(selected));
+  }, [fitBoardToScreen, fitRectToScreen]);
 
-  // Non-passive native wheel listener on stageRef (zoom-around-cursor + smooth pan)
+  // Non-passive native wheel listener on stageRef (zoom-around-cursor + smooth pan + floating scroll yielding + momentum guard)
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
+    const isScrollableFloatingDescendant = (target: EventTarget | null): boolean => {
+      let cur = target as HTMLElement | null;
+      while (cur && cur !== el) {
+        if (cur.tagName === 'TEXTAREA') {
+          if (cur.scrollHeight > cur.clientHeight + 1) return true;
+        }
+        if (cur.dataset?.stageFloatingUi === 'true' || cur.dataset?.testid === 'note-edit-overlay') {
+          const style = window.getComputedStyle(cur);
+          if (
+            (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
+            cur.scrollHeight > cur.clientHeight + 1
+          ) {
+            return true;
+          }
+          if (
+            (style.overflowX === 'auto' || style.overflowX === 'scroll') &&
+            cur.scrollWidth > cur.clientWidth + 1
+          ) {
+            return true;
+          }
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+
     const onWheel = (e: WheelEvent) => {
       if (isEditorialRef.current) return;
+      if (isScrollableFloatingDescendant(e.target)) return;
       e.preventDefault();
       const rect = el.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
 
       if (e.ctrlKey || e.metaKey || e.altKey) {
+        lastWheelZoomAtRef.current = Date.now();
         const clamped = Math.max(-120, Math.min(120, e.deltaY));
         const factor = Math.exp(-clamped * 0.0045);
         applyZoomAtScreenPoint(factor, sx, sy, false);
+        return;
+      }
+
+      // Momentum guard: ignore brief residual trackpad inertia immediately after releasing Ctrl/Alt zoom
+      if (Date.now() - lastWheelZoomAtRef.current < 220) {
         return;
       }
 
@@ -1129,6 +1311,7 @@ export const MoodboardStudioView: React.FC = () => {
       const dy = e.shiftKey && Math.abs(e.deltaX) < 0.5 ? 0 : e.deltaY;
       if (dx === 0 && dy === 0) return;
 
+      suspendHoverBriefly();
       setCameraAnimated(false);
       setCamera((prev) => {
         const next: CameraState = {
@@ -1146,7 +1329,7 @@ export const MoodboardStudioView: React.FC = () => {
 
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [activeBoard?.id, applyZoomAtScreenPoint, persistViewportQuietly]);
+  }, [activeBoard?.id, applyZoomAtScreenPoint, persistViewportQuietly, suspendHoverBriefly]);
 
   // Selection & Transform helpers matching macOS MoodboardCanvasView
   const selectedNodeIdSet = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
@@ -1186,14 +1369,17 @@ export const MoodboardStudioView: React.FC = () => {
     (ids: string[], delta: number) => {
       if (ids.length === 0) return;
       const idSet = new Set(ids);
-      mutateActiveBoard((doc) => ({
-        ...doc,
-        nodes: doc.nodes.map((n) =>
-          idSet.has(n.id) && !n.isLocked
-            ? { ...n, rotationDegrees: normalizeDegrees(n.rotationDegrees + delta) }
-            : n,
-        ),
-      }));
+      mutateActiveBoard(
+        (doc) => ({
+          ...doc,
+          nodes: doc.nodes.map((n) =>
+            idSet.has(n.id) && !n.isLocked
+              ? { ...n, rotationDegrees: normalizeDegrees(n.rotationDegrees + delta) }
+              : n,
+          ),
+        }),
+        { actionName: '旋转节点' },
+      );
     },
     [mutateActiveBoard],
   );
@@ -1202,12 +1388,15 @@ export const MoodboardStudioView: React.FC = () => {
     (ids: string[]) => {
       if (ids.length === 0) return;
       const idSet = new Set(ids);
-      mutateActiveBoard((doc) => ({
-        ...doc,
-        nodes: doc.nodes.map((n) =>
-          idSet.has(n.id) && !n.isLocked ? { ...n, rotationDegrees: 0 } : n,
-        ),
-      }));
+      mutateActiveBoard(
+        (doc) => ({
+          ...doc,
+          nodes: doc.nodes.map((n) =>
+            idSet.has(n.id) && !n.isLocked ? { ...n, rotationDegrees: 0 } : n,
+          ),
+        }),
+        { actionName: '重置角度' },
+      );
     },
     [mutateActiveBoard],
   );
@@ -1216,16 +1405,19 @@ export const MoodboardStudioView: React.FC = () => {
     (ids: string[], horizontal: boolean) => {
       if (ids.length === 0) return;
       const idSet = new Set(ids);
-      mutateActiveBoard((doc) => ({
-        ...doc,
-        nodes: doc.nodes.map((n) =>
-          idSet.has(n.id) && !n.isLocked
-            ? horizontal
-              ? { ...n, flipHorizontal: !n.flipHorizontal }
-              : { ...n, flipVertical: !n.flipVertical }
-            : n,
-        ),
-      }));
+      mutateActiveBoard(
+        (doc) => ({
+          ...doc,
+          nodes: doc.nodes.map((n) =>
+            idSet.has(n.id) && !n.isLocked
+              ? horizontal
+                ? { ...n, flipHorizontal: !n.flipHorizontal }
+                : { ...n, flipVertical: !n.flipVertical }
+              : n,
+          ),
+        }),
+        { actionName: horizontal ? '水平翻转' : '上下翻转' },
+      );
     },
     [mutateActiveBoard],
   );
@@ -1253,10 +1445,13 @@ export const MoodboardStudioView: React.FC = () => {
       const idSet = new Set(childIds);
       const children = safeNodesRef.current.filter((n) => idSet.has(n.id));
       const reflowed = reflowNodesInsideGroupFrame(group.frame, children, assetsByIdRef.current);
-      mutateActiveBoard((doc) => ({
-        ...doc,
-        nodes: doc.nodes.map((n) => (reflowed[n.id] ? { ...n, frame: reflowed[n.id] } : n)),
-      }));
+      mutateActiveBoard(
+        (doc) => ({
+          ...doc,
+          nodes: doc.nodes.map((n) => (reflowed[n.id] ? { ...n, frame: reflowed[n.id] } : n)),
+        }),
+        { actionName: '重排分组内容' },
+      );
     },
     [enclosedChildIdsFor, mutateActiveBoard],
   );
@@ -1266,13 +1461,53 @@ export const MoodboardStudioView: React.FC = () => {
     return { x: 260, y: 200 };
   }, []);
 
-  const handleCopyAssets = useCallback(
-    async (assetIds: string[]) => {
-      if (assetIds.length === 0) return;
-      setBoardClipboard(assetIds, false);
-      await useLibraryStore.getState().copyAssetsWithFeedback(assetIds);
+  const handleCopyNodes = useCallback(
+    async (nodeIds: string[]) => {
+      const doc = useMoodboardStore.getState().activeBoard;
+      if (!doc || nodeIds.length === 0) return;
+      const fragment = extractBoardFragment(doc, new Set(nodeIds));
+      if (fragment.nodes.length === 0) return;
+      const json = JSON.stringify(fragment);
+      const assetIds = Array.from(
+        new Set(
+          fragment.nodes
+            .filter((n) => 'assetRef' in n.kind)
+            .map((n) => ('assetRef' in n.kind ? n.kind.assetRef.assetID : ''))
+            .filter(Boolean),
+        ),
+      );
+      setBoardFragmentClipboard(json);
+      if (assetIds.length > 0) {
+        setBoardClipboard(assetIds, false);
+      }
+      try {
+        const res = await transport.writeBoardFragmentClipboard(json, assetIds);
+        if (res.totalAssets > 0 && res.copiedFiles === 0) {
+          pushToast({
+            message: '已拷贝画布元素（原文件暂未下载）',
+            tone: 'info',
+            durationMs: 2600,
+          });
+        } else {
+          pushToast({
+            message: `已拷贝 ${fragment.nodes.length} 项画布元素`,
+            tone: 'success',
+            durationMs: 2200,
+          });
+        }
+      } catch {
+        if (assetIds.length > 0) {
+          await useLibraryStore.getState().copyAssetsWithFeedback(assetIds);
+        } else {
+          pushToast({
+            message: `已拷贝 ${fragment.nodes.length} 项画布元素`,
+            tone: 'success',
+            durationMs: 2200,
+          });
+        }
+      }
     },
-    [setBoardClipboard],
+    [pushToast, setBoardClipboard, setBoardFragmentClipboard, transport],
   );
 
   const removeBoardNodesWithFeedback = useCallback(
@@ -1287,35 +1522,35 @@ export const MoodboardStudioView: React.FC = () => {
 
   const handleCutNodes = useCallback(
     async (nodeIds: string[]) => {
-      if (nodeIds.length === 0) return;
+      const doc = useMoodboardStore.getState().activeBoard;
+      if (!doc || nodeIds.length === 0) return;
       const idSet = new Set(nodeIds);
+      const fragment = extractBoardFragment(doc, idSet);
       const assetIds = Array.from(
         new Set(
-          safeNodesRef.current
-            .filter((n) => idSet.has(n.id) && 'assetRef' in n.kind)
+          fragment.nodes
+            .filter((n) => 'assetRef' in n.kind)
             .map((n) => ('assetRef' in n.kind ? n.kind.assetRef.assetID : ''))
             .filter(Boolean),
         ),
       );
-      if (assetIds.length > 0) {
-        setBoardClipboard(assetIds, true);
-        void transport.copyAssetsToClipboard(assetIds, { source: 'cut' }).catch(() => {});
+      if (fragment.nodes.length > 0) {
+        const json = JSON.stringify(fragment);
+        setBoardFragmentClipboard(json);
+        if (assetIds.length > 0) {
+          setBoardClipboard(assetIds, true);
+        }
+        void transport.writeBoardFragmentClipboard(json, assetIds).catch(() => {});
       }
-      const existingIds = safeNodesRef.current
-        .filter((n) => idSet.has(n.id))
+      const existingUnlockedIds = safeNodesRef.current
+        .filter((n) => idSet.has(n.id) && !n.isLocked)
         .map((n) => n.id);
-      if (existingIds.length > 0) {
-        setEditingNoteId((cur) => (cur && existingIds.includes(cur) ? null : cur));
-        setEditingGroupId((cur) => (cur && existingIds.includes(cur) ? null : cur));
-        removeNodes(existingIds, { assetsById: assetsByIdRef.current, showUndoToast: false });
-        const cutMsg =
-          assetIds.length > 0
-            ? assetIds.length === existingIds.length
-              ? `已剪切 ${assetIds.length} 项素材，可按 Ctrl+V 粘贴`
-              : `已剪切 ${assetIds.length} 项素材（共移除 ${existingIds.length} 项），可按 Ctrl+V 粘贴`
-            : `已移除 ${existingIds.length} 项画布元素`;
+      if (existingUnlockedIds.length > 0) {
+        setEditingNoteId((cur) => (cur && existingUnlockedIds.includes(cur) ? null : cur));
+        setEditingGroupId((cur) => (cur && existingUnlockedIds.includes(cur) ? null : cur));
+        removeNodes(existingUnlockedIds, { assetsById: assetsByIdRef.current, showUndoToast: false });
         pushToast({
-          message: cutMsg,
+          message: `已剪切 ${existingUnlockedIds.length} 项画布元素，可按 Ctrl+V 粘贴`,
           tone: 'info',
           actionLabel: '撤销',
           durationMs: 4200,
@@ -1323,12 +1558,36 @@ export const MoodboardStudioView: React.FC = () => {
         });
       }
     },
-    [pushToast, removeNodes, setBoardClipboard, transport],
+    [pushToast, removeNodes, setBoardClipboard, setBoardFragmentClipboard, transport],
   );
 
   const handlePasteIntoBoard = useCallback(
-    (dropPt?: BoardPoint) => {
+    async (dropPt?: BoardPoint) => {
       const origin = dropPt ?? getSpawnWorldCenter();
+      // 1. Prefer full-node rich board fragment from system clipboard or store mirror
+      try {
+        const systemJson = await transport.readBoardFragmentClipboard().catch(() => null);
+        const rawJson = systemJson ?? clipboardFragmentJson;
+        const fragment = parseBoardFragmentJson(rawJson);
+        if (fragment && fragment.nodes.length > 0) {
+          const pastedIds = pasteBoardFragment(fragment, origin, assetsByIdRef.current);
+          if (pastedIds.length > 0) {
+            if (clipboardIsCut) {
+              setBoardClipboard([], false);
+            }
+            pushToast({
+              message: `已粘贴 ${pastedIds.length} 项画布元素`,
+              tone: 'success',
+              durationMs: 2200,
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fall through to asset clipboard
+      }
+
+      // 2. Fallback to asset-ID clipboard
       if (clipboardAssetIds.length > 0) {
         clipboardAssetIds.forEach((aid, idx) => {
           addAssetNodeAt(
@@ -1347,16 +1606,19 @@ export const MoodboardStudioView: React.FC = () => {
         });
         return;
       }
-      pushToast({ message: '剪贴板中没有可粘贴的情绪板素材', tone: 'info', durationMs: 2200 });
+      pushToast({ message: '剪贴板中没有可粘贴的情绪板元素', tone: 'info', durationMs: 2200 });
     },
     [
       addAssetNodeAt,
       clipboardAssetIds,
+      clipboardFragmentJson,
       clipboardIsCut,
       getSpawnWorldCenter,
+      pasteBoardFragment,
       pushToast,
       setBoardClipboard,
       syncBoardPalette,
+      transport,
     ],
   );
 
@@ -1420,8 +1682,7 @@ export const MoodboardStudioView: React.FC = () => {
     return true;
   }, [openBoardAsset, selectedNodeIdSet]);
 
-  // Complete macOS keyboard shortcut parity (V/H/C/P/E, R/Shift+R, Shift+H/V, Ctrl+A/C/X/V,
-  // Space tap Quick Look vs Space+drag pan, Delete/Backspace, Escape, Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y)
+  // Complete macOS Moodboard v2 keyboard shortcut parity
   useEffect(() => {
     const isOverlaySuspended = () => {
       const coord = useCoordinatorStore.getState();
@@ -1432,7 +1693,8 @@ export const MoodboardStudioView: React.FC = () => {
           coord.captureOpen ||
           coord.onboardingOpen ||
           coord.moodboardGeneratorOpen ||
-          genOpen,
+          genOpen ||
+          editingNoteId,
       );
     };
 
@@ -1470,8 +1732,24 @@ export const MoodboardStudioView: React.FC = () => {
         redo();
         return;
       }
+      if (mod && e.shiftKey && lower === 'g' && !e.altKey) {
+        if (selectedNodeIds.length > 0) {
+          e.preventDefault();
+          ungroupSelectedNodes();
+        }
+        return;
+      }
 
       if (mod && !e.shiftKey && !e.altKey) {
+        if (lower === 's') {
+          e.preventDefault();
+          commitTitleDraft();
+          commitGroupTitleDraft();
+          commitNoteDraft();
+          commitCropDraft();
+          void retrySaveNow();
+          return;
+        }
         if (lower === 'a') {
           e.preventDefault();
           setSelectedNodeIds(safeNodesRef.current.map((n) => n.id));
@@ -1479,17 +1757,9 @@ export const MoodboardStudioView: React.FC = () => {
           return;
         }
         if (lower === 'c') {
-          const assetIds = Array.from(
-            new Set(
-              safeNodesRef.current
-                .filter((n) => selectedNodeIdSet.has(n.id) && 'assetRef' in n.kind)
-                .map((n) => ('assetRef' in n.kind ? n.kind.assetRef.assetID : ''))
-                .filter(Boolean),
-            ),
-          );
-          if (assetIds.length > 0) {
+          if (selectedNodeIds.length > 0) {
             e.preventDefault();
-            void handleCopyAssets(assetIds);
+            void handleCopyNodes(selectedNodeIds);
           }
           return;
         }
@@ -1501,12 +1771,81 @@ export const MoodboardStudioView: React.FC = () => {
           return;
         }
         if (lower === 'v') {
-          if (clipboardAssetIds.length > 0) {
+          if (clipboardFragmentJson || clipboardAssetIds.length > 0) {
             e.preventDefault();
-            handlePasteIntoBoard();
+            void handlePasteIntoBoard();
           }
           return;
         }
+        if (lower === 'd') {
+          if (selectedNodeIds.length > 0) {
+            e.preventDefault();
+            const pasted = duplicateSelectedNodes({ x: 24, y: 24 });
+            if (pasted.length > 0) {
+              pushToast({ message: `已创建 ${pasted.length} 项副本`, tone: 'info', durationMs: 1800 });
+            }
+          }
+          return;
+        }
+        if (lower === 'g') {
+          if (selectedNodeIds.length > 0) {
+            e.preventDefault();
+            groupSelectedNodes();
+          }
+          return;
+        }
+        if (lower === 'l') {
+          if (selectedNodeIds.length > 0) {
+            e.preventDefault();
+            const idSet = new Set(selectedNodeIds);
+            const allLocked = safeNodesRef.current
+              .filter((n) => idSet.has(n.id))
+              .every((n) => n.isLocked);
+            mutateActiveBoard(
+              (doc) => ({
+                ...doc,
+                nodes: doc.nodes.map((n) =>
+                  idSet.has(n.id) ? { ...n, isLocked: !allLocked } : n,
+                ),
+              }),
+              { recordUndo: true, immediateSave: true, actionName: allLocked ? '解锁节点' : '锁定节点' },
+            );
+          }
+          return;
+        }
+      }
+
+      // Shift+1: Fit All; Shift+2: Fit Selection
+      if (!mod && !e.altKey && e.shiftKey && !isEditorialRef.current) {
+        if (e.code === 'Digit1' || e.key === '!') {
+          e.preventDefault();
+          fitBoardToScreen();
+          return;
+        }
+        if (e.code === 'Digit2' || e.key === '@') {
+          e.preventDefault();
+          fitSelectionToScreen();
+          return;
+        }
+      }
+
+      // Arrow keys: 1px / 10px (with Shift) nudge for selected unlocked nodes
+      if (
+        !mod &&
+        !e.altKey &&
+        !isEditorialRef.current &&
+        selectedNodeIds.length > 0 &&
+        (e.key === 'ArrowLeft' ||
+          e.key === 'ArrowRight' ||
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown')
+      ) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0;
+        const dy = e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0;
+        nudgeSelectedNodes(dx, dy);
+        return;
       }
 
       if (e.key === 'Delete' || e.key === 'Backspace') {
@@ -1528,6 +1867,7 @@ export const MoodboardStudioView: React.FC = () => {
         if (onlyNode && !onlyNode.isLocked && 'note' in onlyNode.kind) {
           e.preventDefault();
           setEditingGroupId(null);
+          setEditingNoteIsNew(false);
           setEditingNoteId(onlyNode.id);
           return;
         }
@@ -1538,9 +1878,12 @@ export const MoodboardStudioView: React.FC = () => {
           setPendingConnector(null);
           return;
         }
-        if (contextMenu || editingConnector) {
+        if (contextMenu || editingConnector || alignMenuOpen || layerMenuOpen || zoomMenuOpen) {
           setContextMenu(null);
           setEditingConnector(null);
+          setAlignMenuOpen(false);
+          setLayerMenuOpen(false);
+          setZoomMenuOpen(false);
           return;
         }
         if (tool !== 'select') {
@@ -1636,25 +1979,44 @@ export const MoodboardStudioView: React.FC = () => {
   }, [
     undo,
     redo,
+    retrySaveNow,
+    commitTitleDraft,
+    commitGroupTitleDraft,
+    commitNoteDraft,
+    commitCropDraft,
     removeBoardNodesWithFeedback,
     removeConnector,
     selectedNodeIds,
     selectedNodeIdSet,
     selectedConnectorId,
+    setSelectedConnectorId,
     pendingConnector,
     contextMenu,
     editingConnector,
+    editingNoteId,
+    alignMenuOpen,
+    layerMenuOpen,
+    zoomMenuOpen,
     tool,
     genOpen,
     clipboardAssetIds,
+    clipboardFragmentJson,
     setSelectedNodeIds,
     setSwappingNodeId,
     rotateNodes,
     flipNodes,
     switchBoardMode,
-    handleCopyAssets,
+    handleCopyNodes,
     handleCutNodes,
     handlePasteIntoBoard,
+    duplicateSelectedNodes,
+    groupSelectedNodes,
+    ungroupSelectedNodes,
+    nudgeSelectedNodes,
+    fitBoardToScreen,
+    fitSelectionToScreen,
+    mutateActiveBoard,
+    pushToast,
     openQuickLookForSelectedNode,
   ]);
 
@@ -1718,7 +2080,7 @@ export const MoodboardStudioView: React.FC = () => {
   const sweepEraseAtWorldPoint = useCallback((worldPt: BoardPoint) => {
     const eraser = liveEraserRef.current;
     if (!eraser) return;
-    const hitRadius = 18 / Math.max(0.2, cameraRef.current.zoom);
+    const hitRadius = 18 / Math.max(0.05, cameraRef.current.zoom);
     let changed = false;
 
     for (const stroke of safeInkStrokesRef.current) {
@@ -1758,10 +2120,11 @@ export const MoodboardStudioView: React.FC = () => {
   useEffect(() => {
     if (!isAnyGestureActive) return;
 
-    const handleMove = (clientX: number, clientY: number, shiftKey: boolean) => {
+    const handleMove = (clientX: number, clientY: number, shiftKey: boolean, altKey: boolean) => {
       // 1. Camera pan
       const pan = livePanRef.current;
       if (pan) {
+        suspendHoverBriefly();
         const dx = clientX - pan.startClientX;
         const dy = clientY - pan.startClientY;
         if (pan.fromSpace && Math.hypot(dx, dy) >= 2) {
@@ -1785,7 +2148,7 @@ export const MoodboardStudioView: React.FC = () => {
       if (stroke) {
         const pt = clientToWorld(clientX, clientY);
         const last = stroke[stroke.length - 1];
-        const minDist = 2 / Math.max(0.2, cameraRef.current.zoom);
+        const minDist = 2 / Math.max(0.05, cameraRef.current.zoom);
         if (!last || Math.hypot(pt.x - last.x, pt.y - last.y) >= minDist) {
           const next = [...stroke, { x: pt.x, y: pt.y, pressure: 0.6 }];
           liveStrokeRef.current = next;
@@ -1810,7 +2173,7 @@ export const MoodboardStudioView: React.FC = () => {
         return;
       }
 
-      // 5. Marquee rubber-band selection
+      // 5. Marquee rubber-band selection (groupFrame requires full enclosure; other nodes intersect)
       const mq = liveMarqueeRef.current;
       if (mq) {
         const screenPt = clientToStage(clientX, clientY);
@@ -1829,6 +2192,9 @@ export const MoodboardStudioView: React.FC = () => {
           const hit = safeNodesRef.current
             .filter((n) => {
               const r = n.frame;
+              if ('groupFrame' in n.kind) {
+                return r.x >= left && r.x + r.width <= right && r.y >= top && r.y + r.height <= bottom;
+              }
               return r.x < right && r.x + r.width > left && r.y < bottom && r.y + r.height > top;
             })
             .map((n) => n.id);
@@ -1856,6 +2222,34 @@ export const MoodboardStudioView: React.FC = () => {
         const next = { ...rot, liveDegrees: raw };
         liveRotateRef.current = next;
         setLiveRotate(next);
+        return;
+      }
+
+      // 6b. Multi-select similarity corner scale (Alt scales around center, default opposite corner)
+      const ms = liveMultiScaleRef.current;
+      if (ms) {
+        const doc = useMoodboardStore.getState().activeBoard;
+        if (!doc) return;
+        const curWorld = clientToWorld(clientX, clientY);
+        const anchor = altKey
+          ? {
+              x: ms.origBounds.x + ms.origBounds.width * 0.5,
+              y: ms.origBounds.y + ms.origBounds.height * 0.5,
+            }
+          : ms.anchorWorld;
+        const refStartDist = altKey ? ms.startDist * 0.5 : ms.startDist;
+        const curDist = Math.hypot(curWorld.x - anchor.x, curWorld.y - anchor.y);
+        const factor = Math.max(0.1, Math.min(8, curDist / Math.max(12, refStartDist)));
+        const scaledDoc = scaleBoardNodes(doc, new Set(ms.nodeIds), factor, anchor);
+        const previewFrames: Record<string, BoardRect> = {};
+        for (const n of scaledDoc.nodes) {
+          if (ms.nodeIds.includes(n.id)) {
+            previewFrames[n.id] = n.frame;
+          }
+        }
+        const next: LiveMultiScaleState = { ...ms, anchorWorld: anchor, factor, previewFrames };
+        liveMultiScaleRef.current = next;
+        setLiveMultiScale(next);
         return;
       }
 
@@ -1954,7 +2348,7 @@ export const MoodboardStudioView: React.FC = () => {
         let snapH: number | null = null;
 
         if (anchorNode) {
-          const threshold = SNAP_THRESHOLD_PX / Math.max(0.2, z);
+          const threshold = SNAP_THRESHOLD_PX / Math.max(0.05, z);
           const orig = anchorNode.frame;
           const candMinX = orig.x + dx;
           const candMidX = orig.x + orig.width * 0.5 + dx;
@@ -2008,6 +2402,7 @@ export const MoodboardStudioView: React.FC = () => {
       const portConn = livePortConnRef.current;
       const mq = liveMarqueeRef.current;
       const rot = liveRotateRef.current;
+      const ms = liveMultiScaleRef.current;
       const res = liveResizeRef.current;
       const drag = liveDragRef.current;
 
@@ -2018,6 +2413,7 @@ export const MoodboardStudioView: React.FC = () => {
       livePortConnRef.current = null;
       liveMarqueeRef.current = null;
       liveRotateRef.current = null;
+      liveMultiScaleRef.current = null;
       liveResizeRef.current = null;
       liveDragRef.current = null;
 
@@ -2027,6 +2423,7 @@ export const MoodboardStudioView: React.FC = () => {
       setLivePortConn(null);
       setLiveMarquee(null);
       setLiveRotate(null);
+      setLiveMultiScale(null);
       setLiveResize(null);
       setLiveDrag(null);
       setGuides({ vertical: null, horizontal: null });
@@ -2080,53 +2477,74 @@ export const MoodboardStudioView: React.FC = () => {
         setSelectedConnectorId(null);
         setSwappingNodeId(null);
         setEditingNoteId(null);
+        setEditingNoteIsNew(false);
         setEditingGroupId(null);
       }
 
       if (rot && Math.abs(rot.liveDegrees - rot.startDegrees) > 0.05) {
         const finalAngle = normalizeDegrees(rot.liveDegrees);
-        mutateActiveBoard((doc) => ({
-          ...doc,
-          nodes: doc.nodes.map((n) =>
-            n.id === rot.nodeId
-              ? { ...n, rotationDegrees: finalAngle, updatedAt: msToCocoaSeconds(Date.now()) }
-              : n,
-          ),
-        }));
+        mutateActiveBoard(
+          (doc) => ({
+            ...doc,
+            nodes: doc.nodes.map((n) =>
+              n.id === rot.nodeId
+                ? { ...n, rotationDegrees: finalAngle, updatedAt: msToCocoaSeconds(Date.now()) }
+                : n,
+            ),
+          }),
+          { actionName: '旋转节点' },
+        );
+      }
+
+      if (ms && Math.abs(ms.factor - 1) > 0.005) {
+        mutateActiveBoard(
+          (doc) => scaleBoardNodes(doc, new Set(ms.nodeIds), ms.factor, ms.anchorWorld),
+          { actionName: '等比缩放选区' },
+        );
       }
 
       if (res) {
         const finalRect = res.liveRect;
         const finalChildren = res.reflowedChildren;
-        mutateActiveBoard((doc) => ({
-          ...doc,
-          nodes: doc.nodes.map((n) => {
-            if (n.id === res.nodeId) {
-              return { ...n, frame: finalRect, updatedAt: msToCocoaSeconds(Date.now()) };
-            }
-            if (finalChildren[n.id]) {
-              return { ...n, frame: finalChildren[n.id], updatedAt: msToCocoaSeconds(Date.now()) };
-            }
-            return n;
+        mutateActiveBoard(
+          (doc) => ({
+            ...doc,
+            nodes: doc.nodes.map((n) => {
+              if (n.id === res.nodeId) {
+                return { ...n, frame: finalRect, updatedAt: msToCocoaSeconds(Date.now()) };
+              }
+              if (finalChildren[n.id]) {
+                return { ...n, frame: finalChildren[n.id], updatedAt: msToCocoaSeconds(Date.now()) };
+              }
+              return n;
+            }),
           }),
-        }));
+          { actionName: '调整尺寸' },
+        );
       }
 
       if (drag && drag.started) {
         lastNodeDragEndedAtRef.current = Date.now();
         if (Math.hypot(drag.dx, drag.dy) > 0.5) {
-          mutateActiveBoard((doc) => ({
-            ...doc,
-            nodes: doc.nodes.map((n) =>
-              drag.movingIds.has(n.id) && !n.isLocked
-                ? {
-                    ...n,
-                    frame: { ...n.frame, x: n.frame.x + drag.dx, y: n.frame.y + drag.dy },
-                    updatedAt: msToCocoaSeconds(Date.now()),
-                  }
-                : n,
-            ),
-          }));
+          if (drag.altDuplicate) {
+            duplicateSelectedNodes({ x: drag.dx, y: drag.dy });
+          } else {
+            mutateActiveBoard(
+              (doc) => ({
+                ...doc,
+                nodes: doc.nodes.map((n) =>
+                  drag.movingIds.has(n.id) && !n.isLocked
+                    ? {
+                        ...n,
+                        frame: { ...n.frame, x: n.frame.x + drag.dx, y: n.frame.y + drag.dy },
+                        updatedAt: msToCocoaSeconds(Date.now()),
+                      }
+                    : n,
+                ),
+              }),
+              { actionName: '移动节点' },
+            );
+          }
         }
       }
     };
@@ -2135,11 +2553,11 @@ export const MoodboardStudioView: React.FC = () => {
     let gestureCommitted = false;
     const onPointerMove = (e: PointerEvent) => {
       sawPointerMove = true;
-      handleMove(e.clientX, e.clientY, e.shiftKey);
+      handleMove(e.clientX, e.clientY, e.shiftKey, e.altKey);
     };
     const onMouseMove = (e: MouseEvent) => {
       if (sawPointerMove) return;
-      handleMove(e.clientX, e.clientY, e.shiftKey);
+      handleMove(e.clientX, e.clientY, e.shiftKey, e.altKey);
     };
     const onUp = () => {
       if (gestureCommitted) return;
@@ -2166,12 +2584,15 @@ export const MoodboardStudioView: React.FC = () => {
     clientToWorld,
     clientToStage,
     sweepEraseAtWorldPoint,
+    suspendHoverBriefly,
     persistViewportQuietly,
     addInkStroke,
     eraseInkAndConnectors,
     addConnector,
     mutateActiveBoard,
+    duplicateSelectedNodes,
     setSelectedNodeIds,
+    setSelectedConnectorId,
     setSwappingNodeId,
   ]);
 
@@ -2192,19 +2613,19 @@ export const MoodboardStudioView: React.FC = () => {
     [editorialSolved],
   );
 
-  // Freeform world camera CSS transform & architectural dot grid math
+  // Freeform world camera CSS transform & smooth-fade architectural dot grid math
   const worldTx = stageSize.width * 0.5 - camera.center.x * camera.zoom;
   const worldTy = stageSize.height * 0.5 - camera.center.y * camera.zoom;
 
   const dotGridStyle = useMemo<React.CSSProperties>(() => {
-    const z = camera.zoom;
-    let worldStep = 28;
-    while (worldStep * z < 16) worldStep *= 2;
-    while (worldStep * z > 56) worldStep *= 0.5;
-    const step = Math.max(16, Math.min(64, Math.round(worldStep * z * 2) / 2));
-    const dotRadius = Math.max(0.8, Math.min(1.5, z));
-    const alpha = z < 0.35 ? 0.055 : 0.11;
-    const dotColor = isDark ? `rgba(255,255,255,${alpha})` : `rgba(0,0,0,${alpha})`;
+    if (!showDotGrid) return { opacity: 0 };
+    const metrics = computeDotGridMetrics(camera.zoom, isDark);
+    if (!metrics.visible) return { opacity: 0 };
+    const step = metrics.screenStep;
+    const dotRadius = metrics.dotRadius;
+    const dotColor = isDark
+      ? `rgba(255,255,255,${metrics.alpha})`
+      : `rgba(0,0,0,${metrics.alpha})`;
     const phaseX = positiveMod(worldTx, step);
     const phaseY = positiveMod(worldTy, step);
     return {
@@ -2212,7 +2633,7 @@ export const MoodboardStudioView: React.FC = () => {
       backgroundSize: `${step}px ${step}px`,
       backgroundPosition: `${phaseX - step * 0.5}px ${phaseY - step * 0.5}px`,
     };
-  }, [camera.zoom, isDark, worldTx, worldTy]);
+  }, [camera.zoom, isDark, showDotGrid, worldTx, worldTy]);
 
   const visibleConnectors = useMemo(
     () =>
@@ -2239,9 +2660,10 @@ export const MoodboardStudioView: React.FC = () => {
       return [];
     }
     if (tool === 'connector') return orderedRenderNodes;
-    if (selectedNodeIds.length === 0 && !hoveredNodeId) return [];
+    const activeHover = zoomLod === 'far' || hoverSuspended ? null : hoveredNodeId;
+    if (selectedNodeIds.length === 0 && !activeHover) return [];
     const selSet = new Set(selectedNodeIds);
-    return orderedRenderNodes.filter((n) => selSet.has(n.id) || n.id === hoveredNodeId);
+    return orderedRenderNodes.filter((n) => selSet.has(n.id) || n.id === activeHover);
   }, [
     isEditorial,
     tool,
@@ -2251,20 +2673,41 @@ export const MoodboardStudioView: React.FC = () => {
     orderedRenderNodes,
     selectedNodeIds,
     hoveredNodeId,
+    hoverSuspended,
+    zoomLod,
   ]);
 
   if (!activeBoard) return null;
 
-  const currentExportOptions = (overrideFormat?: BoardImageFormat): MoodboardExportOptions => ({
-    scale: Number(exportScale),
-    format: overrideFormat ?? exportFormat,
-    includeAnnotations: exportAnnotations,
-    includePaletteStrip: exportPalette,
-    darkAppearance: exportDark,
-    containerWidth: stageSize.width,
-  });
+  const currentExportOptions = (overrideFormat?: BoardImageFormat): MoodboardExportOptions => {
+    const fmt = overrideFormat ?? exportFormat;
+    const effectiveBg: BoardExportBackground =
+      fmt === 'jpeg' && exportBackground === 'transparent' ? 'matchAppearance' : exportBackground;
+    const resolvedDark =
+      effectiveBg === 'dark' ? true : effectiveBg === 'light' ? false : isDark;
+    const useSelection = exportSelectionOnly && selectedNodeIds.length > 0;
+    return {
+      scale: fmt === 'pdf' ? 1 : Number(exportScale),
+      format: fmt,
+      includeAnnotations: exportAnnotations,
+      includePaletteStrip: exportPalette,
+      darkAppearance: resolvedDark,
+      background: effectiveBg,
+      exportSelectionOnly: useSelection,
+      selectedNodeIds: useSelection ? selectedNodeIds : undefined,
+      containerWidth: stageSize.width,
+    };
+  };
 
   const hasExportableContent = safeNodes.length > 0 || safeInkStrokes.length > 0;
+
+  const flushAllDraftsBeforeExport = async () => {
+    commitTitleDraft();
+    commitGroupTitleDraft();
+    commitNoteDraft();
+    commitCropDraft();
+    await useMoodboardStore.getState().flushPendingSaves();
+  };
 
   const handleExportImage = async (overrideFormat?: BoardImageFormat) => {
     if (exporting) return;
@@ -2273,29 +2716,45 @@ export const MoodboardStudioView: React.FC = () => {
       return;
     }
     const fmt = overrideFormat ?? exportFormat;
-    const ext = fmt === 'png' ? 'png' : 'jpg';
+    const ext = fmt === 'png' ? 'png' : fmt === 'pdf' ? 'pdf' : 'jpg';
     const stem = sanitizeExportFileName(activeBoard.title);
     setExporting(true);
     try {
-      await useMoodboardStore.getState().flushPendingSaves();
+      await flushAllDraftsBeforeExport();
       const dest = await transport.saveFileDialog(`${stem}.${ext}`, [
-        { name: fmt.toUpperCase(), extensions: [ext] },
+        { name: fmt === 'pdf' ? 'PDF 矢量文档' : fmt.toUpperCase(), extensions: [ext] },
       ]);
       if (!dest) return;
       const latestBoard = useMoodboardStore.getState().activeBoard ?? activeBoard;
-      const bytes = await transport.exportBoardImageFile(
+      const report = await transport.exportBoardFile(
         latestBoard,
         currentExportOptions(fmt),
         dest,
       );
       setExportOpen(false);
-      pushToast({
-        message: `已导出 ${exportScale}× ${fmt.toUpperCase()}（${Math.round(bytes / 1024)} KB）`,
-        tone: 'success',
-      });
+      const kb = Math.max(1, Math.round(report.byteLength / 1024));
+      if (fmt === 'pdf') {
+        pushToast({
+          message: report.transparentBackground
+            ? `已导出透明底 PDF（${kb} KB）`
+            : `已导出矢量 PDF（${kb} KB）`,
+          tone: 'success',
+          durationMs: 3600,
+        });
+      } else {
+        const downscaleSuffix = report.wasDownscaled
+          ? `，大图已自动适配至 ${report.effectiveScale.toFixed(1)}×`
+          : '';
+        const bgPrefix = report.transparentBackground ? '透明底 ' : '';
+        pushToast({
+          message: `已导出 ${bgPrefix}${report.effectiveScale.toFixed(report.wasDownscaled ? 1 : 0)}× ${fmt.toUpperCase()}（${report.width}×${report.height}，${kb} KB${downscaleSuffix}）`,
+          tone: 'success',
+          durationMs: 3800,
+        });
+      }
     } catch (err) {
       pushToast({
-        message: `导出图片失败：${err instanceof Error ? err.message : String(err)}`,
+        message: `导出失败：${err instanceof Error ? err.message : String(err)}`,
         tone: 'error',
       });
     } finally {
@@ -2311,7 +2770,7 @@ export const MoodboardStudioView: React.FC = () => {
     }
     setExporting(true);
     try {
-      await useMoodboardStore.getState().flushPendingSaves();
+      await flushAllDraftsBeforeExport();
       const latestBoard = useMoodboardStore.getState().activeBoard ?? activeBoard;
       await transport.copyBoardImageToClipboard(latestBoard, {
         ...currentExportOptions('png'),
@@ -2341,7 +2800,7 @@ export const MoodboardStudioView: React.FC = () => {
     const stem = sanitizeExportFileName(activeBoard.title);
     setExporting(true);
     try {
-      await useMoodboardStore.getState().flushPendingSaves();
+      await flushAllDraftsBeforeExport();
       const dest = await transport.saveFileDialog(`${stem}.charkleboard`, [
         { name: 'Charkle Figma Bridge', extensions: ['charkleboard'] },
       ]);
@@ -2377,13 +2836,17 @@ export const MoodboardStudioView: React.FC = () => {
     const stem = sanitizeExportFileName(activeBoard.title);
     setExporting(true);
     try {
-      await useMoodboardStore.getState().flushPendingSaves();
+      await flushAllDraftsBeforeExport();
       const dest = await transport.saveFileDialog(`${stem}.pur`, [
         { name: 'PureRef 场景 (.pur)', extensions: ['pur'] },
       ]);
       if (!dest) return;
       const latestBoard = useMoodboardStore.getState().activeBoard ?? activeBoard;
-      const report = await transport.exportMoodboardToPureRef(latestBoard, dest);
+      const report = await transport.exportMoodboardToPureRef(
+        latestBoard,
+        dest,
+        exportSelectionOnly && selectedNodeIds.length > 0 ? selectedNodeIds : null,
+      );
       setExportOpen(false);
       pushToast({
         message: `已导出 PureRef 场景（${report.imageCount} 张图 / ${report.noteCount} 条便签）`,
@@ -2613,8 +3076,69 @@ export const MoodboardStudioView: React.FC = () => {
     setLivePortConn(next);
   };
 
+  const startMultiScaleHandle = (
+    e: React.PointerEvent,
+    corner: ResizeCorner,
+    origBounds: BoardRect,
+  ) => {
+    if (e.button !== 0 || selectedUnlockedNodes.length < 2) return;
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+    } catch {
+      // ignore synthetic events
+    }
+    const cornerMeta = RESIZE_CORNERS.find((c) => c.id === corner) ?? RESIZE_CORNERS[3];
+    const anchorWorld: BoardPoint = {
+      x: cornerMeta.signX < 0 ? origBounds.x + origBounds.width : origBounds.x,
+      y: cornerMeta.signY < 0 ? origBounds.y + origBounds.height : origBounds.y,
+    };
+    const handleWorld: BoardPoint = {
+      x: cornerMeta.signX < 0 ? origBounds.x : origBounds.x + origBounds.width,
+      y: cornerMeta.signY < 0 ? origBounds.y : origBounds.y + origBounds.height,
+    };
+    const startDist = Math.max(16, Math.hypot(handleWorld.x - anchorWorld.x, handleWorld.y - anchorWorld.y));
+    const next: LiveMultiScaleState = {
+      nodeIds: selectedUnlockedNodes.map((n) => n.id),
+      corner,
+      origBounds,
+      anchorWorld,
+      startDist,
+      factor: 1,
+      previewFrames: {},
+    };
+    liveMultiScaleRef.current = next;
+    setLiveMultiScale(next);
+  };
+
   const showTransformPill = tool === 'select' && selectedNodeIds.length > 0;
   const dockLayout = resolveMoodboardDockLayout(stageSize.width);
+  const hudSelectionKind =
+    selectedConnectorId
+      ? 'connector'
+      : selectedNodeIds.length > 1
+        ? 'multi'
+        : selectedSingleNode
+          ? 'assetRef' in selectedSingleNode.kind
+            ? 'singleAsset'
+            : 'note' in selectedSingleNode.kind
+              ? 'singleNote'
+              : 'groupFrame' in selectedSingleNode.kind
+                ? 'singleGroup'
+                : 'singlePalette'
+          : null;
+  const hudLayout = solveMoodboardHUDLayout({
+    viewportWidth: stageSize.width,
+    paletteCount: showTopPaletteStrip ? safePalette.length : 0,
+    showsUnsavedBanner: false,
+    activeTool: tool,
+    selectedConnectorId,
+    editingNoteId,
+    selectionKind: hudSelectionKind,
+    isActivelyInteracting: isActiveCanvasManipulation,
+    isActivelyPanning: Boolean(livePan),
+  });
   const showEditorialStyleInHeader = stageSize.width + (inspectorOpen ? 300 : 0) >= 580;
 
   return (
@@ -2754,8 +3278,22 @@ export const MoodboardStudioView: React.FC = () => {
           ref={stageRef}
           data-testid="moodboard-canvas-stage"
           data-board-mode={isEditorial ? 'autoEditorial' : 'freeform'}
+          data-zoom-lod={zoomLod}
+          style={isEditorial ? undefined : { contain: 'layout paint' }}
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => void handleCanvasDrop(e)}
+          onDoubleClick={(e) => {
+            if (isEditorial || tool !== 'select') return;
+            if (!e.currentTarget.contains(e.target as Node)) return;
+            if ((e.target as HTMLElement).closest('[data-board-node-id]')) return;
+            if ((e.target as HTMLElement).closest('[data-stage-floating-ui="true"]')) return;
+            if ((e.target as HTMLElement).closest('[data-testid="note-edit-overlay"]')) return;
+            const worldPt = clientToWorld(e.clientX, e.clientY);
+            const newId = addNoteNode('warm', worldPt, { empty: true, actionName: '新增便签' });
+            setEditingGroupId(null);
+            setEditingNoteIsNew(true);
+            setEditingNoteId(newId);
+          }}
           onContextMenu={(e) => {
             if (!e.currentTarget.contains(e.target as Node)) return;
             if ((e.target as HTMLElement).closest('[data-board-node-id]')) return;
@@ -2770,6 +3308,7 @@ export const MoodboardStudioView: React.FC = () => {
           onMouseDown={(e) => {
             // Isolate portaled UI (<Popover> menus, modals) from bubbling into canvas stage
             if (!e.currentTarget.contains(e.target as Node)) return;
+            if ((e.target as HTMLElement).closest('[data-testid="note-edit-overlay"]')) return;
             // Middle-mouse button pans from anywhere in Freeform
             if (!isEditorial && e.button === 1) {
               e.preventDefault();
@@ -2784,8 +3323,13 @@ export const MoodboardStudioView: React.FC = () => {
               return;
             }
 
-            // Space+drag or Hand tool pans even when cursor starts over a node
-            if (!isEditorial && e.button === 0 && (tool === 'hand' || spaceHeldRef.current || e.altKey)) {
+            const overNode = Boolean((e.target as HTMLElement).closest('[data-board-node-id]'));
+            // Space+drag or Hand tool pans even over a node; Alt+drag over blank canvas pans (Alt+drag over a node duplicates)
+            if (
+              !isEditorial &&
+              e.button === 0 &&
+              (tool === 'hand' || spaceHeldRef.current || (e.altKey && !overNode))
+            ) {
               e.preventDefault();
               const pan: LivePanState = {
                 startClientX: e.clientX,
@@ -2814,13 +3358,36 @@ export const MoodboardStudioView: React.FC = () => {
               return;
             }
 
-            if ((e.target as HTMLElement).closest('[data-board-node-id]')) return;
             if ((e.target as HTMLElement).closest('[data-stage-floating-ui="true"]')) return;
+
+            // Allow hollow groupFrame interior clicks (handled by bubble-through) to start marquee
+            const nodeEl = (e.target as HTMLElement).closest<HTMLElement>('[data-board-node-id]');
+            if (nodeEl) {
+              const hitId = nodeEl.dataset.boardNodeId;
+              const hitNode = safeNodesRef.current.find((n) => n.id === hitId);
+              if (!hitNode || !('groupFrame' in hitNode.kind)) {
+                return;
+              }
+              const worldPt = clientToWorld(e.clientX, e.clientY);
+              const r = effectiveFramesRef.current.get(hitNode.id) ?? hitNode.frame;
+              const relX = worldPt.x - r.x;
+              const relY = worldPt.y - r.y;
+              const isInsideHollowInterior =
+                !selectedNodeIdSet.has(hitNode.id) &&
+                relY > 38 &&
+                relX > 12 &&
+                relX < r.width - 12 &&
+                relY < r.height - 12;
+              if (!isInsideHollowInterior) {
+                return;
+              }
+            }
 
             if (e.button === 0) {
               setContextMenu(null);
               setEditingConnector(null);
               setEditingNoteId(null);
+              setEditingNoteIsNew(false);
               setEditingGroupId(null);
               setPendingConnector(null);
               setSelectedConnectorId(null);
@@ -2869,7 +3436,7 @@ export const MoodboardStudioView: React.FC = () => {
                 把素材拖进来，或从右侧候选池点击加入
               </div>
               <p className="text-[12px] text-[var(--text-tertiary)] max-w-[400px]">
-                支持直接从资源管理器拖入图片文件，自动归档至收件箱并上板
+                支持直接从资源管理器拖入图片文件，双击空白画布可快速新建便签
               </p>
             </div>
           )}
@@ -2949,6 +3516,17 @@ export const MoodboardStudioView: React.FC = () => {
                 if (!allowNodeHitTesting && tool !== 'connector') return;
                 if (e.button !== 0) return;
                 if ((e.target as HTMLElement).closest('input, textarea, button')) return;
+
+                // Hollow groupFrame hit zone: interior passes through for canvas marquee when not already selected
+                if (!isEditorial && tool === 'select' && 'groupFrame' in node.kind && !selected) {
+                  const worldPt = clientToWorld(e.clientX, e.clientY);
+                  const relX = worldPt.x - rect.x;
+                  const relY = worldPt.y - rect.y;
+                  if (relY > 38 && relX > 12 && relX < rect.width - 12 && relY < rect.height - 12) {
+                    return;
+                  }
+                }
+
                 e.stopPropagation();
                 setContextMenu(null);
                 setEditingNoteId((cur) => (cur && cur !== node.id ? null : cur));
@@ -3009,6 +3587,7 @@ export const MoodboardStudioView: React.FC = () => {
                   dx: 0,
                   dy: 0,
                   started: false,
+                  altDuplicate: Boolean(e.altKey),
                 };
                 liveDragRef.current = dragState;
                 setLiveDrag(dragState);
@@ -3017,7 +3596,10 @@ export const MoodboardStudioView: React.FC = () => {
               const isBeingDirectlyManipulated =
                 Boolean(liveDrag?.started && liveDrag.movingIds.has(node.id)) ||
                 Boolean(liveResize && (liveResize.nodeId === node.id || liveResize.reflowedChildren[node.id])) ||
+                Boolean(liveMultiScale && liveMultiScale.previewFrames[node.id]) ||
                 Boolean(liveRotate && liveRotate.nodeId === node.id);
+
+              const isHiddenForScreenNoteEdit = editingNoteId === node.id && 'note' in node.kind;
 
               return (
                 <div
@@ -3063,10 +3645,12 @@ export const MoodboardStudioView: React.FC = () => {
                       e.stopPropagation();
                       setSelectedNodeIds([node.id]);
                       setEditingGroupId(null);
+                      setEditingNoteIsNew(false);
                       setEditingNoteId(node.id);
                       return;
                     }
                     if ('assetRef' in node.kind && !wasRecentPointerDrag()) {
+                      e.stopPropagation();
                       const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
                       const lib = useLibraryStore.getState();
                       const targetId = node.kind.assetRef.assetID;
@@ -3101,10 +3685,19 @@ export const MoodboardStudioView: React.FC = () => {
                     width: rect.width,
                     height: rect.height,
                     zIndex: 'groupFrame' in node.kind ? 1 : 10 + Math.max(0, node.zIndex),
-                    opacity: activeDraggingEditorialId === node.id ? 0.52 : 1,
-                    pointerEvents: allowNodeHitTesting || tool === 'connector' ? 'auto' : 'none',
+                    opacity: isHiddenForScreenNoteEdit
+                      ? 0
+                      : activeDraggingEditorialId === node.id
+                        ? 0.52
+                        : 1,
+                    pointerEvents:
+                      isHiddenForScreenNoteEdit
+                        ? 'none'
+                        : allowNodeHitTesting || tool === 'connector'
+                          ? 'auto'
+                          : 'none',
                     transform: `translate3d(${rect.x}px, ${rect.y + rippleOffsetY}px, 0) rotate(${rot}deg)`,
-                    transition: isBeingDirectlyManipulated
+                    transition: isBeingDirectlyManipulated || isHiddenForScreenNoteEdit
                       ? 'none'
                       : `transform var(--duration-move) var(--ease-out-strong) ${rippleDelayMs}ms, opacity 140ms var(--ease-out)`,
                   }}
@@ -3144,7 +3737,7 @@ export const MoodboardStudioView: React.FC = () => {
                               style={{ color: theme.accent }}
                               className="text-[11px] font-bold charkle-tabular shrink-0 select-none"
                             >
-                              {enclosedCount} ·
+                              {enclosedCount}
                             </span>
                           )}
                           {isEditingGroup ? (
@@ -3252,7 +3845,7 @@ export const MoodboardStudioView: React.FC = () => {
                     );
                   })()}
 
-                  {/* 2. AssetRef (macOS BoardAssetNodeView parity + deleted/swatch/error resilience) */}
+                  {/* 2. AssetRef (macOS BoardAssetNodeView parity + Zoom LOD + deleted/swatch/error resilience) */}
                   {'assetRef' in node.kind && (() => {
                     const refKind = node.kind.assetRef;
                     const asset = assetsById.get(refKind.assetID);
@@ -3278,17 +3871,24 @@ export const MoodboardStudioView: React.FC = () => {
                     const mediaFlipTransform = isMissingAsset
                       ? undefined
                       : `scaleX(${node.flipHorizontal ? -1 : 1}) scaleY(${node.flipVertical ? -1 : 1})`;
+                    const showHoverControls =
+                      zoomLod !== 'far' &&
+                      !isActiveCanvasManipulation &&
+                      (isSwapTarget || (!hoverSuspended && hoveredDwellNodeId === node.id));
 
                     return (
                       <div
                         style={{
-                          boxShadow: selected
-                            ? isDark
-                              ? '0 4px 18px rgba(0,0,0,0.45)'
-                              : '0 4px 16px rgba(0,0,0,0.12)'
-                            : isDark
-                              ? '0 2px 8px rgba(0,0,0,0.28)'
-                              : '0 2px 8px rgba(0,0,0,0.075)',
+                          boxShadow:
+                            zoomLod === 'far' && !selected
+                              ? 'none'
+                              : selected
+                                ? isDark
+                                  ? '0 4px 18px rgba(0,0,0,0.45)'
+                                  : '0 4px 16px rgba(0,0,0,0.12)'
+                                : isDark
+                                  ? '0 2px 8px rgba(0,0,0,0.28)'
+                                  : '0 2px 8px rgba(0,0,0,0.075)',
                         }}
                         className={[
                           'w-full h-full rounded-[var(--radius-card-outer)] overflow-hidden bg-[var(--bg-subtle)] relative',
@@ -3305,99 +3905,30 @@ export const MoodboardStudioView: React.FC = () => {
                             asset={asset}
                             libraryBootstrapped={libraryBootstrapped}
                             weight={refKind.weight}
+                            preferHighRes={zoomLod === 'near'}
                             autoplayLoop={refKind.autoplayLoop}
                             cropStyle={cropStyle}
                             onRemoveMissing={() => removeBoardNodesWithFeedback([node.id])}
                           />
                         </div>
 
-                        {asset?.isTrashed && (
+                        {asset?.isTrashed && zoomLod !== 'far' && (
                           <div className="pointer-events-none absolute left-1.5 bottom-1.5 px-1.5 py-0.5 rounded-[var(--radius-card-inner)] bg-black/62 text-white text-[9.5px] font-medium">
                             已移入回收站
                           </div>
                         )}
 
-                        {/* Restrained Hover Quick Controls (macOS BoardAssetNodeView parity) */}
-                        <div
-                          className={[
-                            'absolute inset-0 pointer-events-none flex flex-col justify-between p-1.5 transition-opacity duration-150',
-                            isSwapTarget ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                          ].join(' ')}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            {!isMissingAsset && (refKind.weight >= 2 || isEditorial) && (
-                              <Tooltip content="切换 2× 跨列主图权重" side="top">
-                                <button
-                                  type="button"
-                                  onMouseDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    mutateActiveBoard((doc) => ({
-                                      ...doc,
-                                      nodes: doc.nodes.map((n) =>
-                                        n.id === node.id && 'assetRef' in n.kind
-                                          ? {
-                                              ...n,
-                                              kind: {
-                                                assetRef: {
-                                                  ...n.kind.assetRef,
-                                                  weight: n.kind.assetRef.weight >= 2 ? 1 : 2,
-                                                },
-                                              },
-                                            }
-                                          : n,
-                                      ),
-                                    }));
-                                  }}
-                                  className={[
-                                    'pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer',
-                                    refKind.weight >= 2
-                                      ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                                      : 'bg-black/60 text-white',
-                                  ].join(' ')}
-                                >
-                                  {refKind.weight >= 2 ? (
-                                    <Star16Filled className="w-2.5 h-2.5" />
-                                  ) : (
-                                    <Star16Regular className="w-2.5 h-2.5" />
-                                  )}
-                                  <span>{refKind.weight >= 2 ? '主图 2×' : '设为主图'}</span>
-                                </button>
-                              </Tooltip>
-                            )}
-                            <span className="flex-1" />
-                            <Tooltip content="打开右侧候选池原地替换这张图" side="top">
-                              <button
-                                type="button"
-                                onMouseDown={(e) => e.stopPropagation()}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const next = swappingNodeId === node.id ? null : node.id;
-                                  setSwappingNodeId(next);
-                                  if (next) setInspectorOpen(true);
-                                }}
-                                className={[
-                                  'pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer',
-                                  isSwapTarget
-                                    ? 'bg-[var(--accent)] text-[var(--accent-text)]'
-                                    : 'bg-black/60 text-white',
-                                ].join(' ')}
-                              >
-                                <ArrowSwap16Regular className="w-2.5 h-2.5" />
-                                <span>换一张</span>
-                              </button>
-                            </Tooltip>
-                          </div>
-
-                          <div className="flex items-center justify-between gap-1">
-                            <div className="flex items-center gap-1">
-                              {node.isLocked && (
-                                <span className="h-5 w-5 rounded-[var(--win-radius-control)] bg-black/55 text-white inline-flex items-center justify-center">
-                                  <LockClosed16Regular className="w-2.5 h-2.5" />
-                                </span>
-                              )}
-                              {hasCrop && (
-                                <Tooltip content="点击还原完整画面" side="top">
+                        {/* Restrained Hover Quick Controls (130ms dwell, suppressed in far LOD and during pan/zoom) */}
+                        {zoomLod !== 'far' && (
+                          <div
+                            className={[
+                              'absolute inset-0 pointer-events-none flex flex-col justify-between p-1.5 transition-opacity duration-150',
+                              showHoverControls ? 'opacity-100' : 'opacity-0',
+                            ].join(' ')}
+                          >
+                            <div className="flex items-center justify-between gap-1">
+                              {!isMissingAsset && (refKind.weight >= 2 || isEditorial) && (
+                                <Tooltip content="切换 2× 跨列主图权重" side="top">
                                   <button
                                     type="button"
                                     onMouseDown={(e) => e.stopPropagation()}
@@ -3407,92 +3938,130 @@ export const MoodboardStudioView: React.FC = () => {
                                         ...doc,
                                         nodes: doc.nodes.map((n) =>
                                           n.id === node.id && 'assetRef' in n.kind
-                                            ? { ...n, kind: { assetRef: { ...n.kind.assetRef, crop: null } } }
+                                            ? {
+                                                ...n,
+                                                kind: {
+                                                  assetRef: {
+                                                    ...n.kind.assetRef,
+                                                    weight: n.kind.assetRef.weight >= 2 ? 1 : 2,
+                                                  },
+                                                },
+                                              }
                                             : n,
                                         ),
                                       }));
                                     }}
-                                    className="pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-black/60 text-white text-[9.5px] font-semibold cursor-pointer"
+                                    className={[
+                                      'pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer',
+                                      refKind.weight >= 2
+                                        ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                                        : 'bg-black/60 text-white',
+                                    ].join(' ')}
                                   >
-                                    局部取景 · 还原
+                                    {refKind.weight >= 2 ? (
+                                      <Star16Filled className="w-2.5 h-2.5" />
+                                    ) : (
+                                      <Star16Regular className="w-2.5 h-2.5" />
+                                    )}
+                                    <span>{refKind.weight >= 2 ? '主图 2×' : '设为主图'}</span>
                                   </button>
                                 </Tooltip>
                               )}
-                              {isPlainWebBookmarkAsset(asset) && asset.sourceDomain && !hasCrop && (
-                                <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-black/55 text-white text-[9.5px] font-medium truncate max-w-[140px]">
-                                  {asset.sourceDomain}
-                                </span>
-                              )}
-                            </div>
-
-                            {!isMissingAsset && (
-                              <Tooltip
-                                content={isPlainWebBookmarkAsset(asset) ? '在默认浏览器中打开' : '快速预览'}
-                                shortcut="Space"
-                                side="top"
-                              >
+                              <span className="flex-1" />
+                              <Tooltip content="打开右侧候选池原地替换这张图" side="top">
                                 <button
                                   type="button"
-                                  aria-label={isPlainWebBookmarkAsset(asset) ? '在默认浏览器中打开' : '快速预览'}
                                   onMouseDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    openBoardAsset(refKind.assetID, null);
+                                    const next = swappingNodeId === node.id ? null : node.id;
+                                    setSwappingNodeId(next);
+                                    if (next) setInspectorOpen(true);
                                   }}
-                                  className="pointer-events-auto charkle-pressable h-5.5 w-5.5 rounded-[var(--win-radius-control)] bg-black/55 text-white inline-flex items-center justify-center cursor-pointer"
+                                  className={[
+                                    'pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] text-[10px] font-semibold inline-flex items-center gap-1 cursor-pointer',
+                                    isSwapTarget
+                                      ? 'bg-[var(--accent)] text-[var(--accent-text)]'
+                                      : 'bg-black/60 text-white',
+                                  ].join(' ')}
                                 >
-                                  {isPlainWebBookmarkAsset(asset) ? (
-                                    <Open16Regular className="w-3 h-3" />
-                                  ) : (
-                                    <Eye16Regular className="w-3 h-3" />
-                                  )}
+                                  <ArrowSwap16Regular className="w-2.5 h-2.5" />
+                                  <span>换一张</span>
                                 </button>
                               </Tooltip>
-                            )}
+                            </div>
+
+                            <div className="flex items-center justify-between gap-1">
+                              <div className="flex items-center gap-1">
+                                {node.isLocked && (
+                                  <span className="h-5 w-5 rounded-[var(--win-radius-control)] bg-black/55 text-white inline-flex items-center justify-center">
+                                    <LockClosed16Regular className="w-2.5 h-2.5" />
+                                  </span>
+                                )}
+                                {hasCrop && (
+                                  <Tooltip content="点击还原完整画面" side="top">
+                                    <button
+                                      type="button"
+                                      onMouseDown={(e) => e.stopPropagation()}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        mutateActiveBoard((doc) => ({
+                                          ...doc,
+                                          nodes: doc.nodes.map((n) =>
+                                            n.id === node.id && 'assetRef' in n.kind
+                                              ? { ...n, kind: { assetRef: { ...n.kind.assetRef, crop: null } } }
+                                              : n,
+                                          ),
+                                        }));
+                                      }}
+                                      className="pointer-events-auto charkle-pressable px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-black/60 text-white text-[9.5px] font-semibold cursor-pointer"
+                                    >
+                                      局部取景，还原
+                                    </button>
+                                  </Tooltip>
+                                )}
+                                {isPlainWebBookmarkAsset(asset) && asset.sourceDomain && !hasCrop && (
+                                  <span className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-black/55 text-white text-[9.5px] font-medium truncate max-w-[140px]">
+                                    {asset.sourceDomain}
+                                  </span>
+                                )}
+                              </div>
+
+                              {!isMissingAsset && (
+                                <Tooltip
+                                  content={isPlainWebBookmarkAsset(asset) ? '在默认浏览器中打开' : '快速预览'}
+                                  shortcut="Space"
+                                  side="top"
+                                >
+                                  <button
+                                    type="button"
+                                    aria-label={isPlainWebBookmarkAsset(asset) ? '在默认浏览器中打开' : '快速预览'}
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openBoardAsset(refKind.assetID, null);
+                                    }}
+                                    className="pointer-events-auto charkle-pressable h-5.5 w-5.5 rounded-[var(--win-radius-control)] bg-black/55 text-white inline-flex items-center justify-center cursor-pointer"
+                                  >
+                                    {isPlainWebBookmarkAsset(asset) ? (
+                                      <Open16Regular className="w-3 h-3" />
+                                    ) : (
+                                      <Eye16Regular className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                </Tooltip>
+                              )}
+                            </div>
                           </div>
-                        </div>
+                        )}
                       </div>
                     );
                   })()}
 
-                  {/* 3. Note (Safe palette lookup + click/drag anywhere; double-click/Enter edits) */}
+                  {/* 3. Note (Read-only world-space card; double-click / Enter lifts into screen-space NoteEditOverlay) */}
                   {'note' in node.kind && (() => {
                     const noteData = node.kind.note;
                     const st = getNoteStylePalette(noteData.style);
-                    const isEditingNote = editingNoteId === node.id;
-                    const activeNoteTitle =
-                      isEditingNote && noteDraft?.nodeId === node.id
-                        ? noteDraft.title
-                        : (noteData.title ?? '');
-                    const activeNoteText =
-                      isEditingNote && noteDraft?.nodeId === node.id
-                        ? noteDraft.text
-                        : noteData.text;
-                    const handleNoteFieldBlur = (
-                      e: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>,
-                    ) => {
-                      const nextTarget = e.relatedTarget as HTMLElement | null;
-                      if (
-                        nextTarget?.closest(
-                          `[data-board-node-id="${escapeCssAttrValue(node.id)}"]`,
-                        )
-                      ) {
-                        return;
-                      }
-                      commitNoteDraft();
-                      setEditingNoteId((cur) => (cur === node.id ? null : cur));
-                    };
-                    const handleNoteFieldKeyDown = (
-                      e: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>,
-                    ) => {
-                      if (e.key === 'Escape') {
-                        e.preventDefault();
-                        e.stopPropagation();
-                        commitNoteDraft();
-                        e.currentTarget.blur();
-                        setEditingNoteId(null);
-                      }
-                    };
                     return (
                       <div
                         style={{
@@ -3500,115 +4069,78 @@ export const MoodboardStudioView: React.FC = () => {
                           color: st.fg,
                           borderColor: selected ? 'var(--accent)' : st.border,
                           borderWidth: selected ? 2 : 1,
+                          boxShadow:
+                            zoomLod === 'far' && !selected
+                              ? 'none'
+                              : '0 3px 12px rgba(0,0,0,0.08)',
                         }}
-                        className="w-full h-full rounded-[var(--radius-card-outer)] border p-3 flex flex-col gap-1.5 shadow-[0_3px_12px_rgba(0,0,0,0.08)]"
+                        className="w-full h-full rounded-[var(--radius-card-outer)] border p-3 flex flex-col gap-1.5"
                       >
                         <div className="flex items-center gap-1.5">
-                          {isEditingNote ? (
-                            <input
-                              type="text"
-                              value={activeNoteTitle}
-                              placeholder="标题 / 氛围词"
-                              onMouseDown={(e) => e.stopPropagation()}
-                              onBlur={handleNoteFieldBlur}
-                              onKeyDown={handleNoteFieldKeyDown}
-                              onChange={(e) => {
-                                const next = {
-                                  nodeId: node.id,
-                                  title: e.target.value,
-                                  text: activeNoteText,
-                                };
-                                noteDraftRef.current = next;
-                                setNoteDraft(next);
-                              }}
-                              style={{ fontSize: Math.max(13, noteData.fontSize) }}
-                              className="bg-transparent font-semibold outline-none flex-1 min-w-0"
-                            />
-                          ) : (
+                          <div
+                            style={{ fontSize: Math.max(13, noteData.fontSize) }}
+                            className="font-semibold flex-1 min-w-0 truncate select-none"
+                          >
+                            {noteData.title ? (
+                              noteData.title
+                            ) : (
+                              <span className="opacity-45">标题 / 氛围词</span>
+                            )}
+                          </div>
+                          {zoomLod !== 'far' && (
                             <div
-                              style={{ fontSize: Math.max(13, noteData.fontSize) }}
-                              className="font-semibold flex-1 min-w-0 truncate select-none"
+                              className={[
+                                'flex items-center gap-1 shrink-0 transition-opacity duration-150',
+                                selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
+                              ].join(' ')}
                             >
-                              {noteData.title ? (
-                                noteData.title
-                              ) : (
-                                <span className="opacity-45">标题 / 氛围词</span>
-                              )}
+                              {(Object.keys(NOTE_STYLE_PALETTE) as NoteStyle[]).map((sKey) => (
+                                <Tooltip key={sKey} content={NOTE_STYLE_PALETTE[sKey].label} side="top">
+                                  <button
+                                    type="button"
+                                    aria-label={NOTE_STYLE_PALETTE[sKey].label}
+                                    onMouseDown={(e) => e.stopPropagation()}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      mutateActiveBoard((doc) => ({
+                                        ...doc,
+                                        nodes: doc.nodes.map((n) =>
+                                          n.id === node.id && 'note' in n.kind
+                                            ? { ...n, kind: { note: { ...n.kind.note, style: sKey } } }
+                                            : n,
+                                        ),
+                                      }));
+                                    }}
+                                    style={{ backgroundColor: NOTE_STYLE_PALETTE[sKey].bg }}
+                                    className={[
+                                      'h-2.5 w-2.5 rounded-full border border-black/25 cursor-pointer',
+                                      noteData.style === sKey ? 'ring-1.5 ring-[var(--accent)]' : '',
+                                    ].join(' ')}
+                                  />
+                                </Tooltip>
+                              ))}
                             </div>
                           )}
-                          <div
-                            className={[
-                              'flex items-center gap-1 shrink-0 transition-opacity duration-150',
-                              selected ? 'opacity-100' : 'opacity-0 group-hover:opacity-100',
-                            ].join(' ')}
-                          >
-                            {(Object.keys(NOTE_STYLE_PALETTE) as NoteStyle[]).map((sKey) => (
-                              <Tooltip key={sKey} content={NOTE_STYLE_PALETTE[sKey].label} side="top">
-                                <button
-                                  type="button"
-                                  aria-label={NOTE_STYLE_PALETTE[sKey].label}
-                                  onMouseDown={(e) => e.stopPropagation()}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    mutateActiveBoard((doc) => ({
-                                      ...doc,
-                                      nodes: doc.nodes.map((n) =>
-                                        n.id === node.id && 'note' in n.kind
-                                          ? { ...n, kind: { note: { ...n.kind.note, style: sKey } } }
-                                          : n,
-                                      ),
-                                    }));
-                                  }}
-                                  style={{ backgroundColor: NOTE_STYLE_PALETTE[sKey].bg }}
-                                  className={[
-                                    'h-2.5 w-2.5 rounded-full border border-black/25 cursor-pointer',
-                                    noteData.style === sKey ? 'ring-1.5 ring-[var(--accent)]' : '',
-                                  ].join(' ')}
-                                />
-                              </Tooltip>
-                            ))}
-                          </div>
                         </div>
                         <div
                           className="h-px w-full opacity-10"
                           style={{ backgroundColor: st.fg }}
                         />
-                        {isEditingNote ? (
-                          <textarea
-                            autoFocus
-                            value={activeNoteText}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            onBlur={handleNoteFieldBlur}
-                            onKeyDown={handleNoteFieldKeyDown}
-                            onChange={(e) => {
-                              const next = {
-                                nodeId: node.id,
-                                title: activeNoteTitle,
-                                text: e.target.value,
-                              };
-                              noteDraftRef.current = next;
-                              setNoteDraft(next);
-                            }}
-                            style={{ fontSize: Math.max(11, noteData.fontSize - 1) }}
-                            className="flex-1 bg-transparent resize-none outline-none leading-relaxed opacity-90"
-                          />
-                        ) : (
-                          <div
-                            style={{ fontSize: Math.max(11, noteData.fontSize - 1) }}
-                            className="flex-1 min-h-0 overflow-hidden leading-relaxed opacity-90 whitespace-pre-wrap break-words select-none"
-                          >
-                            {noteData.text ? (
-                              noteData.text
-                            ) : (
-                              <span className="opacity-45">双击编辑便签…</span>
-                            )}
-                          </div>
-                        )}
+                        <div
+                          style={{ fontSize: Math.max(11, noteData.fontSize - 1) }}
+                          className="flex-1 min-h-0 overflow-hidden leading-relaxed opacity-90 whitespace-pre-wrap break-words select-none"
+                        >
+                          {noteData.text ? (
+                            noteData.text
+                          ) : (
+                            <span className="opacity-45">双击编辑便签…</span>
+                          )}
+                        </div>
                       </div>
                     );
                   })()}
 
-                  {/* 4. PaletteStrip (Full-bleed color bands matching macOS BoardPaletteStripNodeView) */}
+                  {/* 4. PaletteStrip (Full-bleed color bands matching macOS BoardPaletteStripNodeView + far LOD suppression) */}
                   {'paletteStrip' in node.kind && (() => {
                     const pal = node.kind.paletteStrip;
                     const palColors = Array.isArray(pal.colors) ? pal.colors : [];
@@ -3624,8 +4156,14 @@ export const MoodboardStudioView: React.FC = () => {
                             ];
                     return (
                       <div
+                        style={{
+                          boxShadow:
+                            zoomLod === 'far' && !selected
+                              ? 'none'
+                              : '0 3px 12px rgba(0,0,0,0.08)',
+                        }}
                         className={[
-                          'w-full h-full rounded-[var(--radius-card-outer)] overflow-hidden flex items-stretch shadow-[0_3px_12px_rgba(0,0,0,0.08)]',
+                          'w-full h-full rounded-[var(--radius-card-outer)] overflow-hidden flex items-stretch',
                           selected
                             ? 'ring-2 ring-[var(--accent)]'
                             : 'ring-1 ring-[var(--border-hairline)]',
@@ -3657,14 +4195,16 @@ export const MoodboardStudioView: React.FC = () => {
                                 style={{ backgroundColor: hex }}
                                 className="flex-1 flex items-end justify-start p-2 cursor-pointer select-none"
                               >
-                                <span
-                                  style={{
-                                    color: light ? 'rgba(0,0,0,0.76)' : 'rgba(255,255,255,0.88)',
-                                  }}
-                                  className="text-[10px] font-semibold charkle-mono select-none"
-                                >
-                                  {hex}
-                                </span>
+                                {zoomLod !== 'far' && (
+                                  <span
+                                    style={{
+                                      color: light ? 'rgba(0,0,0,0.76)' : 'rgba(255,255,255,0.88)',
+                                    }}
+                                    className="text-[10px] font-semibold charkle-mono select-none"
+                                  >
+                                    {hex}
+                                  </span>
+                                )}
                               </div>
                             </Tooltip>
                           );
@@ -4014,7 +4554,67 @@ export const MoodboardStudioView: React.FC = () => {
             </div>
           )}
 
-          {/* 5. Interactive Connector Midpoint Labels */}
+          {/* 4b. Multi-Select Unified Bounding Box with 4 Similarity Corner Scale Handles */}
+          {!isEditorial &&
+            !cameraAnimated &&
+            tool === 'select' &&
+            selectedUnlockedNodes.length >= 2 &&
+            (() => {
+              const effectiveSelected = selectedUnlockedNodes.map((n) => ({
+                ...n,
+                frame: effectiveFramesMap.get(n.id) ?? n.frame,
+              }));
+              const worldBounds = unionNodeBoundingBox(effectiveSelected);
+              if (!worldBounds) return null;
+              const tl = worldToScreen({ x: worldBounds.x, y: worldBounds.y }, camera, stageSize);
+              const br = worldToScreen(
+                { x: worldBounds.x + worldBounds.width, y: worldBounds.y + worldBounds.height },
+                camera,
+                stageSize,
+              );
+              const boxW = Math.max(24, br.x - tl.x);
+              const boxH = Math.max(24, br.y - tl.y);
+              return (
+                <div
+                  data-testid="multi-select-bounds"
+                  style={{
+                    position: 'absolute',
+                    left: tl.x,
+                    top: tl.y,
+                    width: boxW,
+                    height: boxH,
+                  }}
+                  className="pointer-events-none z-22 rounded-[var(--win-radius-control)] border border-dashed border-[var(--accent)]"
+                >
+                  {RESIZE_CORNERS.map((corner) => (
+                    <Tooltip
+                      key={corner.id}
+                      content="拖拽等比缩放多选对象（按住 Alt 以中心缩放）"
+                      side="top"
+                    >
+                      <div
+                        role="presentation"
+                        data-testid={`multi-scale-handle-${corner.id}`}
+                        onPointerDown={(e) => startMultiScaleHandle(e, corner.id, worldBounds)}
+                        style={{
+                          position: 'absolute',
+                          left: corner.signX < 0 ? -10 : boxW - 10,
+                          top: corner.signY < 0 ? -10 : boxH - 10,
+                          width: 20,
+                          height: 20,
+                          cursor: corner.cursor,
+                        }}
+                        className="pointer-events-auto flex items-center justify-center"
+                      >
+                        <span className="h-2.5 w-2.5 rounded-[3px] border-2 border-[var(--accent)] bg-white shadow-xs" />
+                      </div>
+                    </Tooltip>
+                  ))}
+                </div>
+              );
+            })()}
+
+          {/* 5. Interactive Connector Midpoint Labels (suppressed for unselected in far LOD) */}
           {!isEditorial && !cameraAnimated && visibleConnectors.length > 0 && (
             <div className="pointer-events-none absolute inset-0 z-20 overflow-hidden">
               {visibleConnectors.map((conn) => {
@@ -4025,6 +4625,7 @@ export const MoodboardStudioView: React.FC = () => {
                 const midScreen = worldToScreen(geom.mid, camera, stageSize);
                 const isSel = selectedConnectorId === conn.id;
                 const hasLabel = Boolean(conn.label && conn.label.trim());
+                if (zoomLod === 'far' && !isSel) return null;
                 if (!hasLabel && !isSel && tool !== 'connector') return null;
 
                 return (
@@ -4066,6 +4667,73 @@ export const MoodboardStudioView: React.FC = () => {
             </div>
           )}
 
+          {/* 5b. Screen-Space Note Editor Overlay (140ms lift-and-straighten / 110ms return) */}
+          {editingNoteId &&
+            (() => {
+              const editingNoteNode = safeNodes.find(
+                (n) => n.id === editingNoteId && 'note' in n.kind,
+              );
+              if (!editingNoteNode || !('note' in editingNoteNode.kind)) return null;
+              const worldRect = effectiveFramesMap.get(editingNoteNode.id) ?? editingNoteNode.frame;
+              const worldCenter = {
+                x: worldRect.x + worldRect.width * 0.5,
+                y: worldRect.y + worldRect.height * 0.5,
+              };
+              const screenCenter = isEditorial
+                ? { x: worldCenter.x, y: worldCenter.y - (stageRef.current?.scrollTop ?? 0) }
+                : worldToScreen(worldCenter, camera, stageSize);
+              const noteId = editingNoteNode.id;
+              return (
+                <NoteEditOverlay
+                  key={noteId}
+                  node={editingNoteNode}
+                  screenCenter={screenCenter}
+                  viewportWidth={stageSize.width}
+                  viewportHeight={stageSize.height}
+                  zoom={isEditorial ? 1 : camera.zoom}
+                  isDark={isDark}
+                  isNewlyCreated={editingNoteIsNew}
+                  registerFlush={(fn) => {
+                    noteOverlayFlushRef.current = fn;
+                  }}
+                  onCommit={(draft, finalCommit) => {
+                    mutateActiveBoard(
+                      (doc) => ({
+                        ...doc,
+                        nodes: doc.nodes.map((n) =>
+                          n.id === noteId && 'note' in n.kind
+                            ? {
+                                ...n,
+                                kind: {
+                                  note: {
+                                    ...n.kind.note,
+                                    title: draft.title,
+                                    text: draft.text,
+                                    style: draft.style,
+                                  },
+                                },
+                              }
+                            : n,
+                        ),
+                      }),
+                      {
+                        actionName: '编辑便签',
+                        coalescingKey: `note-${noteId}`,
+                        immediateSave: finalCommit,
+                      },
+                    );
+                  }}
+                  onCancelEmptyCreation={() => {
+                    cancelEmptyNodeCreation(noteId, '新增便签');
+                  }}
+                  onCloseComplete={() => {
+                    setEditingNoteId(null);
+                    setEditingNoteIsNew(false);
+                  }}
+                />
+              );
+            })()}
+
           {/* 6. Screen-Space Marquee Box-Select Overlay */}
           {liveMarquee && liveMarquee.started && (
             <div
@@ -4080,61 +4748,67 @@ export const MoodboardStudioView: React.FC = () => {
             />
           )}
 
-          {/* 7. Top Floating Fluent Acrylic Board Palette Header Strip */}
-          {showTopPaletteStrip && safePalette.length > 0 && (
-            <div
-              style={{
-                paddingLeft: 14,
-                paddingRight: dockLayout.paletteTrailingClearance ? 96 : 14,
-              }}
-              className="pointer-events-none absolute top-3.5 inset-x-0 z-30 flex justify-center"
-            >
+          {/* 7. Top Floating Fluent Acrylic Board Palette Header Strip (HUD-negotiated swatch count + 0ms interaction hider) */}
+          {showTopPaletteStrip &&
+            safePalette.length > 0 &&
+            hudLayout.visiblePaletteCount > 0 && (
               <div
-                data-testid="board-palette-header-strip"
-                data-stage-floating-ui="true"
-                className="pointer-events-auto win-acrylic charkle-reveal-top rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 w-fit max-w-full overflow-x-auto charkle-scroll-hidden"
+                style={{
+                  paddingLeft: 14,
+                  paddingRight: dockLayout.paletteTrailingClearance ? 96 : 14,
+                  opacity: hudLayout.hideContextualChrome ? 0 : 1,
+                }}
+                className="pointer-events-none absolute top-3.5 inset-x-0 z-30 flex justify-center"
               >
-                <span className="text-[11px] font-medium text-[var(--text-secondary)] pr-0.5 shrink-0 whitespace-nowrap">
-                  板内色卡
-                </span>
-                {safePalette.slice(0, 7).map((swatch) => {
-                  const hex = swatch.hex.toUpperCase();
-                  const light = isLightHex(hex);
-                  const isCopied = copiedPaletteHex === hex;
-                  return (
-                    <Tooltip
-                      key={hex}
-                      content={`点击复制 ${hex}，右键以此色检索素材库`}
-                      side="bottom"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleCopyColorHex(hex)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          handleSearchColorHex(hex);
-                        }}
-                        className="charkle-pressable win-control-elevation inline-flex items-center gap-1.5 px-2 py-1 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] shrink-0 cursor-pointer"
+                <div
+                  data-testid="board-palette-header-strip"
+                  data-stage-floating-ui="true"
+                  className={[
+                    'win-acrylic charkle-reveal-top rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 w-fit max-w-full overflow-x-auto charkle-scroll-hidden',
+                    hudLayout.hideContextualChrome ? 'pointer-events-none' : 'pointer-events-auto',
+                  ].join(' ')}
+                >
+                  <span className="text-[11px] font-medium text-[var(--text-secondary)] pr-0.5 shrink-0 whitespace-nowrap">
+                    板内色卡
+                  </span>
+                  {safePalette.slice(0, hudLayout.visiblePaletteCount).map((swatch) => {
+                    const hex = swatch.hex.toUpperCase();
+                    const light = isLightHex(hex);
+                    const isCopied = copiedPaletteHex === hex;
+                    return (
+                      <Tooltip
+                        key={hex}
+                        content={`点击复制 ${hex}，右键以此色检索素材库`}
+                        side="bottom"
                       >
-                        <span
-                          style={{
-                            backgroundColor: hex,
-                            borderColor: light ? 'rgba(0,0,0,0.14)' : 'rgba(255,255,255,0.22)',
+                        <button
+                          type="button"
+                          onClick={() => handleCopyColorHex(hex)}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            handleSearchColorHex(hex);
                           }}
-                          className="h-3.5 w-3.5 rounded-[3px] border shrink-0"
-                        />
-                        <span className="text-[10.5px] font-medium charkle-mono text-[var(--text-primary)]/85">
-                          {isCopied ? '已复制' : hex}
-                        </span>
-                      </button>
-                    </Tooltip>
-                  );
-                })}
+                          className="charkle-pressable win-control-elevation inline-flex items-center gap-1.5 px-2 py-1 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] shrink-0 cursor-pointer"
+                        >
+                          <span
+                            style={{
+                              backgroundColor: hex,
+                              borderColor: light ? 'rgba(0,0,0,0.14)' : 'rgba(255,255,255,0.22)',
+                            }}
+                            className="h-3.5 w-3.5 rounded-[3px] border shrink-0"
+                          />
+                          <span className="text-[10.5px] font-medium charkle-mono text-[var(--text-primary)]/85">
+                            {isCopied ? '已复制' : hex}
+                          </span>
+                        </button>
+                      </Tooltip>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-          {/* 8. Unified 3-Tier Responsive Bottom HUD (Transform Pill + Contextual Tool Sub-Pill + Tool Dock + Zoom Controls) */}
+          {/* 8. Unified Deterministic 7-Tier Responsive Bottom HUD */}
           {(() => {
             const penOptionsContent = (
               <div className="flex items-center gap-1 shrink-0">
@@ -4318,13 +4992,13 @@ export const MoodboardStudioView: React.FC = () => {
                 </Tooltip>
 
                 {/* Inline contextual options strictly on >= 960px wide canvas */}
-                {dockLayout.inlineToolOptions && tool === 'ink' && (
+                {dockLayout.inlineToolOptions && hudLayout.inlineToolOptions && tool === 'ink' && (
                   <>
                     <div className="h-4.5 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
                     {penOptionsContent}
                   </>
                 )}
-                {dockLayout.inlineToolOptions && tool === 'connector' && (
+                {dockLayout.inlineToolOptions && hudLayout.inlineToolOptions && tool === 'connector' && (
                   <>
                     <div className="h-4.5 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
                     {connectorOptionsContent}
@@ -4380,7 +5054,7 @@ export const MoodboardStudioView: React.FC = () => {
                 </Tooltip>
 
                 {!isEditorial && (
-                  <Tooltip content="重新整齐排版" side="top">
+                  <Tooltip content="整理画布（自动保护锁定元素与分组）" side="top">
                     <button
                       type="button"
                       onClick={() => tidyActiveBoard(assetsById)}
@@ -4424,16 +5098,19 @@ export const MoodboardStudioView: React.FC = () => {
                     <Subtract16Regular className={zoomIconClass} />
                   </button>
                 </Tooltip>
-                <Tooltip content="重置为 100%" side="top">
+                <Tooltip content="缩放预设与网格选项" side="top">
                   <button
+                    ref={zoomBtnRef}
                     type="button"
-                    onClick={() => triggerSmoothCameraUpdate((prev) => ({ ...prev, zoom: 1 }))}
+                    data-testid="zoom-preset-trigger"
+                    onClick={() => setZoomMenuOpen((v) => !v)}
                     className={[
-                      'charkle-pressable px-1 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] font-semibold charkle-mono charkle-tabular text-[var(--text-primary)] cursor-pointer',
-                      zoomCompact ? 'min-w-[36px] h-5.5 text-[10.5px]' : 'min-w-[42px] h-6 text-[11px]',
+                      'charkle-pressable px-1 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] font-semibold charkle-mono charkle-tabular text-[var(--text-primary)] inline-flex items-center justify-center gap-0.5 cursor-pointer',
+                      zoomCompact ? 'min-w-[40px] h-5.5 text-[10.5px]' : 'min-w-[48px] h-6 text-[11px]',
                     ].join(' ')}
                   >
-                    {Math.round(camera.zoom * 100)}%
+                    <span>{Math.round(camera.zoom * 100)}%</span>
+                    <ChevronDown16Regular className="w-2.5 h-2.5 opacity-65" />
                   </button>
                 </Tooltip>
                 <Tooltip content="放大画布" side="top">
@@ -4452,7 +5129,7 @@ export const MoodboardStudioView: React.FC = () => {
                   </button>
                 </Tooltip>
                 <div className="h-3.5 w-px bg-[var(--win-stroke-divider)] mx-1" />
-                <Tooltip content="适应画布" side="top">
+                <Tooltip content="适应画布" shortcut="Shift+1" side="top">
                   <button
                     type="button"
                     aria-label="适应画布"
@@ -4468,232 +5145,481 @@ export const MoodboardStudioView: React.FC = () => {
               </div>
             ) : null;
 
+            const selectedConnector = selectedConnectorId
+              ? safeConnectors.find((c) => c.id === selectedConnectorId) ?? null
+              : null;
+
             return (
               <div
                 data-testid="moodboard-bottom-hud"
                 data-dock-tier={dockLayout.tier}
+                data-hud-tier={hudLayout.tier}
                 data-stage-floating-ui="true"
                 className="pointer-events-none absolute inset-x-0 bottom-0 z-30 px-3.5 pb-4 flex flex-col items-center gap-2"
               >
-                {/* Floating Selected Transform Pill (stacked cleanly above Tool Dock) */}
-                {showTransformPill && (() => {
-                  const selectedNodesList = safeNodes.filter((n) =>
-                    selectedNodeIdSet.has(n.id),
-                  );
-                  const allSelectedIds = selectedNodesList.map((n) => n.id);
-                  if (allSelectedIds.length === 0) return null;
-                  const targetIds = selectedUnlockedNodes.map((n) => n.id);
-                  const allSelectedLocked = selectedNodesList.every((n) => n.isLocked);
-                  const singleAngle =
-                    selectedUnlockedNodes.length === 1
-                      ? effectiveRotation(selectedUnlockedNodes[0])
-                      : 0;
-                  const anyRotated =
-                    Math.abs(singleAngle) > 0.1 ||
-                    selectedUnlockedNodes.some((n) => Math.abs(n.rotationDegrees) > 0.1);
-                  const anyFlippedH = selectedUnlockedNodes.some((n) => n.flipHorizontal);
-                  const anyFlippedV = selectedUnlockedNodes.some((n) => n.flipVertical);
-
-                  return (
+                {/* Connector Inline Selection Bar (when a connector is selected) */}
+                {selectedConnector &&
+                  !showTransformPill &&
+                  !hudLayout.hideContextualChrome && (
                     <div
-                      data-testid="selected-transform-pill"
+                      data-testid="connector-inline-bar"
                       className="pointer-events-auto win-acrylic charkle-reveal-bottom rounded-[var(--win-radius-overlay)] px-2 py-1 flex items-center gap-1 text-[11.5px] max-w-full overflow-x-auto charkle-scroll-hidden"
                     >
-                      {allSelectedIds.length > 1 && (
-                        <>
-                          <span className="px-1.5 text-[11px] font-semibold charkle-tabular text-[var(--text-secondary)] shrink-0 whitespace-nowrap">
-                            已选 {allSelectedIds.length} 项
-                          </span>
-                          <div className="h-4 w-px bg-[var(--win-stroke-divider)] shrink-0" />
-                        </>
-                      )}
+                      <Tooltip content="反转连线箭头方向" side="top">
+                        <button
+                          type="button"
+                          aria-label="反转连线方向"
+                          onClick={() => reverseConnector(selectedConnector.id)}
+                          className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0"
+                        >
+                          <ArrowBidirectionalLeftRight16Regular className="w-3.5 h-3.5" />
+                          {!hudLayout.showsCompactConnectorBar && <span>反向</span>}
+                        </button>
+                      </Tooltip>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateConnector(selectedConnector.id, { dashed: !selectedConnector.dashed })
+                        }
+                        className={[
+                          'charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] text-[11px] font-medium cursor-pointer shrink-0',
+                          selectedConnector.dashed
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
+                        ].join(' ')}
+                      >
+                        虚线
+                      </button>
+                      <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+                      <div className="flex items-center gap-1 shrink-0">
+                        {CALM_INK_SWATCHES.map((sw) => (
+                          <button
+                            key={sw.hex}
+                            type="button"
+                            aria-label={`连线颜色 ${sw.name}`}
+                            onClick={() => updateConnector(selectedConnector.id, { colorHex: sw.hex })}
+                            style={{ backgroundColor: sw.hex }}
+                            className={[
+                              'h-3.5 w-3.5 rounded-full border border-white/50 cursor-pointer shrink-0',
+                              selectedConnector.colorHex.toUpperCase() === sw.hex.toUpperCase()
+                                ? 'ring-2 ring-[var(--accent)]'
+                                : '',
+                            ].join(' ')}
+                          />
+                        ))}
+                      </div>
+                      <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const rect = stageRef.current?.getBoundingClientRect();
+                          setEditingConnector({
+                            id: selectedConnector.id,
+                            x: (rect?.left ?? 0) + stageSize.width * 0.5,
+                            y: (rect?.top ?? 0) + stageSize.height - 140,
+                            draft: selectedConnector.label ?? '',
+                          });
+                        }}
+                        className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <Tag16Regular className="w-3.5 h-3.5" />
+                        <span>{selectedConnector.label || '标签'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="删除选中连线"
+                        onClick={() => {
+                          removeConnector(selectedConnector.id);
+                          setSelectedConnectorId(null);
+                        }}
+                        className="charkle-pressable h-6.5 w-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--danger-soft)] text-[var(--danger)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                      >
+                        <Delete16Regular className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
 
-                      {targetIds.length > 0 && (
-                        <>
-                          <Tooltip content="逆时针 90°" shortcut="Shift+R" side="top">
-                            <button
-                              type="button"
-                              aria-label="逆时针旋转 90°"
-                              onClick={() => rotateNodes(targetIds, -90)}
-                              className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
-                            >
-                              <ArrowRotateCounterclockwise16Regular className="w-3.5 h-3.5" />
-                            </button>
-                          </Tooltip>
-                          <Tooltip content="顺时针 90°" shortcut="R" side="top">
-                            <button
-                              type="button"
-                              aria-label="顺时针旋转 90°"
-                              onClick={() => rotateNodes(targetIds, 90)}
-                              className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
-                            >
-                              <ArrowRotateClockwise16Regular className="w-3.5 h-3.5" />
-                            </button>
-                          </Tooltip>
-                          {anyRotated && (
-                            <Tooltip content="点击重置旋转角度至 0°" side="top">
+                {/* Floating Selected Transform & Layout Bar (stacked cleanly above Tool Dock; 0ms hidden during manipulation) */}
+                {showTransformPill &&
+                  !hudLayout.hideContextualChrome &&
+                  (() => {
+                    const selectedNodesList = safeNodes.filter((n) =>
+                      selectedNodeIdSet.has(n.id),
+                    );
+                    const allSelectedIds = selectedNodesList.map((n) => n.id);
+                    if (allSelectedIds.length === 0) return null;
+                    const targetIds = selectedUnlockedNodes.map((n) => n.id);
+                    const allSelectedLocked = selectedNodesList.every((n) => n.isLocked);
+                    const singleAngle =
+                      selectedUnlockedNodes.length === 1
+                        ? effectiveRotation(selectedUnlockedNodes[0])
+                        : 0;
+                    const anyRotated =
+                      Math.abs(singleAngle) > 0.1 ||
+                      selectedUnlockedNodes.some((n) => Math.abs(n.rotationDegrees) > 0.1);
+                    const anyFlippedH = selectedUnlockedNodes.some((n) => n.flipHorizontal);
+                    const anyFlippedV = selectedUnlockedNodes.some((n) => n.flipVertical);
+                    const canGroup =
+                      !isEditorial &&
+                      allSelectedIds.length >= 2 &&
+                      !selectedNodesList.some((n) => 'groupFrame' in n.kind);
+                    const canUngroup =
+                      !isEditorial && selectedNodesList.some((n) => 'groupFrame' in n.kind);
+
+                    return (
+                      <div
+                        data-testid="selected-transform-pill"
+                        className="pointer-events-auto win-acrylic charkle-reveal-bottom rounded-[var(--win-radius-overlay)] px-2 py-1 flex items-center gap-1 text-[11.5px] max-w-full overflow-x-auto charkle-scroll-hidden"
+                      >
+                        {allSelectedIds.length > 1 && (
+                          <>
+                            <span className="px-1.5 text-[11px] font-semibold charkle-tabular text-[var(--text-secondary)] shrink-0 whitespace-nowrap">
+                              已选 {allSelectedIds.length} 项
+                            </span>
+                            <div className="h-4 w-px bg-[var(--win-stroke-divider)] shrink-0" />
+                          </>
+                        )}
+
+                        {/* Multi-Select Align / Distribute & Group */}
+                        {!isEditorial && allSelectedIds.length >= 2 && targetIds.length >= 2 && (
+                          <>
+                            <Tooltip content="对齐与等距分布" side="top">
                               <button
+                                ref={alignBtnRef}
                                 type="button"
-                                onClick={() => resetNodesRotation(targetIds)}
-                                className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center gap-1 text-[11px] font-semibold charkle-mono charkle-tabular cursor-pointer shrink-0"
+                                data-testid="selection-align-menu-btn"
+                                onClick={() => {
+                                  setLayerMenuOpen(false);
+                                  setAlignMenuOpen((v) => !v);
+                                }}
+                                className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
                               >
-                                <span>
-                                  {selectedUnlockedNodes.length === 1
-                                    ? `${Math.round(singleAngle)}°`
-                                    : '重置角度'}
-                                </span>
-                                <ArrowUndo16Regular className="w-3 h-3" />
+                                <AlignLeft16Regular className="w-3.5 h-3.5" />
+                                <span>对齐</span>
+                                <ChevronDown16Regular className="w-2.5 h-2.5 opacity-65" />
                               </button>
                             </Tooltip>
-                          )}
-
-                          <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
-
-                          <Tooltip content="水平翻转" shortcut="Shift+H" side="top">
-                            <button
-                              type="button"
-                              aria-label="水平翻转"
-                              onClick={() => flipNodes(targetIds, true)}
-                              className={[
-                                'charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                                anyFlippedH
-                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                  : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
-                              ].join(' ')}
-                            >
-                              <FlipHorizontal16Regular className="w-3.5 h-3.5" />
-                            </button>
-                          </Tooltip>
-                          <Tooltip content="上下翻转" shortcut="Shift+V" side="top">
-                            <button
-                              type="button"
-                              aria-label="上下翻转"
-                              onClick={() => flipNodes(targetIds, false)}
-                              className={[
-                                'charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
-                                anyFlippedV
-                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                  : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
-                              ].join(' ')}
-                            >
-                              <FlipVertical16Regular className="w-3.5 h-3.5" />
-                            </button>
-                          </Tooltip>
-                        </>
-                      )}
-
-                      {selectedSingleNode && 'assetRef' in selectedSingleNode.kind && (
-                        <>
-                          {targetIds.length > 0 && (
+                            {canGroup && (
+                              <Tooltip content="将所选节点编入新分组" shortcut="Ctrl+G" side="top">
+                                <button
+                                  type="button"
+                                  data-testid="selection-group-btn"
+                                  onClick={() => groupSelectedNodes()}
+                                  className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                                >
+                                  <SquareHint16Regular className="w-3.5 h-3.5" />
+                                  <span>编组</span>
+                                </button>
+                              </Tooltip>
+                            )}
                             <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
-                          )}
-                          <Tooltip content="非破坏性局部裁切" side="top">
-                            <button
-                              ref={cropBtnRef}
-                              type="button"
-                              onClick={() => setCropOpen((v) => !v)}
-                              className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
-                            >
-                              <Crop16Regular className="w-3.5 h-3.5" />
-                              <span>裁切</span>
-                            </button>
-                          </Tooltip>
-                          <Tooltip content="在素材库中定位此素材" side="top">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                void revealAssetInLibrary(
-                                  'assetRef' in selectedSingleNode.kind
-                                    ? selectedSingleNode.kind.assetRef.assetID
-                                    : '',
-                                )
-                              }
-                              className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
-                            >
-                              <CompassNorthwest16Regular className="w-3.5 h-3.5" />
-                              <span>定位</span>
-                            </button>
-                          </Tooltip>
-                        </>
-                      )}
+                          </>
+                        )}
 
-                      {(targetIds.length > 0 ||
-                        (selectedSingleNode && 'assetRef' in selectedSingleNode.kind)) && (
-                        <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
-                      )}
-                      <Tooltip
-                        content={
-                          allSelectedLocked
-                            ? allSelectedIds.length > 1
-                              ? `解锁已选 ${allSelectedIds.length} 项位置`
-                              : '解锁位置'
-                            : allSelectedIds.length > 1
-                              ? `锁定已选 ${allSelectedIds.length} 项位置`
-                              : '锁定位置'
-                        }
-                        side="top"
-                      >
-                        <button
-                          type="button"
-                          aria-label={allSelectedLocked ? '解锁位置' : '锁定位置'}
-                          onClick={() => {
-                            const idSet = new Set(allSelectedIds);
-                            mutateActiveBoard(
-                              (doc) => ({
-                                ...doc,
-                                nodes: doc.nodes.map((n) =>
-                                  idSet.has(n.id) ? { ...n, isLocked: !allSelectedLocked } : n,
-                                ),
-                              }),
-                              { recordUndo: true, immediateSave: true },
-                            );
-                          }}
-                          className="charkle-pressable h-6.5 w-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                        {canUngroup && (
+                          <>
+                            <Tooltip content="取消分组框（保留框内元素）" shortcut="Ctrl+Shift+G" side="top">
+                              <button
+                                type="button"
+                                data-testid="selection-ungroup-btn"
+                                onClick={() => ungroupSelectedNodes()}
+                                className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                              >
+                                <StackOff16Regular className="w-3.5 h-3.5" />
+                                <span>解组</span>
+                              </button>
+                            </Tooltip>
+                            <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+                          </>
+                        )}
+
+                        {targetIds.length > 0 && (
+                          <>
+                            <Tooltip content="逆时针 90°" shortcut="Shift+R" side="top">
+                              <button
+                                type="button"
+                                aria-label="逆时针旋转 90°"
+                                onClick={() => rotateNodes(targetIds, -90)}
+                                className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                              >
+                                <ArrowRotateCounterclockwise16Regular className="w-3.5 h-3.5" />
+                              </button>
+                            </Tooltip>
+                            <Tooltip content="顺时针 90°" shortcut="R" side="top">
+                              <button
+                                type="button"
+                                aria-label="顺时针旋转 90°"
+                                onClick={() => rotateNodes(targetIds, 90)}
+                                className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                              >
+                                <ArrowRotateClockwise16Regular className="w-3.5 h-3.5" />
+                              </button>
+                            </Tooltip>
+                            {anyRotated && (
+                              <Tooltip content="点击重置旋转角度至 0°" side="top">
+                                <button
+                                  type="button"
+                                  onClick={() => resetNodesRotation(targetIds)}
+                                  className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] bg-[var(--accent-soft)] text-[var(--accent)] inline-flex items-center gap-1 text-[11px] font-semibold charkle-mono charkle-tabular cursor-pointer shrink-0"
+                                >
+                                  <span>
+                                    {selectedUnlockedNodes.length === 1
+                                      ? `${Math.round(singleAngle)}°`
+                                      : '重置角度'}
+                                  </span>
+                                  <ArrowUndo16Regular className="w-3 h-3" />
+                                </button>
+                              </Tooltip>
+                            )}
+
+                            <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+
+                            <Tooltip content="水平翻转" shortcut="Shift+H" side="top">
+                              <button
+                                type="button"
+                                aria-label="水平翻转"
+                                onClick={() => flipNodes(targetIds, true)}
+                                className={[
+                                  'charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                                  anyFlippedH
+                                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                    : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
+                                ].join(' ')}
+                              >
+                                <FlipHorizontal16Regular className="w-3.5 h-3.5" />
+                              </button>
+                            </Tooltip>
+                            <Tooltip content="上下翻转" shortcut="Shift+V" side="top">
+                              <button
+                                type="button"
+                                aria-label="上下翻转"
+                                onClick={() => flipNodes(targetIds, false)}
+                                className={[
+                                  'charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] inline-flex items-center justify-center cursor-pointer shrink-0',
+                                  anyFlippedV
+                                    ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                    : 'hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)]',
+                                ].join(' ')}
+                              >
+                                <FlipVertical16Regular className="w-3.5 h-3.5" />
+                              </button>
+                            </Tooltip>
+
+                            {!isEditorial && (
+                              <>
+                                <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+                                <Tooltip content="调整图层顺序" side="top">
+                                  <button
+                                    ref={layerBtnRef}
+                                    type="button"
+                                    aria-label="图层顺序"
+                                    onClick={() => {
+                                      setAlignMenuOpen(false);
+                                      setLayerMenuOpen((v) => !v);
+                                    }}
+                                    className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                                  >
+                                    <Stack16Regular className="w-3.5 h-3.5" />
+                                  </button>
+                                </Tooltip>
+                                <Tooltip content="创建副本" shortcut="Ctrl+D" side="top">
+                                  <button
+                                    type="button"
+                                    aria-label="创建副本"
+                                    onClick={() => duplicateSelectedNodes({ x: 24, y: 24 })}
+                                    className="charkle-pressable h-6.5 w-7 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                                  >
+                                    <Copy16Regular className="w-3.5 h-3.5" />
+                                  </button>
+                                </Tooltip>
+                              </>
+                            )}
+                          </>
+                        )}
+
+                        {/* Single Note quick style swatches + edit trigger */}
+                        {selectedSingleNode && 'note' in selectedSingleNode.kind && !selectedSingleNode.isLocked && (
+                          <>
+                            <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+                            <div className="flex items-center gap-1 shrink-0">
+                              {(Object.keys(NOTE_STYLE_PALETTE) as NoteStyle[]).map((sKey) => (
+                                <button
+                                  key={sKey}
+                                  type="button"
+                                  aria-label={`便签风格 ${NOTE_STYLE_PALETTE[sKey].label}`}
+                                  onClick={() => {
+                                    mutateActiveBoard((doc) => ({
+                                      ...doc,
+                                      nodes: doc.nodes.map((n) =>
+                                        n.id === selectedSingleNode.id && 'note' in n.kind
+                                          ? { ...n, kind: { note: { ...n.kind.note, style: sKey } } }
+                                          : n,
+                                      ),
+                                    }));
+                                  }}
+                                  style={{ backgroundColor: NOTE_STYLE_PALETTE[sKey].bg }}
+                                  className={[
+                                    'h-3.5 w-3.5 rounded-full border border-black/25 cursor-pointer shrink-0',
+                                    'note' in selectedSingleNode.kind &&
+                                    selectedSingleNode.kind.note.style === sKey
+                                      ? 'ring-2 ring-[var(--accent)]'
+                                      : '',
+                                  ].join(' ')}
+                                />
+                              ))}
+                            </div>
+                          </>
+                        )}
+
+                        {/* Single Group quick tint swatches */}
+                        {selectedSingleNode && 'groupFrame' in selectedSingleNode.kind && !selectedSingleNode.isLocked && (
+                          <>
+                            <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+                            <div className="flex items-center gap-1 shrink-0">
+                              {(Object.keys(GROUP_TINT_PALETTE) as GroupTint[]).map((tKey) => (
+                                <button
+                                  key={tKey}
+                                  type="button"
+                                  aria-label={`分组色 ${GROUP_TINT_PALETTE[tKey].label}`}
+                                  onClick={() => {
+                                    mutateActiveBoard((doc) => ({
+                                      ...doc,
+                                      nodes: doc.nodes.map((n) =>
+                                        n.id === selectedSingleNode.id && 'groupFrame' in n.kind
+                                          ? { ...n, kind: { groupFrame: { ...n.kind.groupFrame, tint: tKey } } }
+                                          : n,
+                                      ),
+                                    }));
+                                  }}
+                                  style={{ backgroundColor: GROUP_TINT_PALETTE[tKey].accent }}
+                                  className={[
+                                    'h-3.5 w-3.5 rounded-full border border-white/40 cursor-pointer shrink-0',
+                                    'groupFrame' in selectedSingleNode.kind &&
+                                    selectedSingleNode.kind.groupFrame.tint === tKey
+                                      ? 'ring-2 ring-[var(--accent)]'
+                                      : '',
+                                  ].join(' ')}
+                                />
+                              ))}
+                            </div>
+                          </>
+                        )}
+
+                        {selectedSingleNode && 'assetRef' in selectedSingleNode.kind && (
+                          <>
+                            {targetIds.length > 0 && (
+                              <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+                            )}
+                            <Tooltip content="非破坏性局部裁切" side="top">
+                              <button
+                                ref={cropBtnRef}
+                                type="button"
+                                onClick={() => setCropOpen((v) => !v)}
+                                className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                              >
+                                <Crop16Regular className="w-3.5 h-3.5" />
+                                <span>裁切</span>
+                              </button>
+                            </Tooltip>
+                            <Tooltip content="在素材库中定位此素材" side="top">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void revealAssetInLibrary(
+                                    'assetRef' in selectedSingleNode.kind
+                                      ? selectedSingleNode.kind.assetRef.assetID
+                                      : '',
+                                  )
+                                }
+                                className="charkle-pressable h-6.5 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center gap-1 cursor-pointer shrink-0 whitespace-nowrap"
+                              >
+                                <CompassNorthwest16Regular className="w-3.5 h-3.5" />
+                                <span>定位</span>
+                              </button>
+                            </Tooltip>
+                          </>
+                        )}
+
+                        {(targetIds.length > 0 ||
+                          (selectedSingleNode && 'assetRef' in selectedSingleNode.kind)) && (
+                          <div className="h-4 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
+                        )}
+                        <Tooltip
+                          content={
+                            allSelectedLocked
+                              ? allSelectedIds.length > 1
+                                ? `解锁已选 ${allSelectedIds.length} 项位置`
+                                : '解锁位置'
+                              : allSelectedIds.length > 1
+                                ? `锁定已选 ${allSelectedIds.length} 项位置`
+                                : '锁定位置'
+                          }
+                          shortcut="Ctrl+L"
+                          side="top"
                         >
-                          {allSelectedLocked ? (
-                            <LockOpen16Regular className="w-3.5 h-3.5" />
-                          ) : (
-                            <LockClosed16Regular className="w-3.5 h-3.5" />
-                          )}
-                        </button>
-                      </Tooltip>
-                      <Tooltip
-                        content={
-                          allSelectedIds.length > 1
-                            ? `从画布移除已选 ${allSelectedIds.length} 项`
-                            : '从画布移除'
-                        }
-                        shortcut="Delete"
-                        side="top"
-                      >
-                        <button
-                          type="button"
-                          aria-label="删除选中节点"
-                          onClick={() => removeBoardNodesWithFeedback(allSelectedIds)}
-                          className={[
-                            'charkle-pressable h-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--danger-soft)] text-[var(--danger)] inline-flex items-center justify-center gap-1 cursor-pointer shrink-0 whitespace-nowrap',
-                            allSelectedIds.length > 1 ? 'px-2 text-[11px] font-medium' : 'w-6.5',
-                          ].join(' ')}
+                          <button
+                            type="button"
+                            aria-label={allSelectedLocked ? '解锁位置' : '锁定位置'}
+                            onClick={() => {
+                              const idSet = new Set(allSelectedIds);
+                              mutateActiveBoard(
+                                (doc) => ({
+                                  ...doc,
+                                  nodes: doc.nodes.map((n) =>
+                                    idSet.has(n.id) ? { ...n, isLocked: !allSelectedLocked } : n,
+                                  ),
+                                }),
+                                { recordUndo: true, immediateSave: true },
+                              );
+                            }}
+                            className="charkle-pressable h-6.5 w-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer shrink-0"
+                          >
+                            {allSelectedLocked ? (
+                              <LockOpen16Regular className="w-3.5 h-3.5" />
+                            ) : (
+                              <LockClosed16Regular className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </Tooltip>
+                        <Tooltip
+                          content={
+                            allSelectedIds.length > 1
+                              ? `从画布移除已选 ${allSelectedIds.length} 项`
+                              : '从画布移除'
+                          }
+                          shortcut="Delete"
+                          side="top"
                         >
-                          <Delete16Regular className="w-3.5 h-3.5" />
-                          {allSelectedIds.length > 1 && <span>移除 ({allSelectedIds.length})</span>}
-                        </button>
-                      </Tooltip>
+                          <button
+                            type="button"
+                            aria-label="删除选中节点"
+                            onClick={() => removeBoardNodesWithFeedback(allSelectedIds)}
+                            className={[
+                              'charkle-pressable h-6.5 rounded-[var(--win-radius-control)] hover:bg-[var(--danger-soft)] text-[var(--danger)] inline-flex items-center justify-center gap-1 cursor-pointer shrink-0 whitespace-nowrap',
+                              allSelectedIds.length > 1 ? 'px-2 text-[11px] font-medium' : 'w-6.5',
+                            ].join(' ')}
+                          >
+                            <Delete16Regular className="w-3.5 h-3.5" />
+                            {allSelectedIds.length > 1 && <span>移除 ({allSelectedIds.length})</span>}
+                          </button>
+                        </Tooltip>
+                      </div>
+                    );
+                  })()}
+
+                {/* Floating Contextual Tool Options Sub-Capsule when not inlined */}
+                {!(dockLayout.inlineToolOptions && hudLayout.inlineToolOptions) &&
+                  (tool === 'ink' || tool === 'connector') &&
+                  !hudLayout.hideContextualChrome && (
+                    <div
+                      data-testid="floating-tool-options-pill"
+                      className="pointer-events-auto win-acrylic charkle-reveal-bottom rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 max-w-full overflow-x-auto charkle-scroll-hidden"
+                    >
+                      {tool === 'ink' ? penOptionsContent : connectorOptionsContent}
                     </div>
-                  );
-                })()}
+                  )}
 
-                {/* Floating Contextual Tool Options Sub-Capsule when stageWidth < 960 */}
-                {!dockLayout.inlineToolOptions && (tool === 'ink' || tool === 'connector') && (
-                  <div
-                    data-testid="floating-tool-options-pill"
-                    className="pointer-events-auto win-acrylic charkle-reveal-bottom rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 max-w-full overflow-x-auto charkle-scroll-hidden"
-                  >
-                    {tool === 'ink' ? penOptionsContent : connectorOptionsContent}
-                  </div>
-                )}
-
-                {/* Adaptive Bottom Tool Dock + Zoom Controls Row (3 Tiers: wide / medium / compact) */}
+                {/* Adaptive Bottom Tool Dock + Zoom Controls Row */}
                 {dockLayout.tier === 'wide' ? (
                   <div className="relative w-full flex items-center justify-center">
                     {toolDockElement}
@@ -4774,6 +5700,7 @@ export const MoodboardStudioView: React.FC = () => {
               onSaveBoardImage={(fmt) => void handleExportImage(fmt)}
               onCopyHex={handleCopyColorHex}
               onSearchByColorHex={handleSearchColorHex}
+              onRevealAsset={(assetId) => void revealAssetInLibrary(assetId)}
               exporting={exporting}
             />
           </div>
@@ -4804,18 +5731,16 @@ export const MoodboardStudioView: React.FC = () => {
           const countSuffix = isMulti ? ` (${ctxTargetIds.length} 项)` : '';
           const ctxTargetNodes = safeNodes.filter((n) => ctxTargetIds.includes(n.id));
           const ctxUnlockedIds = ctxTargetNodes.filter((n) => !n.isLocked).map((n) => n.id);
-          const ctxAssetIds = Array.from(
-            new Set(
-              ctxTargetNodes
-                .filter((n) => 'assetRef' in n.kind)
-                .map((n) => ('assetRef' in n.kind ? n.kind.assetRef.assetID : ''))
-                .filter(Boolean),
-            ),
-          );
           const allLocked = ctxTargetNodes.length > 0 && ctxTargetNodes.every((n) => n.isLocked);
           const anyRotated = ctxTargetNodes.some(
             (n) => !n.isLocked && Math.abs(n.rotationDegrees) > 0.1,
           );
+          const ctxCanGroup =
+            !isEditorial &&
+            ctxTargetIds.length >= 2 &&
+            !ctxTargetNodes.some((n) => 'groupFrame' in n.kind);
+          const ctxCanUngroup =
+            !isEditorial && ctxTargetNodes.some((n) => 'groupFrame' in n.kind);
           const assetRef =
             !isMulti && 'assetRef' in targetNode.kind ? targetNode.kind.assetRef : null;
           const noteNode = !isMulti && 'note' in targetNode.kind ? targetNode.kind.note : null;
@@ -4929,6 +5854,7 @@ export const MoodboardStudioView: React.FC = () => {
                       closeMenu();
                       setSelectedNodeIds([targetNode.id]);
                       setEditingGroupId(null);
+                      setEditingNoteIsNew(false);
                       setEditingNoteId(targetNode.id);
                     }}
                   >
@@ -4983,32 +5909,126 @@ export const MoodboardStudioView: React.FC = () => {
                 </>
               )}
 
-              {ctxAssetIds.length > 0 && (
+              <MenuItem
+                icon={<Copy16Regular className="w-4 h-4" />}
+                shortcut="Ctrl+C"
+                onSelect={() => {
+                  closeMenu();
+                  void handleCopyNodes(ctxTargetIds);
+                }}
+              >
+                拷贝{countSuffix}
+              </MenuItem>
+              {!isEditorial && (
                 <MenuItem
                   icon={<Copy16Regular className="w-4 h-4" />}
-                  shortcut="Ctrl+C"
+                  shortcut="Ctrl+D"
                   onSelect={() => {
                     closeMenu();
-                    void handleCopyAssets(ctxAssetIds);
+                    setSelectedNodeIds(ctxTargetIds);
+                    duplicateSelectedNodes({ x: 24, y: 24 });
                   }}
                 >
-                  拷贝{countSuffix}
+                  创建副本{countSuffix}
                 </MenuItem>
               )}
-              {(assetRef || isMulti) && (
+              {ctxUnlockedIds.length > 0 && (
+                <MenuItem
+                  icon={<Cut16Regular className="w-4 h-4" />}
+                  shortcut="Ctrl+X"
+                  onSelect={() => {
+                    closeMenu();
+                    void handleCutNodes(ctxTargetIds);
+                  }}
+                >
+                  剪切{countSuffix}
+                </MenuItem>
+              )}
+              <MenuSeparator />
+
+              {(ctxCanGroup || ctxCanUngroup) && (
                 <>
-                  <MenuItem
-                    icon={<Cut16Regular className="w-4 h-4" />}
-                    shortcut="Ctrl+X"
-                    onSelect={() => {
-                      closeMenu();
-                      void handleCutNodes(ctxTargetIds);
-                    }}
-                  >
-                    剪切{countSuffix}
-                  </MenuItem>
+                  {ctxCanGroup && (
+                    <MenuItem
+                      icon={<SquareHint16Regular className="w-4 h-4" />}
+                      shortcut="Ctrl+G"
+                      onSelect={() => {
+                        closeMenu();
+                        setSelectedNodeIds(ctxTargetIds);
+                        groupSelectedNodes();
+                      }}
+                    >
+                      编组{countSuffix}
+                    </MenuItem>
+                  )}
+                  {ctxCanUngroup && (
+                    <MenuItem
+                      icon={<StackOff16Regular className="w-4 h-4" />}
+                      shortcut="Ctrl+Shift+G"
+                      onSelect={() => {
+                        closeMenu();
+                        setSelectedNodeIds(ctxTargetIds);
+                        ungroupSelectedNodes();
+                      }}
+                    >
+                      取消分组
+                    </MenuItem>
+                  )}
                   <MenuSeparator />
                 </>
+              )}
+
+              {!isEditorial && ctxUnlockedIds.length > 0 && (
+                <MenuSub
+                  icon={<Stack16Regular className="w-4 h-4" />}
+                  label={`图层顺序${countSuffix}`}
+                  popupClassName="min-w-[184px]"
+                >
+                  <MenuItem
+                    icon={<LayerDiagonal16Regular className="w-4 h-4" />}
+                    shortcut="Ctrl+Shift+]"
+                    onSelect={() => {
+                      closeMenu();
+                      setSelectedNodeIds(ctxTargetIds);
+                      moveSelectedLayer('front');
+                    }}
+                  >
+                    移到最前
+                  </MenuItem>
+                  <MenuItem
+                    icon={<Stack16Regular className="w-4 h-4" />}
+                    shortcut="Ctrl+]"
+                    onSelect={() => {
+                      closeMenu();
+                      setSelectedNodeIds(ctxTargetIds);
+                      moveSelectedLayer('forward');
+                    }}
+                  >
+                    上移一层
+                  </MenuItem>
+                  <MenuItem
+                    icon={<Stack16Regular className="w-4 h-4" />}
+                    shortcut="Ctrl+["
+                    onSelect={() => {
+                      closeMenu();
+                      setSelectedNodeIds(ctxTargetIds);
+                      moveSelectedLayer('backward');
+                    }}
+                  >
+                    下移一层
+                  </MenuItem>
+                  <MenuItem
+                    icon={<LayerDiagonal16Regular className="w-4 h-4" />}
+                    shortcut="Ctrl+Shift+["
+                    onSelect={() => {
+                      closeMenu();
+                      setSelectedNodeIds(ctxTargetIds);
+                      moveSelectedLayer('back');
+                    }}
+                  >
+                    移到最后
+                  </MenuItem>
+                </MenuSub>
               )}
 
               {isGroup && (
@@ -5257,7 +6277,7 @@ export const MoodboardStudioView: React.FC = () => {
               onSelect={() => {
                 const pt = contextMenu.worldPt;
                 setContextMenu(null);
-                handlePasteIntoBoard(pt);
+                void handlePasteIntoBoard(pt);
               }}
             >
               粘贴到情绪板
@@ -5478,40 +6498,249 @@ export const MoodboardStudioView: React.FC = () => {
         </Popover>
       )}
 
+      {/* Multi-Select Align & Distribute Popover */}
+      <Popover
+        open={alignMenuOpen}
+        onOpenChange={setAlignMenuOpen}
+        anchorEl={alignBtnRef.current}
+        placement="top-center"
+        className="w-[214px] p-1.5"
+      >
+        <div data-testid="selection-align-popover" className="flex flex-col gap-0.5 text-[12px]">
+          <div className="px-2 py-1 text-[10.5px] font-semibold text-[var(--text-tertiary)]">
+            边缘与居中对齐
+          </div>
+          <div className="grid grid-cols-3 gap-1 px-1 pb-1">
+            {(
+              [
+                { edge: 'left', label: '左对齐', icon: <AlignLeft16Regular className="w-4 h-4" /> },
+                {
+                  edge: 'centerX',
+                  label: '水平居中',
+                  icon: <AlignCenterHorizontal16Regular className="w-4 h-4" />,
+                },
+                { edge: 'right', label: '右对齐', icon: <AlignRight16Regular className="w-4 h-4" /> },
+                { edge: 'top', label: '顶对齐', icon: <AlignTop16Regular className="w-4 h-4" /> },
+                {
+                  edge: 'centerY',
+                  label: '垂直居中',
+                  icon: <AlignCenterVertical16Regular className="w-4 h-4" />,
+                },
+                { edge: 'bottom', label: '底对齐', icon: <AlignBottom16Regular className="w-4 h-4" /> },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.edge}
+                type="button"
+                aria-label={item.label}
+                title={item.label}
+                onClick={() => {
+                  alignSelectedNodes(item.edge);
+                  setAlignMenuOpen(false);
+                }}
+                className="charkle-pressable h-8 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer"
+              >
+                {item.icon}
+              </button>
+            ))}
+          </div>
+          <div className="h-px bg-[var(--win-stroke-divider)] my-0.5" />
+          <div className="px-2 py-1 text-[10.5px] font-semibold text-[var(--text-tertiary)]">
+            等距分布（需选 3 项及以上）
+          </div>
+          <button
+            type="button"
+            disabled={selectedUnlockedNodes.length < 3}
+            onClick={() => {
+              distributeSelectedNodes('horizontal');
+              setAlignMenuOpen(false);
+            }}
+            className="h-7 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--text-primary)] flex items-center gap-2 cursor-pointer text-left"
+          >
+            <AlignDistributeLeft16Regular className="w-4 h-4 shrink-0" />
+            <span>水平等距分布</span>
+          </button>
+          <button
+            type="button"
+            disabled={selectedUnlockedNodes.length < 3}
+            onClick={() => {
+              distributeSelectedNodes('vertical');
+              setAlignMenuOpen(false);
+            }}
+            className="h-7 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--text-primary)] flex items-center gap-2 cursor-pointer text-left"
+          >
+            <AlignDistributeTop16Regular className="w-4 h-4 shrink-0" />
+            <span>垂直等距分布</span>
+          </button>
+        </div>
+      </Popover>
+
+      {/* Layer Order Popover */}
+      <Popover
+        open={layerMenuOpen}
+        onOpenChange={setLayerMenuOpen}
+        anchorEl={layerBtnRef.current}
+        placement="top-center"
+        className="w-[196px] p-1.5"
+      >
+        <div data-testid="selection-layer-popover" className="flex flex-col gap-0.5 text-[12px]">
+          {(
+            [
+              { action: 'front', label: '移到最前', shortcut: 'Ctrl+Shift+]' },
+              { action: 'forward', label: '上移一层', shortcut: 'Ctrl+]' },
+              { action: 'backward', label: '下移一层', shortcut: 'Ctrl+[' },
+              { action: 'back', label: '移到最后', shortcut: 'Ctrl+Shift+[' },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.action}
+              type="button"
+              onClick={() => {
+                moveSelectedLayer(item.action);
+                setLayerMenuOpen(false);
+              }}
+              className="h-7 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] flex items-center justify-between gap-2 cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <LayerDiagonal16Regular className="w-3.5 h-3.5 opacity-80" />
+                <span>{item.label}</span>
+              </span>
+              <span className="text-[10px] charkle-mono text-[var(--text-tertiary)]">
+                {item.shortcut}
+              </span>
+            </button>
+          ))}
+        </div>
+      </Popover>
+
+      {/* Zoom Preset & Grid Popover */}
+      <Popover
+        open={zoomMenuOpen}
+        onOpenChange={setZoomMenuOpen}
+        anchorEl={zoomBtnRef.current}
+        placement="top-end"
+        className="w-[198px] p-1.5"
+      >
+        <div data-testid="zoom-preset-popover" className="flex flex-col gap-0.5 text-[12px]">
+          {[0.25, 0.5, 1, 2].map((preset) => {
+            const active = Math.abs(camera.zoom - preset) < 0.02;
+            return (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => {
+                  triggerSmoothCameraUpdate((prev) => ({
+                    ...prev,
+                    zoom: clampMoodboardZoom(preset),
+                  }));
+                  setZoomMenuOpen(false);
+                }}
+                className="h-7 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] flex items-center justify-between cursor-pointer"
+              >
+                <span className="charkle-tabular">{Math.round(preset * 100)}%</span>
+                {active && <Checkmark16Regular className="w-3.5 h-3.5 text-[var(--accent)]" />}
+              </button>
+            );
+          })}
+          <div className="h-px bg-[var(--win-stroke-divider)] my-0.5" />
+          <button
+            type="button"
+            onClick={() => {
+              fitBoardToScreen();
+              setZoomMenuOpen(false);
+            }}
+            className="h-7 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] flex items-center justify-between cursor-pointer"
+          >
+            <span>适应全部</span>
+            <span className="text-[10px] charkle-mono text-[var(--text-tertiary)]">Shift+1</span>
+          </button>
+          <button
+            type="button"
+            disabled={selectedNodeIds.length === 0}
+            onClick={() => {
+              fitSelectionToScreen();
+              setZoomMenuOpen(false);
+            }}
+            className="h-7 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] disabled:opacity-45 disabled:cursor-not-allowed text-[var(--text-primary)] flex items-center justify-between cursor-pointer"
+          >
+            <span>适应选区</span>
+            <span className="text-[10px] charkle-mono text-[var(--text-tertiary)]">Shift+2</span>
+          </button>
+          <div className="h-px bg-[var(--win-stroke-divider)] my-0.5" />
+          <button
+            type="button"
+            onClick={() => {
+              setShowDotGrid((v) => !v);
+              setZoomMenuOpen(false);
+            }}
+            className="h-7 px-2 rounded-[var(--win-radius-control)] hover:bg-[var(--win-subtle-hover)] text-[var(--text-primary)] flex items-center justify-between cursor-pointer"
+          >
+            <span>显示点阵网格</span>
+            {showDotGrid && <Checkmark16Regular className="w-3.5 h-3.5 text-[var(--accent)]" />}
+          </button>
+        </div>
+      </Popover>
+
       {/* Export Popover */}
       <Popover
         open={exportOpen}
         onOpenChange={setExportOpen}
         anchorEl={exportBtnRef.current}
         placement="bottom-end"
-        className="w-[310px] p-3.5"
+        className="w-[332px] p-3.5"
       >
         <div data-testid="moodboard-export-popover" className="flex flex-col gap-3 text-[12px]">
           <div className="text-[13px] font-semibold text-[var(--text-primary)]">
             导出与交付
           </div>
 
-          <div className="flex items-center justify-between">
-            <span className="text-[var(--text-secondary)]">分辨率</span>
-            <SegmentedControl<'1' | '2'>
-              value={exportScale}
-              onChange={setExportScale}
-              options={[
-                { value: '1', label: '1× 标准' },
-                { value: '2', label: '2× 高清' },
-              ]}
-            />
-          </div>
-
-          <div className="flex items-center justify-between">
-            <span className="text-[var(--text-secondary)]">图片格式</span>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[var(--text-secondary)] shrink-0">导出格式</span>
             <SegmentedControl<BoardImageFormat>
               value={exportFormat}
               onChange={setExportFormat}
               options={[
-                { value: 'png', label: 'PNG 无损' },
-                { value: 'jpeg', label: 'JPG 轻量' },
+                { value: 'png', label: 'PNG' },
+                { value: 'jpeg', label: 'JPG' },
+                { value: 'pdf', label: 'PDF' },
               ]}
+            />
+          </div>
+
+          {exportFormat !== 'pdf' && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[var(--text-secondary)] shrink-0">分辨率</span>
+              <SegmentedControl<'1' | '2' | '3'>
+                value={exportScale}
+                onChange={setExportScale}
+                options={[
+                  { value: '1', label: '1×' },
+                  { value: '2', label: '2×' },
+                  { value: '3', label: '3×' },
+                ]}
+              />
+            </div>
+          )}
+
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[var(--text-secondary)]">画布背景</span>
+            <SegmentedControl<BoardExportBackground>
+              value={exportBackground}
+              onChange={setExportBackground}
+              options={
+                exportFormat === 'jpeg'
+                  ? [
+                      { value: 'matchAppearance', label: '跟随外观' },
+                      { value: 'light', label: '浅色' },
+                      { value: 'dark', label: '深色' },
+                    ]
+                  : [
+                      { value: 'matchAppearance', label: '跟随外观' },
+                      { value: 'light', label: '浅色' },
+                      { value: 'dark', label: '深色' },
+                      { value: 'transparent', label: '透明' },
+                    ]
+              }
             />
           </div>
 
@@ -5534,15 +6763,18 @@ export const MoodboardStudioView: React.FC = () => {
                 className="accent-[var(--accent)]"
               />
             </label>
-            <label className="flex items-center justify-between cursor-pointer">
-              <span>深色画布背景</span>
-              <input
-                type="checkbox"
-                checked={exportDark}
-                onChange={(e) => setExportDark(e.target.checked)}
-                className="accent-[var(--accent)]"
-              />
-            </label>
+            {selectedNodeIds.length > 0 && (
+              <label className="flex items-center justify-between cursor-pointer">
+                <span>仅导出当前选区（{selectedNodeIds.length} 项）</span>
+                <input
+                  type="checkbox"
+                  data-testid="export-selection-only-checkbox"
+                  checked={exportSelectionOnly}
+                  onChange={(e) => setExportSelectionOnly(e.target.checked)}
+                  className="accent-[var(--accent)]"
+                />
+              </label>
+            )}
           </div>
 
           <div className="pt-2 border-t border-[var(--win-stroke-divider)] flex flex-col gap-1.5">
@@ -5550,11 +6782,20 @@ export const MoodboardStudioView: React.FC = () => {
               variant="standard"
               size="sm"
               loading={exporting}
+              data-testid="moodboard-export-primary-btn"
               onClick={() => void handleExportImage()}
               className="w-full justify-center"
             >
-              <Image16Regular className="w-3.5 h-3.5" />
-              导出 {exportScale}× {exportFormat.toUpperCase()} 图片
+              {exportFormat === 'pdf' ? (
+                <DocumentPdf16Regular className="w-3.5 h-3.5" />
+              ) : (
+                <Image16Regular className="w-3.5 h-3.5" />
+              )}
+              {exportFormat === 'pdf'
+                ? exportBackground === 'transparent'
+                  ? '导出透明底 PDF'
+                  : '导出矢量 PDF'
+                : `导出 ${exportScale}× ${exportFormat.toUpperCase()} 图片`}
             </Button>
             <Button
               variant="standard"

@@ -1028,6 +1028,12 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
 
   const handleCollectClipboard = async (overrideMode: LocalImportMode | null = null) => {
     const { folderId, boardId } = resolvedTargetsRef.current;
+    const targetName =
+      boardId
+        ? boards.find((b) => b.id === boardId)?.title ?? '情绪板'
+        : folderId
+          ? folders.find((f) => f.id === folderId)?.name ?? '文件夹'
+          : '收件箱';
     const savedLabel = clipboard?.kind === 'url' ? clipboard.label : null;
     setProcessingMessage('正在采集剪贴板…');
     try {
@@ -1035,12 +1041,25 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
       if (result.count > 0 && savedLabel) {
         setDismissedClipboardLabel(savedLabel);
       }
-      const moveSummary = result.moveReport
-        ? formatLocalImportMoveSummary(result.moveReport)
-        : null;
-      const baseMsg = result.linkSummary ?? (
-        result.count > 0 ? `已采集 ${result.count} 项剪贴板内容` : '剪贴板暂无可采集内容');
-      showBanner(moveSummary ? `${baseMsg} · ${moveSummary}` : baseMsg);
+      if (result.count <= 0) {
+        showBanner('剪贴板暂无可采集内容');
+      } else {
+        let msg = `已采集 ${result.count} 项剪贴板内容到「${targetName}」`;
+        if ((result.linkedCount ?? 0) > 0) {
+          const linked = result.linkedCount ?? 0;
+          const copied = result.copiedCount ?? Math.max(0, result.count - linked);
+          msg =
+            copied === 0
+              ? `${msg}，已连接原文件`
+              : `${msg}（${linked} 项已连接，${copied} 项已复制）`;
+        } else if (result.linkSummary) {
+          msg = `${msg}，已连接原文件`;
+        }
+        if (result.moveReport) {
+          msg = formatLocalImportMoveSummary(result.moveReport, msg) ?? msg;
+        }
+        showBanner(msg);
+      }
       void refreshData();
     } catch (err) {
       showBanner(err instanceof Error ? err.message : '采集剪贴板失败');
@@ -1446,10 +1465,10 @@ export const TopEdgeDropShelf: React.FC<TopEdgeDropShelfProps> = ({
       return (
         <div
           data-testid="shelf-status-banner"
-          className="flex items-center gap-2 text-[12px] font-semibold text-white min-w-0"
+          className="flex items-center gap-2 px-1 text-[11.5px] font-semibold text-white min-w-0"
         >
           <CheckmarkCircle16Filled className="w-4 h-4 text-emerald-400 shrink-0" />
-          <span className="truncate">{statusMessage}</span>
+          <span className="line-clamp-2 leading-snug">{statusMessage}</span>
         </div>
       );
     }

@@ -368,10 +368,15 @@ export function reflowNodesInsideGroupFrame(
   const innerW = Math.max(80, groupRect.width - padding * 2);
   const innerH = Math.max(60, groupRect.height - headerHeight - padding * 1.6);
 
+  const quantizeCoord = (value: number, step: number) =>
+    Number.isFinite(value) ? Math.round(value / step) : Number.MAX_SAFE_INTEGER;
   const ordered = [...childNodes].sort((a, b) => {
-    if (Math.abs(a.frame.y - b.frame.y) > 24) return a.frame.y - b.frame.y;
-    if (Math.abs(a.frame.x - b.frame.x) > 12) return a.frame.x - b.frame.x;
-    return a.editorialOrder - b.editorialOrder;
+    const qy = quantizeCoord(a.frame.y, 24) - quantizeCoord(b.frame.y, 24);
+    if (qy !== 0) return qy;
+    const qx = quantizeCoord(a.frame.x, 12) - quantizeCoord(b.frame.x, 12);
+    if (qx !== 0) return qx;
+    if (a.editorialOrder !== b.editorialOrder) return a.editorialOrder - b.editorialOrder;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
   const ratios = ordered.map((node) => {
@@ -483,34 +488,255 @@ export function freezeIntoFreeform(
 export function tidyNodesInFreeform(
   document: MoodboardDocument,
   selectedNodeIds: Set<string>,
-  assetsById: Map<string, AssetRecord>,
+  _assetsById: Map<string, AssetRecord>,
 ): MoodboardDocument {
   const nodes = Array.isArray(document.nodes) ? document.nodes : [];
   const targets =
-    selectedNodeIds.size >= 2 ? nodes.filter((n) => selectedNodeIds.has(n.id)) : nodes;
+    selectedNodeIds.size >= 2
+      ? nodes.filter((n) => selectedNodeIds.has(n.id) && !n.isLocked)
+      : nodes.filter((n) => !n.isLocked);
   if (targets.length === 0) return document;
 
-  const minX = Math.min(...targets.map((n) => n.frame.x));
-  const minY = Math.min(...targets.map((n) => n.frame.y));
-  const maxX = Math.max(...targets.map((n) => n.frame.x + n.frame.width));
-  const width = Math.max(760, Math.min(1440, maxX - minX + 56));
+  const targetIdSet = new Set(targets.map((n) => n.id));
+  const ownedChildren = new Set<string>();
+  const groupChildrenMap = new Map<string, BoardNode[]>();
 
-  const solved = solveEditorialLayout(
-    targets,
-    { columns: 4, spacing: 16, style: 'balanced', showPaletteStrip: true },
-    width,
-    assetsById,
-    0,
-  );
+  const isInsideGroup = (group: BoardNode, other: BoardNode) => {
+    if (other.id === group.id || 'groupFrame' in other.kind || other.isLocked) return false;
+    const cx = other.frame.x + other.frame.width * 0.5;
+    const cy = other.frame.y + other.frame.height * 0.5;
+    let lx = cx;
+    let ly = cy;
+    if (Number.isFinite(group.rotationDegrees) && Math.abs(group.rotationDegrees) > 0.0001) {
+      const gx = group.frame.x + group.frame.width * 0.5;
+      const gy = group.frame.y + group.frame.height * 0.5;
+      const rad = (-group.rotationDegrees * Math.PI) / 180;
+      const sinA = Math.sin(rad);
+      const cosA = Math.cos(rad);
+      lx = gx + (cx - gx) * cosA - (cy - gy) * sinA;
+      ly = gy + (cx - gx) * sinA + (cy - gy) * cosA;
+    }
+    return (
+      lx >= group.frame.x &&
+      lx <= group.frame.x + group.frame.width &&
+      ly >= group.frame.y &&
+      ly <= group.frame.y + group.frame.height
+    );
+  };
+
+  for (const node of targets) {
+    if ('groupFrame' in node.kind) {
+      const members: BoardNode[] = [];
+      for (const candidate of targets) {
+        if (!ownedChildren.has(candidate.id) && isInsideGroup(node, candidate)) {
+          ownedChildren.add(candidate.id);
+          members.push(candidate);
+        }
+      }
+      groupChildrenMap.set(node.id, members);
+    }
+  }
+
+  const topLevel = targets.filter((n) => !ownedChildren.has(n.id));
+  if (topLevel.length === 0) return document;
+
+  const finiteXs = topLevel.map((n) => n.frame.x).filter(Number.isFinite);
+  const finiteYs = topLevel.map((n) => n.frame.y).filter(Number.isFinite);
+  const finiteMaxXs = topLevel.map((n) => n.frame.x + n.frame.width).filter(Number.isFinite);
+  let anchorOriginX = finiteXs.length > 0 ? Math.min(...finiteXs) : 40;
+  const anchorOriginY = finiteYs.length > 0 ? Math.min(...finiteYs) : 40;
+  const targetSpanW =
+    finiteMaxXs.length > 0
+      ? Math.max(560, Math.min(1440, Math.max(...finiteMaxXs) - anchorOriginX))
+      : 960;
+
+  const sortSpatially = (items: BoardNode[]): BoardNode[] => {
+    if (items.length <= 1) return [...items];
+    const validHs = items.map((n) => n.frame.height).filter((h) => Number.isFinite(h) && h > 0);
+    const avgH = validHs.length > 0 ? validHs.reduce((a, b) => a + b, 0) / validHs.length : 180;
+    const yBand = Math.max(48, avgH * 0.5);
+
+    const byY = [...items].sort((a, b) => {
+      const ay = Number.isFinite(a.frame.y) ? a.frame.y : Infinity;
+      const by = Number.isFinite(b.frame.y) ? b.frame.y : Infinity;
+      if (ay !== by) return ay < by ? -1 : 1;
+      const ax = Number.isFinite(a.frame.x) ? a.frame.x : Infinity;
+      const bx = Number.isFinite(b.frame.x) ? b.frame.x : Infinity;
+      if (ax !== bx) return ax < bx ? -1 : 1;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+
+    const bands: BoardNode[][] = [];
+    for (const item of byY) {
+      const iy = Number.isFinite(item.frame.y) ? item.frame.y : 0;
+      const last = bands[bands.length - 1];
+      if (last) {
+        const by = Number.isFinite(last[0].frame.y) ? last[0].frame.y : 0;
+        if (Math.abs(iy - by) <= yBand) {
+          last.push(item);
+          continue;
+        }
+      }
+      bands.push([item]);
+    }
+
+    const out: BoardNode[] = [];
+    for (const band of bands) {
+      band.sort((a, b) => {
+        const ax = Number.isFinite(a.frame.x) ? a.frame.x : Infinity;
+        const bx = Number.isFinite(b.frame.x) ? b.frame.x : Infinity;
+        if (ax !== bx) return ax < bx ? -1 : 1;
+        const ay = Number.isFinite(a.frame.y) ? a.frame.y : Infinity;
+        const by = Number.isFinite(b.frame.y) ? b.frame.y : Infinity;
+        if (ay !== by) return ay < by ? -1 : 1;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+      out.push(...band);
+    }
+    return out;
+  };
+
+  interface AtomicBlock {
+    rootId: string;
+    width: number;
+    height: number;
+    childLocals: Array<{ id: string; rect: BoardRect }>;
+  }
+
+  const orderedTop = sortSpatially(topLevel);
+  const blocks: AtomicBlock[] = orderedTop.map((node) => {
+    if ('groupFrame' in node.kind) {
+      const groupW =
+        Number.isFinite(node.frame.width) && node.frame.width > 0
+          ? Math.max(320, Math.min(980, node.frame.width))
+          : 480;
+      const headerH = 38;
+      const pad = 16;
+      const childSpacing = 12;
+      const children = groupChildrenMap.get(node.id) ?? [];
+      if (children.length === 0) {
+        const groupH =
+          Number.isFinite(node.frame.height) && node.frame.height > 0
+            ? Math.max(180, node.frame.height)
+            : 240;
+        return { rootId: node.id, width: groupW, height: groupH, childLocals: [] };
+      }
+      const sortedChildren = sortSpatially(children);
+      const innerW = Math.max(180, groupW - pad * 2);
+      let curX = pad;
+      let curY = headerH + pad * 0.75;
+      let rowH = 0;
+      const childLocals: Array<{ id: string; rect: BoardRect }> = [];
+      for (const child of sortedChildren) {
+        const cw =
+          Number.isFinite(child.frame.width) && child.frame.width > 0
+            ? Math.max(80, Math.min(innerW, child.frame.width))
+            : Math.min(200, innerW);
+        const ch =
+          Number.isFinite(child.frame.height) && child.frame.height > 0
+            ? Math.max(60, child.frame.height)
+            : 160;
+        if (curX > pad && curX + cw > pad + innerW + 1) {
+          curX = pad;
+          curY += rowH + childSpacing;
+          rowH = 0;
+        }
+        childLocals.push({ id: child.id, rect: { x: curX, y: curY, width: cw, height: ch } });
+        curX += cw + childSpacing;
+        rowH = Math.max(rowH, ch);
+      }
+      const totalH = Math.max(180, curY + rowH + pad);
+      return { rootId: node.id, width: groupW, height: totalH, childLocals };
+    }
+    const w =
+      Number.isFinite(node.frame.width) && node.frame.width > 0
+        ? Math.max(80, node.frame.width)
+        : 220;
+    const h =
+      Number.isFinite(node.frame.height) && node.frame.height > 0
+        ? Math.max(60, node.frame.height)
+        : 160;
+    return { rootId: node.id, width: w, height: h, childLocals: [] };
+  });
+
+  const intersectsMargin = (a: BoardRect, b: BoardRect, m: number) =>
+    !(
+      a.x + a.width + m <= b.x ||
+      b.x + b.width + m <= a.x ||
+      a.y + a.height + m <= b.y ||
+      b.y + b.height + m <= a.y
+    );
+
+  const lockedObstacles = nodes
+    .filter((n) => n.isLocked && !targetIdSet.has(n.id) && Number.isFinite(n.frame.width) && n.frame.width > 0)
+    .map((n) => n.frame);
+
+  const gap = 18;
+  const maxRowW = Math.max(targetSpanW, ...blocks.map((b) => b.width), 560);
+  let cursorX = anchorOriginX;
+  let cursorY = anchorOriginY;
+  let currentRowH = 0;
+  const placed = new Map<string, BoardRect>();
+
+  for (const block of blocks) {
+    if (cursorX > anchorOriginX && cursorX + block.width > anchorOriginX + maxRowW + 1) {
+      cursorX = anchorOriginX;
+      cursorY += currentRowH + gap;
+      currentRowH = 0;
+    }
+
+    let candidate: BoardRect = { x: cursorX, y: cursorY, width: block.width, height: block.height };
+    for (let pass = 0; pass < 16; pass += 1) {
+      const hit = lockedObstacles.find((obs) => intersectsMargin(candidate, obs, 12));
+      if (!hit) break;
+      if (Math.abs(cursorX - anchorOriginX) <= 1e-6) {
+        const rightCand: BoardRect = {
+          x: hit.x + hit.width + gap,
+          y: cursorY,
+          width: block.width,
+          height: block.height,
+        };
+        const rightClear =
+          rightCand.x + rightCand.width <= anchorOriginX + maxRowW + 1 &&
+          !lockedObstacles.some((obs) => intersectsMargin(rightCand, obs, 12));
+        if (rightClear) {
+          if (placed.size === 0) {
+            anchorOriginX = rightCand.x;
+          }
+          candidate = rightCand;
+          break;
+        }
+        cursorX = anchorOriginX;
+        cursorY = hit.y + hit.height + gap;
+        currentRowH = 0;
+        candidate = { x: cursorX, y: cursorY, width: block.width, height: block.height };
+      } else {
+        cursorX = anchorOriginX;
+        cursorY = Math.max(cursorY + currentRowH + gap, hit.y + hit.height + gap);
+        currentRowH = 0;
+        candidate = { x: cursorX, y: cursorY, width: block.width, height: block.height };
+      }
+    }
+
+    placed.set(block.rootId, candidate);
+    for (const child of block.childLocals) {
+      placed.set(child.id, {
+        x: candidate.x + child.rect.x,
+        y: candidate.y + child.rect.y,
+        width: child.rect.width,
+        height: child.rect.height,
+      });
+    }
+    cursorX = candidate.x + candidate.width + gap;
+    currentRowH = Math.max(currentRowH, candidate.height);
+  }
+
   return {
     ...document,
     nodes: nodes.map((n) => {
-      const r = solved.frames[n.id];
-      if (!r) return n;
-      return {
-        ...n,
-        frame: { x: minX + r.x, y: minY + r.y, width: r.width, height: r.height },
-      };
+      const nextFrame = placed.get(n.id);
+      if (!nextFrame || n.isLocked) return n;
+      return { ...n, frame: nextFrame };
     }),
   };
 }
@@ -699,7 +925,7 @@ const WINDOWS_RESERVED_BASENAMES = new Set([
   'LPT9',
 ]);
 
-/** Sanitize a moodboard title into a safe Windows filename stem (without extension). */
+/** Sanitize a moodboard title into a safe, idempotent Windows filename stem (without extension). */
 export function sanitizeExportFileName(
   rawTitle: string | null | undefined,
   fallback = '未命名情绪板',
@@ -709,8 +935,9 @@ export function sanitizeExportFileName(
     .replace(/[<>:"/\\|?*\u0000-\u001F]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
+    .slice(0, 120)
     .replace(/[. ]+$/g, '')
-    .slice(0, 120);
+    .trim();
   if (!cleaned) return fallback;
   if (WINDOWS_RESERVED_BASENAMES.has(cleaned.toUpperCase())) {
     return `${cleaned}_board`;

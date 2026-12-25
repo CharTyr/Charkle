@@ -1662,7 +1662,26 @@ fn local_import_transfer_filters_verifies_whole_partial_and_trash_failure() {
     assert!(fail_file.exists());
     assert_eq!(
         LocalImportTransfer::format_move_summary(fail_report),
-        "已把 0 项原文件移到废纸篓；1 项无法移到废纸篓，已保留原文件"
+        "已导入素材；1 项无法移至系统回收站，已保留原文件"
+    );
+    assert_eq!(
+        LocalImportTransfer::format_move_summary_with_prefix(
+            charkle_core::models::LocalImportMoveReport {
+                moved: 2,
+                unverified: 0,
+                failed: 0,
+            },
+            Some("已导入「收件箱」(2 项)"),
+        ),
+        "已导入「收件箱」(2 项)，原文件已移至系统回收站"
+    );
+    assert_eq!(
+        LocalImportTransfer::format_link_summary_with_prefix(2, 0, Some("已导入「作品集」(2 项)")),
+        Some("已导入「作品集」(2 项)，已连接原文件".to_string())
+    );
+    assert_eq!(
+        LocalImportTransfer::format_link_summary_with_prefix(1, 2, Some("已导入「收件箱」(3 项)")),
+        Some("已导入「收件箱」(3 项)（1 项已连接，2 项已复制）".to_string())
     );
 
     // Windows modifier mapping & background surface resolution

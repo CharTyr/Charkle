@@ -6952,6 +6952,15 @@ impl LiveCharkleEngine {
         BoardImageExporter::render_bytes(document, &assets, &self.media, options)
     }
 
+    pub fn export_board_with_result(
+        &self,
+        document: &MoodboardDocument,
+        options: &MoodboardExportOptions,
+    ) -> CoreResult<crate::export::MoodboardExportOutput> {
+        let assets = self.load_board_asset_map(document)?;
+        BoardImageExporter::render_with_result(document, &assets, &self.media, options)
+    }
+
     pub fn export_board_figma_bridge(
         &self,
         document: &MoodboardDocument,

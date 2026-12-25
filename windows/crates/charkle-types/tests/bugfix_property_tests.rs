@@ -186,8 +186,14 @@ fn prop_ssrf_blocks_all_non_public_ips_and_urls() {
             format!("https://169.254.{o3}.{o4}/latest/meta-data"),
             format!("https://[::1]:{port}/api"),
             "https://[::ffff:127.0.0.1]/".to_string(),
+            "http://localhost./api".to_string(),
             format!("https://{sub}.localhost/a"),
+            format!("https://{sub}.localhost./a"),
             format!("https://{sub}.local/b"),
+            format!("https://{sub}.local./b"),
+            "https://metadata.google.internal./computeMetadata/v1/".to_string(),
+            "http://redis:6379/".to_string(),
+            "http://intranet/secret".to_string(),
             format!("https://user:pass@example.com/{sub}"),
             "file:///etc/passwd".to_string(),
         ];
@@ -209,12 +215,18 @@ fn prop_storage_file_name_and_windows_disk_safety() {
 
     for iter in 0..200 {
         let ext = *rng.pick(&exts);
-        let raw_stem = if rng.next_bool() {
-            rng.unicode_string(1, 180)
+        let raw = if iter == 0 {
+            format!("{} bbb", "a".repeat(254))
+        } else if iter == 1 {
+            format!("{} .txt!", "a".repeat(31))
         } else {
-            (*rng.pick(&reserved)).to_string()
+            let raw_stem = if rng.next_bool() {
+                rng.unicode_string(1, 180)
+            } else {
+                (*rng.pick(&reserved)).to_string()
+            };
+            format!("{raw_stem}.{ext}")
         };
-        let raw = format!("{raw_stem}.{ext}");
 
         let logical = storage_file_name(&raw);
         assert!(!logical.is_empty(), "empty logical name on iter={iter}");
@@ -227,12 +239,23 @@ fn prop_storage_file_name_and_windows_disk_safety() {
             !logical.contains('\0'),
             "NUL in logical name on iter={iter}"
         );
-        assert!(
-            logical.to_ascii_lowercase().ends_with(&format!(".{ext}")),
-            "extension .{ext} lost in logical name on iter={iter}: {logical}"
+        if iter >= 2 {
+            assert!(
+                logical.to_ascii_lowercase().ends_with(&format!(".{ext}")),
+                "extension .{ext} lost in logical name on iter={iter}: {logical}"
+            );
+        }
+        assert_eq!(
+            storage_file_name(&logical),
+            logical,
+            "storage_file_name not idempotent on iter={iter}: {logical}"
         );
 
-        let max_utf16 = rng.range_usize(32, 160);
+        let max_utf16 = if iter == 1 {
+            37
+        } else {
+            rng.range_usize(32, 160)
+        };
         let win = windows_disk_storage_file_name(&raw, max_utf16);
         assert!(!win.is_empty(), "empty windows disk name on iter={iter}");
         assert!(
@@ -245,6 +268,11 @@ fn prop_storage_file_name_and_windows_disk_safety() {
                 "Windows forbidden char {forbidden:?} leaked on iter={iter}: {win}"
             );
         }
+        assert_eq!(
+            windows_disk_storage_file_name(&win, max_utf16),
+            win,
+            "windows_disk_storage_file_name not idempotent on iter={iter}: {win}"
+        );
     }
 }
 
@@ -431,4 +459,189 @@ fn prop_sha256_extractors_and_minimap_buckets() {
         assert_eq!(norm.len(), MINIMAP_BUCKET_COUNT);
         assert!(norm.iter().all(|&v| v >= 0));
     }
+}
+
+#[test]
+fn prop_moodboard_distribute_strict_weak_order_zoom_clamp_and_tidy_v2() {
+    use charkle_types::layout::{
+        BoardAlignEdge, BoardCommands, BoardDistributeAxis, BoardGeometry, EditorialLayoutSolver,
+    };
+    use charkle_types::models::moodboard::{
+        BoardNode, BoardNodeKind, BoardPoint, BoardRect, GroupTint, MoodboardDocument, NoteStyle,
+    };
+    use charkle_types::models::sync::BoardChanges;
+    use chrono::Utc;
+    use std::collections::{HashMap, HashSet};
+    use uuid::Uuid;
+
+    let mut rng = SplitMix64::from_env_or(0xD157_000C);
+    let now = Utc::now();
+
+    for iter in 0..80 {
+        let count = rng.range_usize(3, 12);
+        let mut nodes = Vec::with_capacity(count);
+        for i in 0..count {
+            nodes.push(BoardNode {
+                id: Uuid::from_u128(0xAA00_0000 + (iter as u128) * 100 + (i as u128)),
+                kind: BoardNodeKind::Note {
+                    title: Some(format!("D{i}")),
+                    text: "Body".to_string(),
+                    style: NoteStyle::Paper,
+                    font_size: 13.0,
+                },
+                frame: BoardRect::new((i as f64) * 0.8e-6, (i as f64) * 0.8e-6, 100.0, 80.0),
+                z_index: i as i32,
+                rotation_degrees: 0.0,
+                flip_horizontal: false,
+                flip_vertical: false,
+                is_locked: false,
+                editorial_order: i as i32,
+                updated_at: now,
+            });
+        }
+        let mut doc = MoodboardDocument::new("DistProp");
+        doc.nodes = nodes.clone();
+        let ids: HashSet<Uuid> = nodes.iter().map(|n| n.id).collect();
+        let h = BoardCommands::distribute(&doc, &ids, BoardDistributeAxis::Horizontal, now);
+        let v = BoardCommands::distribute(&doc, &ids, BoardDistributeAxis::Vertical, now);
+        assert_eq!(h.nodes.len(), count);
+        assert_eq!(v.nodes.len(), count);
+        assert!(h
+            .nodes
+            .iter()
+            .all(|n| n.frame.x.is_finite() && n.frame.y.is_finite()));
+        assert!(v
+            .nodes
+            .iter()
+            .all(|n| n.frame.x.is_finite() && n.frame.y.is_finite()));
+
+        // Align works without NaN
+        let aligned = BoardCommands::align(&doc, &ids, BoardAlignEdge::Left, now);
+        assert_eq!(aligned.nodes.len(), count);
+
+        // MoodboardDocument decode strictly clamps viewportZoom to [0.05, 8.0]
+        let raw_zoom = -2.0 + ((rng.next_u64() % 27_000) as f64) / 1000.0;
+        let json = format!(
+            r#"{{"id":"{}","title":"Z","viewportZoom":{},"createdAt":0,"updatedAt":0}}"#,
+            Uuid::new_v4().to_string().to_ascii_uppercase(),
+            raw_zoom
+        );
+        let decoded: MoodboardDocument = serde_json::from_str(&json).expect("decode board");
+        assert!(
+            (0.05..=8.0).contains(&decoded.viewport_zoom),
+            "decoded zoom {} escaped [0.05, 8.0] on iter={iter}",
+            decoded.viewport_zoom
+        );
+    }
+
+    // Cluster placement avoids occupied rectangles
+    let occupied = vec![BoardRect::new(420.0, 270.0, 240.0, 180.0)];
+    let dealt = BoardGeometry::deal_frames(
+        &[(240.0, 180.0), (240.0, 180.0), (240.0, 180.0)],
+        BoardPoint::new(540.0, 360.0),
+        &occupied,
+        20.0,
+    );
+    assert_eq!(dealt.len(), 3);
+    for rect in &dealt {
+        assert!(!BoardGeometry::intersects(*rect, occupied[0], 0.0));
+    }
+
+    // Tidy v2 keeps locked obstacles intact and avoids overlapping them
+    let mut tidy_doc = MoodboardDocument::new("TidyV2");
+    let locked_id = Uuid::new_v4();
+    let free_a = Uuid::new_v4();
+    let free_b = Uuid::new_v4();
+    let group_id = Uuid::new_v4();
+    tidy_doc.nodes = vec![
+        BoardNode {
+            id: locked_id,
+            kind: BoardNodeKind::Note {
+                title: Some("Locked".into()),
+                text: "Pinned".into(),
+                style: NoteStyle::Ink,
+                font_size: 14.0,
+            },
+            frame: BoardRect::new(100.0, 100.0, 220.0, 160.0),
+            z_index: 1,
+            rotation_degrees: 0.0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            is_locked: true,
+            editorial_order: 0,
+            updated_at: now,
+        },
+        BoardNode {
+            id: free_a,
+            kind: BoardNodeKind::Note {
+                title: Some("A".into()),
+                text: "Body".into(),
+                style: NoteStyle::Paper,
+                font_size: 14.0,
+            },
+            frame: BoardRect::new(100.0, 100.0, 220.0, 160.0),
+            z_index: 2,
+            rotation_degrees: 0.0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            is_locked: false,
+            editorial_order: 1,
+            updated_at: now,
+        },
+        BoardNode {
+            id: group_id,
+            kind: BoardNodeKind::GroupFrame {
+                title: "G".into(),
+                tint: GroupTint::Sage,
+            },
+            frame: BoardRect::new(400.0, 120.0, 420.0, 280.0),
+            z_index: -1,
+            rotation_degrees: 0.0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            is_locked: false,
+            editorial_order: 2,
+            updated_at: now,
+        },
+        BoardNode {
+            id: free_b,
+            kind: BoardNodeKind::Note {
+                title: Some("B".into()),
+                text: "InGroup".into(),
+                style: NoteStyle::Warm,
+                font_size: 14.0,
+            },
+            frame: BoardRect::new(430.0, 180.0, 180.0, 120.0),
+            z_index: 3,
+            rotation_degrees: 0.0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            is_locked: false,
+            editorial_order: 3,
+            updated_at: now,
+        },
+    ];
+    let tidied =
+        EditorialLayoutSolver::tidy_nodes_in_freeform(&tidy_doc, &HashSet::new(), &HashMap::new());
+    let locked_after = tidied.nodes.iter().find(|n| n.id == locked_id).unwrap();
+    let free_a_after = tidied.nodes.iter().find(|n| n.id == free_a).unwrap();
+    assert_eq!(
+        locked_after.frame,
+        BoardRect::new(100.0, 100.0, 220.0, 160.0)
+    );
+    assert!(!BoardGeometry::intersects(
+        free_a_after.frame,
+        locked_after.frame,
+        0.0
+    ));
+
+    // Viewport-only changes produce an empty BoardChanges sync delta
+    let mut moved_cam = tidy_doc.clone();
+    moved_cam.viewport_center = BoardPoint::new(999.0, -450.0);
+    moved_cam.viewport_zoom = 2.75;
+    let delta = BoardChanges::diff(&moved_cam, Some(&tidy_doc)).expect("board diff");
+    assert!(
+        delta.is_empty(),
+        "viewport-only move must not emit cloud sync op"
+    );
 }

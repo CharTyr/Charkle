@@ -127,10 +127,12 @@ import {
   type MaterialPackageImportResult,
   type MediaKind,
   type MintExternalAgentTokenDto,
+  type BoardFragmentClipboardResult,
   type MoodboardAgentStep,
   type MoodboardCurationRequest,
   type MoodboardDocument,
   type MoodboardExportOptions,
+  type MoodboardExportReport,
   type MoodboardProposal,
   type MoodboardSummary,
   type OcrDiagnostics,
@@ -318,6 +320,7 @@ export interface CharkleTransport {
   exportMoodboardToPureRef(
     document: MoodboardDocument,
     destinationPath: string,
+    selectedNodeIds?: string[] | null,
   ): Promise<PureRefExportReport>;
   extractLinkMediaAttachment(
     assetId: string,
@@ -530,6 +533,11 @@ export interface CharkleTransport {
   // M4 Moodboard Studio, Curator Harness & Exporters
   curateMoodboard(request: MoodboardCurationRequest): Promise<MoodboardProposal>;
   solveEditorialLayout(document: MoodboardDocument, containerWidth: number): Promise<EditorialLayoutResult>;
+  exportBoardFile(
+    document: MoodboardDocument,
+    options: MoodboardExportOptions,
+    destinationPath: string,
+  ): Promise<MoodboardExportReport>;
   exportBoardImageFile(
     document: MoodboardDocument,
     options: MoodboardExportOptions,
@@ -539,6 +547,11 @@ export interface CharkleTransport {
     document: MoodboardDocument,
     options: MoodboardExportOptions,
   ): Promise<number>;
+  writeBoardFragmentClipboard(
+    fragmentJson: string,
+    assetIds: string[],
+  ): Promise<BoardFragmentClipboardResult>;
+  readBoardFragmentClipboard(): Promise<string | null>;
   exportBoardFigmaBridge(
     document: MoodboardDocument,
     options: MoodboardExportOptions,
@@ -791,10 +804,12 @@ export class TauriTransport implements CharkleTransport {
   exportMoodboardToPureRef(
     document: MoodboardDocument,
     destinationPath: string,
+    selectedNodeIds?: string[] | null,
   ): Promise<PureRefExportReport> {
     return invoke('export_moodboard_to_pureref', {
       document,
       destinationPath,
+      selectedNodeIds: selectedNodeIds ?? null,
     });
   }
 
@@ -1479,11 +1494,30 @@ export class TauriTransport implements CharkleTransport {
     return invoke('export_board_image_file', { document, options, destinationPath });
   }
 
+  exportBoardFile(
+    document: MoodboardDocument,
+    options: MoodboardExportOptions,
+    destinationPath: string,
+  ): Promise<MoodboardExportReport> {
+    return invoke('export_board_file', { document, options, destinationPath });
+  }
+
   copyBoardImageToClipboard(
     document: MoodboardDocument,
     options: MoodboardExportOptions,
   ): Promise<number> {
     return invoke('copy_board_image_to_clipboard', { document, options });
+  }
+
+  writeBoardFragmentClipboard(
+    fragmentJson: string,
+    assetIds: string[],
+  ): Promise<BoardFragmentClipboardResult> {
+    return invoke('write_board_fragment_clipboard', { fragmentJson, assetIds });
+  }
+
+  readBoardFragmentClipboard(): Promise<string | null> {
+    return invoke('read_board_fragment_clipboard');
   }
 
   exportBoardFigmaBridge(
@@ -2151,7 +2185,9 @@ export class InMemoryMockTransport implements CharkleTransport {
   public lastShelfHitRect: ClientRect | null = null;
   public lastCommittedCrop: { token: string; x: number; y: number; width: number; height: number } | null = null;
   public lastExportedPath: string | null = null;
+  public lastExportedOptions: MoodboardExportOptions | null = null;
   public lastClipboardExportCount = 0;
+  public mockBoardFragmentJson: string | null = null;
   private syncCfg: DriveSyncConfig = {
     mode: 'localOnly',
     rootFolderName: 'Charkle',
@@ -4344,16 +4380,60 @@ export class InMemoryMockTransport implements CharkleTransport {
 
   async exportBoardImageFile(
     _document: MoodboardDocument,
-    _options: MoodboardExportOptions,
+    options: MoodboardExportOptions,
     destinationPath: string,
   ): Promise<number> {
     this.lastExportedPath = destinationPath;
+    this.lastExportedOptions = { ...options };
     return 128_000;
+  }
+
+  async exportBoardFile(
+    _document: MoodboardDocument,
+    options: MoodboardExportOptions,
+    destinationPath: string,
+  ): Promise<MoodboardExportReport> {
+    this.lastExportedPath = destinationPath;
+    this.lastExportedOptions = { ...options };
+    const format = options.format ?? 'png';
+    const requestedScale = Math.max(1, Math.min(3, options.scale || 2));
+    const transparentBackground =
+      options.background === 'transparent' && (format === 'png' || format === 'pdf');
+    return {
+      byteLength: format === 'pdf' ? 96_000 : 128_000,
+      width: format === 'pdf' ? 1200 : Math.round(1200 * requestedScale),
+      height: format === 'pdf' ? 900 : Math.round(900 * requestedScale),
+      requestedScale,
+      effectiveScale: format === 'pdf' ? 1 : requestedScale,
+      wasDownscaled: false,
+      format,
+      transparentBackground,
+    };
   }
 
   async copyBoardImageToClipboard(): Promise<number> {
     this.lastClipboardExportCount += 1;
     return 128_000;
+  }
+
+  async writeBoardFragmentClipboard(
+    fragmentJson: string,
+    assetIds: string[],
+  ): Promise<BoardFragmentClipboardResult> {
+    this.mockBoardFragmentJson = fragmentJson;
+    const copiedFiles = assetIds.filter((id) => {
+      const asset = this.assets.find((a) => a.id === id);
+      return asset ? asset.isLocalOriginalCached : false;
+    }).length;
+    return {
+      copiedFiles,
+      totalAssets: assetIds.length,
+      fragmentWritten: true,
+    };
+  }
+
+  async readBoardFragmentClipboard(): Promise<string | null> {
+    return this.mockBoardFragmentJson;
   }
 
   async exportBoardFigmaBridge(
@@ -4819,7 +4899,7 @@ export class InMemoryMockTransport implements CharkleTransport {
 
   async getSystemDiagnostics(): Promise<SystemDiagnosticsDto> {
     return {
-      appVersion: '1.6.0',
+      appVersion: '1.6.1',
       schemaVersion: 2,
       dataDir: '%LOCALAPPDATA%\\Charkle',
       databasePath: '%LOCALAPPDATA%\\Charkle\\Library.sqlite3',
@@ -5183,15 +5263,23 @@ export class InMemoryMockTransport implements CharkleTransport {
               created.map((a) => a.contentHash),
             )
           : null;
-      return { count: created.length, moveReport, linkSummary: formatLinkedImportSummary(created) };
+      const linkedCount = created.filter((a) => a.linkedOriginalPath != null).length;
+      const copiedCount = created.length - linkedCount;
+      return {
+        count: created.length,
+        linkedCount,
+        copiedCount,
+        moveReport,
+        linkSummary: formatLinkedImportSummary(created),
+      };
     }
     const count = await this.collectClipboardNow(targetFolderId ?? null);
-    return { count, moveReport: null };
+    return { count, linkedCount: 0, copiedCount: count, moveReport: null };
   }
 
   // Native GitHub Releases Updater mock state
   private mockUpdatePrefs: UpdatePreferencesDto = {
-    currentVersion: '1.6.0',
+    currentVersion: '1.6.1',
     autoCheckUpdates: true,
     lastUpdateCheckAtMs: null,
     skippedVersion: null,
@@ -5558,11 +5646,17 @@ export class InMemoryMockTransport implements CharkleTransport {
   async exportMoodboardToPureRef(
     document: MoodboardDocument,
     destinationPath: string,
+    selectedNodeIds?: string[] | null,
   ): Promise<PureRefExportReport> {
     this.lastExportedPath = destinationPath;
     this.mockExportedPureRefPaths.push(destinationPath);
-    const imageCount = document.nodes.filter((n) => 'assetRef' in n.kind).length;
-    const noteCount = document.nodes.filter((n) => 'note' in n.kind).length;
+    const filterSet =
+      selectedNodeIds && selectedNodeIds.length > 0 ? new Set(selectedNodeIds) : null;
+    const nodes = filterSet
+      ? document.nodes.filter((n) => filterSet.has(n.id))
+      : document.nodes;
+    const imageCount = nodes.filter((n) => 'assetRef' in n.kind).length;
+    const noteCount = nodes.filter((n) => 'note' in n.kind).length;
     return {
       filePath: destinationPath,
       imageCount,

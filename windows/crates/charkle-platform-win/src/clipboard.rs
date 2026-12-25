@@ -148,8 +148,18 @@ pub fn classify_clipboard_text(raw: &str) -> Option<ClipboardSnapshot> {
     // (accepts case-insensitive http(s), standalone `www.`, balanced parens, and <= 320 chars / <= 5 lines
     // share text while rejecting long prose, bare filenames, and local `localhost` dev URLs).
     if let Some(url) = WebURLParser::extract_web_url(trimmed, true) {
-        let host = url.host_str().unwrap_or("");
-        if host.contains('.') && !host.eq_ignore_ascii_case("localhost") {
+        let raw_host = url.host_str().unwrap_or("");
+        let host = raw_host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.contains('.')
+            && !host.starts_with('.')
+            && host != "localhost"
+            && host != "metadata.google.internal"
+            && !host.ends_with(".localhost")
+            && !host.ends_with(".local")
+            && !host.ends_with(".localdomain")
+            && !host.ends_with(".internal")
+            && !host.ends_with(".home.arpa")
+        {
             return Some(ClipboardSnapshot::Url {
                 url: url.to_string(),
             });
@@ -1117,6 +1127,168 @@ pub fn read_clipboard_file_paths() -> Vec<PathBuf> {
     match read_current_clipboard() {
         Ok(Some(ClipboardSnapshot::FilePaths { paths })) => paths,
         _ => Vec::new(),
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+static MOCK_BOARD_FRAGMENT_JSON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Atomically writes a Moodboard v2 `"com.charkle.board-fragment"` UTF-8 JSON payload onto the
+/// Windows system clipboard — optionally paired with `CF_HDROP` (+ single-image `CF_DIB` & `"PNG"`)
+/// in a single `OpenClipboard..CloseClipboard` transaction so external apps paste exact file counts
+/// while Charkle Moodboard restores full node fidelity (notes, groups, palettes, connectors, transforms).
+pub fn write_board_fragment_to_clipboard(
+    fragment_json: &str,
+    paths: &[PathBuf],
+    single_image: Option<&SingleClipboardImage>,
+) -> Result<usize, String> {
+    if fragment_json.is_empty() || fragment_json.len() > 16 * 1024 * 1024 {
+        return Err("Invalid board fragment clipboard payload size".to_string());
+    }
+    let existing: Vec<PathBuf> = paths.iter().filter(|p| p.is_file()).cloned().collect();
+
+    #[cfg(target_os = "windows")]
+    {
+        use crate::drag_out::build_hdrop_bytes;
+        use windows::core::w;
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, RegisterClipboardFormatW, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
+
+        unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
+                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+            let ptr = GlobalLock(hmem);
+            if ptr.is_null() {
+                let _ = GlobalFree(Some(hmem));
+                return Err("GlobalLock failed".to_string());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(hmem);
+            if let Err(err) = SetClipboardData(format, Some(HANDLE(hmem.0))) {
+                let _ = GlobalFree(Some(hmem));
+                return Err(format!("SetClipboardData({format}) failed: {err}"));
+            }
+            Ok(())
+        }
+
+        let normalized: Vec<PathBuf> = existing
+            .iter()
+            .map(|p| {
+                let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+                let s = abs.to_string_lossy();
+                if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+                    PathBuf::from(format!(r"\\{stripped}"))
+                } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+                    PathBuf::from(stripped)
+                } else {
+                    abs
+                }
+            })
+            .collect();
+        let hdrop_bytes = (!normalized.is_empty()).then(|| build_hdrop_bytes(&normalized));
+
+        // SAFETY: Standard Win32 atomic clipboard write transaction guarded by CloseClipboard.
+        unsafe {
+            open_clipboard_with_retry()?;
+            let result = (|| -> Result<usize, String> {
+                EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+                let frag_fmt = RegisterClipboardFormatW(w!("com.charkle.board-fragment"));
+                if frag_fmt == 0 {
+                    return Err(
+                        "RegisterClipboardFormatW(com.charkle.board-fragment) failed".to_string(),
+                    );
+                }
+                set_global_bytes(frag_fmt, fragment_json.as_bytes())?;
+                if let Some(ref hdrop) = hdrop_bytes {
+                    set_global_bytes(CF_HDROP.0 as u32, hdrop)?;
+                    if normalized.len() == 1 {
+                        if let Some(img) = single_image {
+                            let _ = set_global_bytes(CF_DIB.0 as u32, &img.dib_bytes);
+                            if let Some(ref png) = img.png_bytes {
+                                let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+                                if png_fmt != 0 {
+                                    let _ = set_global_bytes(png_fmt, png);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(normalized.len())
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = single_image;
+        if let Ok(mut slot) = MOCK_BOARD_FRAGMENT_JSON.lock() {
+            *slot = Some(fragment_json.to_string());
+        }
+        let _ = bump_mock_clipboard_sequence();
+        Ok(existing.len())
+    }
+}
+
+/// Reads the Moodboard v2 `"com.charkle.board-fragment"` UTF-8 JSON payload from the OS clipboard
+/// if present.
+pub fn read_board_fragment_from_clipboard() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::core::w;
+        use windows::Win32::Foundation::HGLOBAL;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, RegisterClipboardFormatW,
+        };
+        use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+        // SAFETY: Standard Win32 clipboard read with explicit GlobalUnlock + CloseClipboard.
+        unsafe {
+            let frag_fmt = RegisterClipboardFormatW(w!("com.charkle.board-fragment"));
+            if frag_fmt == 0 || IsClipboardFormatAvailable(frag_fmt).is_err() {
+                return None;
+            }
+            if open_clipboard_with_retry().is_err() {
+                return None;
+            }
+            let out = (|| -> Option<String> {
+                let handle = GetClipboardData(frag_fmt).ok()?;
+                let hglobal = HGLOBAL(handle.0);
+                let size = GlobalSize(hglobal);
+                if size == 0 || size > 16 * 1024 * 1024 {
+                    return None;
+                }
+                let ptr = GlobalLock(hglobal);
+                if ptr.is_null() {
+                    return None;
+                }
+                let bytes = std::slice::from_raw_parts(ptr as *const u8, size);
+                let trimmed = match bytes.iter().position(|&b| b == 0) {
+                    Some(nul) => &bytes[..nul],
+                    None => bytes,
+                };
+                let text = std::str::from_utf8(trimmed).ok()?.to_string();
+                let _ = GlobalUnlock(hglobal);
+                Some(text)
+            })();
+            let _ = CloseClipboard();
+            out
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        MOCK_BOARD_FRAGMENT_JSON
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
     }
 }
 

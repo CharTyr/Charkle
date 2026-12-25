@@ -2,14 +2,17 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Add16Regular,
   ArrowCircleDown16Regular,
+  Copy16Regular,
   Cube16Regular,
   Delete16Regular,
+  Dismiss16Regular,
   DocumentText16Regular,
   Edit16Regular,
   Filmstrip16Regular,
   Globe16Regular,
   Image16Regular,
   MusicNote216Regular,
+  Search16Regular,
   Star16Filled,
   Star16Regular,
 } from '@fluentui/react-icons';
@@ -22,6 +25,7 @@ import {
   isLightHex,
   ModalShell,
   Popconfirm,
+  SegmentedControl,
   Tooltip,
   useDelayedFlag,
 } from '../../design-system';
@@ -134,6 +138,7 @@ export const MoodboardsHome: React.FC = () => {
   const fetchBoards = useMoodboardStore((s) => s.fetchBoards);
   const openBoard = useMoodboardStore((s) => s.openBoard);
   const createBoard = useMoodboardStore((s) => s.createBoard);
+  const duplicateBoard = useMoodboardStore((s) => s.duplicateBoard);
   const renameBoard = useMoodboardStore((s) => s.renameBoard);
   const deleteBoard = useMoodboardStore((s) => s.deleteBoard);
   const setBoardPinnedOffline = useMoodboardStore((s) => s.setBoardPinnedOffline);
@@ -149,6 +154,8 @@ export const MoodboardsHome: React.FC = () => {
   const [renameSubtitleDraft, setRenameSubtitleDraft] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortMode, setSortMode] = useState<'updated' | 'title' | 'count'>('updated');
   const deleteAnchorRef = useRef<HTMLButtonElement | null>(null);
 
   const assetsById = useMemo(
@@ -174,6 +181,32 @@ export const MoodboardsHome: React.FC = () => {
     (!activeBoard || activeBoard.id !== destination.id) &&
     openBoardFailedId !== destination.id;
   const showBoardSkeleton = useDelayedFlag(isBoardLoading, 300, 300);
+
+  const safeBoards = useMemo(() => (Array.isArray(boards) ? boards : []), [boards]);
+
+  const displayedBoards = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = q
+      ? safeBoards.filter(
+          (b) =>
+            b.title.toLowerCase().includes(q) ||
+            (b.subtitle ?? '').toLowerCase().includes(q),
+        )
+      : safeBoards;
+    const sorted = [...filtered];
+    if (sortMode === 'title') {
+      sorted.sort((a, b) => a.title.localeCompare(b.title, 'zh-CN'));
+    } else if (sortMode === 'count') {
+      sorted.sort((a, b) => b.itemCount - a.itemCount || String(b.updatedAt).localeCompare(String(a.updatedAt)));
+    } else {
+      sorted.sort((a, b) => {
+        const at = typeof a.updatedAt === 'number' ? a.updatedAt : Date.parse(String(a.updatedAt)) || 0;
+        const bt = typeof b.updatedAt === 'number' ? b.updatedAt : Date.parse(String(b.updatedAt)) || 0;
+        return bt - at;
+      });
+    }
+    return sorted;
+  }, [safeBoards, searchQuery, sortMode]);
 
   if (destination.type === 'moodboard') {
     if (activeBoard && activeBoard.id === destination.id) {
@@ -208,8 +241,6 @@ export const MoodboardsHome: React.FC = () => {
       </div>
     );
   }
-
-  const safeBoards = Array.isArray(boards) ? boards : [];
 
   const closeCreateModal = () => {
     setCreateOpen(false);
@@ -268,7 +299,7 @@ export const MoodboardsHome: React.FC = () => {
                 情绪板创作台
               </h1>
               <p className="text-[12.5px] text-[var(--text-secondary)] mt-0.5">
-                单源引用素材库 · 无限自由画布与智能灵感策展
+                单源引用素材库，无限自由画布与智能灵感策展
               </p>
             </div>
 
@@ -332,6 +363,43 @@ export const MoodboardsHome: React.FC = () => {
             </div>
           </div>
 
+          {safeBoards.length > 0 && (
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="relative flex items-center w-full max-w-[280px]">
+                <Search16Regular className="w-3.5 h-3.5 absolute left-2.5 text-[var(--text-tertiary)] pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="搜索情绪板名称或备注…"
+                  aria-label="搜索情绪板"
+                  className="win-input-elevation w-full h-7.5 pl-8 pr-7 rounded-[var(--win-radius-control)] bg-[var(--bg-inspector-field)] text-[12px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] outline-none"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    aria-label="清空情绪板搜索"
+                    onClick={() => setSearchQuery('')}
+                    className="absolute right-1.5 h-4.5 w-4.5 rounded-full hover:bg-[var(--win-subtle-hover)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] inline-flex items-center justify-center cursor-pointer"
+                  >
+                    <Dismiss16Regular className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+              <SegmentedControl<'updated' | 'title' | 'count'>
+                value={sortMode}
+                onChange={setSortMode}
+                ariaLabel="情绪板排序方式"
+                size="xs"
+                options={[
+                  { value: 'updated', label: '最近更新' },
+                  { value: 'title', label: '名称' },
+                  { value: 'count', label: '节点数' },
+                ]}
+              />
+            </div>
+          )}
+
           {safeBoards.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-3.5 text-center py-16">
               <EmptyStateVignette kind="emptyMoodboards" />
@@ -372,7 +440,7 @@ export const MoodboardsHome: React.FC = () => {
                 </p>
               </button>
 
-              {safeBoards.map((board) => {
+              {displayedBoards.map((board) => {
                 const isActiveTarget = activeMoodboardId === board.id;
                 const isEditorial = board.mode ? isAutoEditorialMode(board.mode) : false;
                 const previewIds = Array.isArray(board.previewAssetIDs)
@@ -467,6 +535,19 @@ export const MoodboardsHome: React.FC = () => {
                       </div>
 
                       <div className="flex items-center gap-0.5 shrink-0">
+                        <Tooltip content="创建情绪板副本" side="top">
+                          <button
+                            type="button"
+                            aria-label={`复制情绪板 ${board.title}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void duplicateBoard(board.id);
+                            }}
+                            className="charkle-pressable h-6 w-6 inline-flex items-center justify-center rounded-[var(--win-radius-control)] text-[var(--text-tertiary)] hover:bg-[var(--win-subtle-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <Copy16Regular className="w-3.5 h-3.5" />
+                          </button>
+                        </Tooltip>
                         <Tooltip content="重命名情绪板" side="top">
                           <button
                             type="button"
@@ -544,10 +625,11 @@ export const MoodboardsHome: React.FC = () => {
                     </div>
 
                     <div className="flex items-center justify-between text-[11px] text-[var(--text-tertiary)]">
-                      <div className="flex items-center gap-1.5 text-[11.5px] text-[var(--text-secondary)]">
+                      <div className="flex items-center gap-2 text-[11.5px] text-[var(--text-secondary)]">
                         <span className="charkle-tabular">{board.itemCount} 个节点</span>
-                        <span className="text-[var(--text-tertiary)]">·</span>
-                        <span>{isEditorial ? '自动编排' : '自由画布'}</span>
+                        <span className="text-[var(--text-tertiary)]">
+                          {isEditorial ? '自动编排' : '自由画布'}
+                        </span>
                       </div>
                       <span>{formatWireDate(board.updatedAt)}</span>
                     </div>

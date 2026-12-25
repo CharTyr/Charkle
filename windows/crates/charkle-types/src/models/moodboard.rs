@@ -511,9 +511,12 @@ pub struct MoodboardDocument {
     pub candidate_asset_ids: Vec<Uuid>,
     #[serde(default)]
     pub pinned_offline: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_finite_board_point")]
     pub viewport_center: BoardPoint,
-    #[serde(default = "default_zoom")]
+    #[serde(
+        default = "default_zoom",
+        deserialize_with = "deserialize_clamped_zoom"
+    )]
     pub viewport_zoom: f64,
     #[serde(with = "cocoa_date")]
     pub created_at: DateTime<Utc>,
@@ -523,8 +526,46 @@ pub struct MoodboardDocument {
     pub updated_hlc: i64,
 }
 
+pub const MOODBOARD_MIN_ZOOM: f64 = 0.05;
+pub const MOODBOARD_MAX_ZOOM: f64 = 8.0;
+
+pub fn clamp_moodboard_zoom(raw: f64) -> f64 {
+    if raw.is_finite() && raw > 0.0 {
+        raw.clamp(MOODBOARD_MIN_ZOOM, MOODBOARD_MAX_ZOOM)
+    } else {
+        1.0
+    }
+}
+
 fn default_zoom() -> f64 {
     1.0
+}
+
+fn deserialize_clamped_zoom<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<f64>::deserialize(deserializer)?.unwrap_or(1.0);
+    Ok(clamp_moodboard_zoom(raw))
+}
+
+fn deserialize_finite_board_point<'de, D>(deserializer: D) -> Result<BoardPoint, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<BoardPoint>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(BoardPoint {
+        x: if raw.x.is_finite() {
+            raw.x.clamp(-1_000_000.0, 1_000_000.0)
+        } else {
+            0.0
+        },
+        y: if raw.y.is_finite() {
+            raw.y.clamp(-1_000_000.0, 1_000_000.0)
+        } else {
+            0.0
+        },
+    })
 }
 
 impl MoodboardDocument {

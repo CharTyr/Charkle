@@ -444,11 +444,12 @@ impl PinterestImportService {
             .chars()
             .filter(|c| !matches!(c, '\\' | '*' | '?' | '"' | '<' | '>' | '|'))
             .collect();
-        let trimmed = cleaned.trim();
+        let bounded: String = cleaned.trim().chars().take(64).collect();
+        let trimmed = bounded.trim();
         if trimmed.is_empty() {
             "未命名画板".to_string()
         } else {
-            trimmed.chars().take(64).collect()
+            trimmed.to_string()
         }
     }
 

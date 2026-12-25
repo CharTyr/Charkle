@@ -1214,12 +1214,14 @@ describe('Full macOS Parity Regressions (Inspector, Onboarding, Gallery Glass, M
     expect(movedNote.frame.x).toBeGreaterThan(preNoteFrame.x);
     expect(movedNote.frame.y).toBeGreaterThan(preNoteFrame.y);
 
-    // Double-click enters inline editing, Escape exits while keeping note selected
+    // Double-click enters screen-space NoteEditOverlay, Escape exits while keeping note selected
     fireEvent.doubleClick(noteEl);
-    const noteTextarea = noteEl.querySelector('textarea') as HTMLTextAreaElement;
+    const noteTextarea = screen.getByTestId('note-edit-body-input') as HTMLTextAreaElement;
     expect(noteTextarea).not.toBeNull();
     fireEvent.keyDown(noteTextarea, { key: 'Escape' });
-    expect(noteEl.querySelector('textarea')).toBeNull();
+    await waitFor(() => {
+      expect(screen.queryByTestId('note-edit-overlay')).toBeNull();
+    });
     expect(useMoodboardStore.getState().selectedNodeIds).toContain(noteNode.id);
 
     fireEvent.keyDown(window, { key: 'Delete' });

@@ -89,7 +89,7 @@ export interface AppUpdateStoreState {
 
 const INITIAL_STATE = {
   state: { status: 'idle' } as AppUpdateState,
-  currentVersion: '1.6.0',
+  currentVersion: '1.6.1',
   autoCheckUpdates: true,
   lastUpdateCheckAtMs: null as number | null,
   skippedVersion: null as string | null,
@@ -100,7 +100,7 @@ const INITIAL_STATE = {
 
 function applyPreferences(prefs: UpdatePreferencesDto) {
   return {
-    currentVersion: prefs.currentVersion || '1.6.0',
+    currentVersion: prefs.currentVersion || '1.6.1',
     autoCheckUpdates: prefs.autoCheckUpdates,
     lastUpdateCheckAtMs: prefs.lastUpdateCheckAtMs ?? null,
     skippedVersion: prefs.skippedVersion ?? null,

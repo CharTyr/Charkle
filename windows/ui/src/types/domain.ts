@@ -1398,7 +1398,8 @@ export interface MoodboardProposal {
   cachedVisualInsightsCount: number;
 }
 
-export type BoardImageFormat = 'png' | 'jpeg';
+export type BoardImageFormat = 'png' | 'jpeg' | 'pdf';
+export type BoardExportBackground = 'matchAppearance' | 'light' | 'dark' | 'transparent';
 
 export interface MoodboardExportOptions {
   scale: number;
@@ -1406,7 +1407,28 @@ export interface MoodboardExportOptions {
   includeAnnotations: boolean;
   includePaletteStrip: boolean;
   darkAppearance: boolean;
+  background?: BoardExportBackground;
+  padding?: number;
   containerWidth: number;
+  exportSelectionOnly?: boolean;
+  selectedNodeIds?: string[];
+}
+
+export interface MoodboardExportReport {
+  byteLength: number;
+  width: number;
+  height: number;
+  requestedScale: number;
+  effectiveScale: number;
+  wasDownscaled: boolean;
+  format: BoardImageFormat;
+  transparentBackground: boolean;
+}
+
+export interface BoardFragmentClipboardResult {
+  copiedFiles: number;
+  totalAssets: number;
+  fragmentWritten: boolean;
 }
 
 export interface FigmaBridgeExportReport {
@@ -3480,6 +3502,8 @@ export interface CollectClipboardResult {
   count: number;
   moveReport?: LocalImportMoveReport | null;
   linkSummary?: string | null;
+  linkedCount?: number;
+  copiedCount?: number;
 }
 
 /**
@@ -3569,27 +3593,57 @@ export function resolveLocalImportMode(
   }
 }
 
-export function formatLinkedImportSummary(assets: AssetRecord[]): string | null {
+export function formatLinkedImportSummary(
+  assets: AssetRecord[],
+  importedSummary?: string | null,
+): string | null {
   const count = assets.filter((asset) => asset.linkedOriginalPath).length;
-  if (count === 0) return null;
-  return count === assets.length
-    ? '已连接导入 ' + count + ' 项素材，原文件保留在原目录'
-    : '已连接导入 ' + count + ' 项素材，其余 ' + (assets.length - count) + ' 项已复制入库';
+  const copiedCount = Math.max(0, assets.length - count);
+  const prefix = importedSummary?.trim() ?? '';
+  if (count === 0) {
+    return prefix.length > 0 ? prefix : null;
+  }
+  if (prefix.length > 0) {
+    return copiedCount === 0
+      ? `${prefix}，已连接原文件`
+      : `${prefix}（${count} 项已连接，${copiedCount} 项已复制）`;
+  }
+  return copiedCount === 0
+    ? `已连接导入 ${count} 项素材，原文件保留在原目录`
+    : `已连接导入 ${count} 项素材，其余 ${copiedCount} 项已复制入库`;
 }
 
-/** Canonical move-result summary copy (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.6). */
-export function formatLocalImportMoveSummary(report: LocalImportMoveReport): string | null {
-  const parts: string[] = [];
+/** Canonical move-result summary copy (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.6 & macOS `305de02`). */
+export function formatLocalImportMoveSummary(
+  report: LocalImportMoveReport,
+  importedSummary?: string | null,
+): string | null {
+  const prefix = importedSummary?.trim() ?? '';
+  const hasPrefix = prefix.length > 0;
+  const hasUnmoved = report.unverified > 0 || report.failed > 0;
+
+  if (!hasUnmoved) {
+    if (report.moved > 0) {
+      return hasPrefix
+        ? `${prefix}，原文件已移至系统回收站`
+        : `已导入素材，${report.moved} 项原文件已移至系统回收站`;
+    }
+    return hasPrefix ? prefix : null;
+  }
+
+  const details: string[] = [];
   if (report.moved > 0) {
-    parts.push(`已把 ${report.moved} 项原文件移到废纸篓`);
+    details.push(`${report.moved} 项原文件已移至系统回收站`);
   }
   if (report.unverified > 0) {
-    parts.push(`${report.unverified} 项与导入内容不一致，已保留原文件`);
+    details.push(`${report.unverified} 项与导入内容不一致，已保留原文件`);
   }
   if (report.failed > 0) {
-    parts.push(`${report.failed} 项无法移到废纸篓，已保留原文件`);
+    details.push(`${report.failed} 项无法移至系统回收站，已保留原文件`);
   }
-  return parts.length > 0 ? parts.join('；') : null;
+  if (details.length === 0) return hasPrefix ? prefix : null;
+  const detailText = details.join('；');
+  return hasPrefix ? `${prefix}；${detailText}` : `已导入素材；${detailText}`;
 }
 
 // ---------------------------------------------------------------------------

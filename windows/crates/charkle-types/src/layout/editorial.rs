@@ -398,69 +398,366 @@ impl EditorialLayoutSolver {
         copy
     }
 
-    /// Re-tidies either selected nodes (when >= 2 selected) or the entire board while staying Freeform.
+    /// Tidy v2: reorganizes unlocked selected nodes (when >= 2 selected) or all unlocked nodes
+    /// while staying in Freeform mode, preserving groups as atomic containers, sorting spatially
+    /// into row bands with strict weak ordering, avoiding locked obstacles, and anchoring at the
+    /// original bounding-box origin with zero drift.
     pub fn tidy_nodes_in_freeform(
         document: &MoodboardDocument,
         selected_node_ids: &HashSet<Uuid>,
-        assets_by_id: &HashMap<Uuid, AssetRecord>,
+        _assets_by_id: &HashMap<Uuid, AssetRecord>,
     ) -> MoodboardDocument {
+        use crate::layout::board_geometry::BoardGeometry;
+
         let mut copy = document.clone();
         let target_nodes: Vec<BoardNode> = if selected_node_ids.len() >= 2 {
             copy.nodes
                 .iter()
-                .filter(|n| selected_node_ids.contains(&n.id))
+                .filter(|n| selected_node_ids.contains(&n.id) && !n.is_locked)
                 .cloned()
                 .collect()
         } else {
-            copy.nodes.clone()
+            copy.nodes
+                .iter()
+                .filter(|n| !n.is_locked)
+                .cloned()
+                .collect()
         };
         if target_nodes.is_empty() {
             return copy;
         }
 
-        let min_x = target_nodes
+        let target_id_set: HashSet<Uuid> = target_nodes.iter().map(|n| n.id).collect();
+        let mut owned_children: HashSet<Uuid> = HashSet::new();
+        let mut group_children_map: HashMap<Uuid, Vec<BoardNode>> = HashMap::new();
+
+        for node in &target_nodes {
+            if matches!(node.kind, BoardNodeKind::GroupFrame { .. }) {
+                let members: Vec<BoardNode> =
+                    BoardGeometry::group_members(node, &target_nodes, false)
+                        .into_iter()
+                        .filter(|m| owned_children.insert(m.id))
+                        .cloned()
+                        .collect();
+                group_children_map.insert(node.id, members);
+            }
+        }
+
+        let top_level_nodes: Vec<BoardNode> = target_nodes
+            .iter()
+            .filter(|n| !owned_children.contains(&n.id))
+            .cloned()
+            .collect();
+        if top_level_nodes.is_empty() {
+            return copy;
+        }
+
+        let min_x = top_level_nodes
             .iter()
             .map(|n| n.frame.min_x())
+            .filter(|v| v.is_finite())
             .fold(f64::INFINITY, f64::min);
-        let min_y = target_nodes
+        let min_y = top_level_nodes
             .iter()
             .map(|n| n.frame.min_y())
+            .filter(|v| v.is_finite())
             .fold(f64::INFINITY, f64::min);
-        let max_x = target_nodes
+        let max_x = top_level_nodes
             .iter()
             .map(|n| n.frame.max_x())
+            .filter(|v| v.is_finite())
             .fold(f64::NEG_INFINITY, f64::max);
-        let origin_x = if min_x.is_finite() { min_x } else { 40.0 };
-        let origin_y = if min_y.is_finite() { min_y } else { 40.0 };
-        let span = if max_x.is_finite() {
-            max_x - origin_x + 56.0
+
+        let mut anchor_origin_x = if min_x.is_finite() { min_x } else { 40.0 };
+        let anchor_origin_y = if min_y.is_finite() { min_y } else { 40.0 };
+        let target_span_w = if max_x.is_finite() {
+            (max_x - anchor_origin_x).clamp(560.0, 1440.0)
         } else {
-            1080.0
+            960.0
         };
-        let width = span.clamp(760.0, 1440.0);
 
-        let solved = Self::solve(
-            &target_nodes,
-            AutoLayoutConfig {
-                columns: 4,
-                spacing: 16.0,
-                style: EditorialStyle::Balanced,
-                show_palette_strip: true,
-            },
-            width,
-            assets_by_id,
-            0.0,
-        );
+        fn sort_spatially(items: &[BoardNode]) -> Vec<BoardNode> {
+            if items.len() <= 1 {
+                return items.to_vec();
+            }
+            let mut sum_h = 0.0_f64;
+            let mut count_h = 0usize;
+            for n in items {
+                if n.frame.height.is_finite() && n.frame.height > 0.0 {
+                    sum_h += n.frame.height;
+                    count_h += 1;
+                }
+            }
+            let avg_h = if count_h > 0 {
+                sum_h / (count_h as f64)
+            } else {
+                180.0
+            };
+            let y_band = (avg_h * 0.5).max(48.0);
 
-        for node in &mut copy.nodes {
-            if let Some(rect) = solved.frame_for(node.id) {
-                node.frame = BoardRect::new(
-                    origin_x + rect.x,
-                    origin_y + rect.y,
-                    rect.width,
-                    rect.height,
+            let mut by_y = items.to_vec();
+            by_y.sort_by(|a, b| {
+                let ay = if a.frame.y.is_finite() {
+                    a.frame.y
+                } else {
+                    f64::INFINITY
+                };
+                let by = if b.frame.y.is_finite() {
+                    b.frame.y
+                } else {
+                    f64::INFINITY
+                };
+                let ax = if a.frame.x.is_finite() {
+                    a.frame.x
+                } else {
+                    f64::INFINITY
+                };
+                let bx = if b.frame.x.is_finite() {
+                    b.frame.x
+                } else {
+                    f64::INFINITY
+                };
+                ay.total_cmp(&by)
+                    .then_with(|| ax.total_cmp(&bx))
+                    .then_with(|| format_swift_uuid(&a.id).cmp(&format_swift_uuid(&b.id)))
+            });
+
+            let mut bands: Vec<Vec<BoardNode>> = Vec::new();
+            for item in by_y {
+                let item_y = if item.frame.y.is_finite() {
+                    item.frame.y
+                } else {
+                    0.0
+                };
+                if let Some(last_band) = bands.last_mut() {
+                    let band_y = if last_band[0].frame.y.is_finite() {
+                        last_band[0].frame.y
+                    } else {
+                        0.0
+                    };
+                    if (item_y - band_y).abs() <= y_band {
+                        last_band.push(item);
+                        continue;
+                    }
+                }
+                bands.push(vec![item]);
+            }
+
+            let mut out = Vec::with_capacity(items.len());
+            for mut band in bands {
+                band.sort_by(|a, b| {
+                    let ax = if a.frame.x.is_finite() {
+                        a.frame.x
+                    } else {
+                        f64::INFINITY
+                    };
+                    let bx = if b.frame.x.is_finite() {
+                        b.frame.x
+                    } else {
+                        f64::INFINITY
+                    };
+                    let ay = if a.frame.y.is_finite() {
+                        a.frame.y
+                    } else {
+                        f64::INFINITY
+                    };
+                    let by = if b.frame.y.is_finite() {
+                        b.frame.y
+                    } else {
+                        f64::INFINITY
+                    };
+                    ax.total_cmp(&bx)
+                        .then_with(|| ay.total_cmp(&by))
+                        .then_with(|| format_swift_uuid(&a.id).cmp(&format_swift_uuid(&b.id)))
+                });
+                out.extend(band);
+            }
+            out
+        }
+
+        struct AtomicBlock {
+            root_id: Uuid,
+            width: f64,
+            height: f64,
+            child_local_frames: Vec<(Uuid, BoardRect)>,
+        }
+
+        let ordered_top = sort_spatially(&top_level_nodes);
+        let mut blocks: Vec<AtomicBlock> = Vec::with_capacity(ordered_top.len());
+        for node in &ordered_top {
+            if matches!(node.kind, BoardNodeKind::GroupFrame { .. }) {
+                let group_w = if node.frame.width.is_finite() && node.frame.width > 0.0 {
+                    node.frame.width.clamp(320.0, 980.0)
+                } else {
+                    480.0
+                };
+                let header_h = 38.0;
+                let pad = 16.0;
+                let child_spacing = 12.0;
+                let children = group_children_map
+                    .get(&node.id)
+                    .cloned()
+                    .unwrap_or_default();
+                if children.is_empty() {
+                    let group_h = if node.frame.height.is_finite() && node.frame.height > 0.0 {
+                        node.frame.height.max(180.0)
+                    } else {
+                        240.0
+                    };
+                    blocks.push(AtomicBlock {
+                        root_id: node.id,
+                        width: group_w,
+                        height: group_h,
+                        child_local_frames: Vec::new(),
+                    });
+                } else {
+                    let sorted_children = sort_spatially(&children);
+                    let inner_w = (group_w - pad * 2.0).max(180.0);
+                    let mut cur_x = pad;
+                    let mut cur_y = header_h + pad * 0.75;
+                    let mut row_h = 0.0_f64;
+                    let mut child_locals = Vec::with_capacity(sorted_children.len());
+                    for child in sorted_children {
+                        let cw = if child.frame.width.is_finite() && child.frame.width > 0.0 {
+                            child.frame.width.clamp(80.0, inner_w)
+                        } else {
+                            200.0_f64.min(inner_w)
+                        };
+                        let ch = if child.frame.height.is_finite() && child.frame.height > 0.0 {
+                            child.frame.height.max(60.0)
+                        } else {
+                            160.0
+                        };
+                        if cur_x > pad && cur_x + cw > pad + inner_w + 1.0 {
+                            cur_x = pad;
+                            cur_y += row_h + child_spacing;
+                            row_h = 0.0;
+                        }
+                        child_locals.push((child.id, BoardRect::new(cur_x, cur_y, cw, ch)));
+                        cur_x += cw + child_spacing;
+                        row_h = row_h.max(ch);
+                    }
+                    let total_h = (cur_y + row_h + pad).max(180.0);
+                    blocks.push(AtomicBlock {
+                        root_id: node.id,
+                        width: group_w,
+                        height: total_h,
+                        child_local_frames: child_locals,
+                    });
+                }
+            } else {
+                let w = if node.frame.width.is_finite() && node.frame.width > 0.0 {
+                    node.frame.width.max(80.0)
+                } else {
+                    220.0
+                };
+                let h = if node.frame.height.is_finite() && node.frame.height > 0.0 {
+                    node.frame.height.max(60.0)
+                } else {
+                    160.0
+                };
+                blocks.push(AtomicBlock {
+                    root_id: node.id,
+                    width: w,
+                    height: h,
+                    child_local_frames: Vec::new(),
+                });
+            }
+        }
+
+        let locked_obstacles: Vec<BoardRect> = copy
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.is_locked
+                    && !target_id_set.contains(&n.id)
+                    && BoardGeometry::is_finite_rect(n.frame)
+            })
+            .map(BoardGeometry::node_bounding_box)
+            .collect();
+
+        let gap = 18.0;
+        let max_block_w = blocks.iter().map(|b| b.width).fold(560.0_f64, f64::max);
+        let max_row_w = target_span_w.max(max_block_w);
+
+        let mut cursor_x = anchor_origin_x;
+        let mut cursor_y = anchor_origin_y;
+        let mut current_row_h = 0.0_f64;
+        let mut placed: HashMap<Uuid, BoardRect> = HashMap::with_capacity(target_nodes.len());
+
+        for block in blocks {
+            if cursor_x > anchor_origin_x
+                && cursor_x + block.width > anchor_origin_x + max_row_w + 1.0
+            {
+                cursor_x = anchor_origin_x;
+                cursor_y += current_row_h + gap;
+                current_row_h = 0.0;
+            }
+
+            let mut candidate = BoardRect::new(cursor_x, cursor_y, block.width, block.height);
+            for _ in 0..16 {
+                let Some(hit) = locked_obstacles
+                    .iter()
+                    .copied()
+                    .find(|&obs| BoardGeometry::intersects(candidate, obs, 12.0))
+                else {
+                    break;
+                };
+                if (cursor_x - anchor_origin_x).abs() <= 1e-6 {
+                    let right_candidate =
+                        BoardRect::new(hit.max_x() + gap, cursor_y, block.width, block.height);
+                    let right_clear = right_candidate.max_x() <= anchor_origin_x + max_row_w + 1.0
+                        && !locked_obstacles
+                            .iter()
+                            .any(|&obs| BoardGeometry::intersects(right_candidate, obs, 12.0));
+                    if right_clear {
+                        if placed.is_empty() {
+                            anchor_origin_x = right_candidate.x;
+                        }
+                        candidate = right_candidate;
+                        break;
+                    }
+                    cursor_x = anchor_origin_x;
+                    cursor_y = hit.max_y() + gap;
+                    current_row_h = 0.0;
+                    candidate = BoardRect::new(cursor_x, cursor_y, block.width, block.height);
+                } else {
+                    cursor_x = anchor_origin_x;
+                    cursor_y = (cursor_y + current_row_h + gap).max(hit.max_y() + gap);
+                    current_row_h = 0.0;
+                    candidate = BoardRect::new(cursor_x, cursor_y, block.width, block.height);
+                }
+            }
+
+            placed.insert(block.root_id, candidate);
+            for (child_id, local) in block.child_local_frames {
+                placed.insert(
+                    child_id,
+                    BoardRect::new(
+                        candidate.x + local.x,
+                        candidate.y + local.y,
+                        local.width,
+                        local.height,
+                    ),
                 );
             }
+            cursor_x = candidate.max_x() + gap;
+            current_row_h = current_row_h.max(candidate.height);
+        }
+
+        let now = chrono::Utc::now();
+        let mut any_changed = false;
+        for node in &mut copy.nodes {
+            if let Some(&new_frame) = placed.get(&node.id) {
+                if !node.is_locked && node.frame != new_frame {
+                    node.frame = new_frame;
+                    node.updated_at = now;
+                    any_changed = true;
+                }
+            }
+        }
+        if any_changed {
+            copy.updated_at = now;
         }
         copy
     }

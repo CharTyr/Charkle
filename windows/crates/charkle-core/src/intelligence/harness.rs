@@ -275,7 +275,7 @@ impl MoodboardAgentHarness {
                 prompt.chars().take(28).collect()
             } else if let Some(first) = primary.first() {
                 format!(
-                    "{} · 灵感板",
+                    "{}，灵感板",
                     first.asset.title.chars().take(18).collect::<String>()
                 )
             } else {
@@ -285,7 +285,7 @@ impl MoodboardAgentHarness {
         });
 
         doc.subtitle = if !prompt.is_empty() {
-            format!("主题策展 · {}", prompt.chars().take(48).collect::<String>())
+            format!("主题策展，{}", prompt.chars().take(48).collect::<String>())
         } else {
             "色彩与构图精选".to_string()
         };

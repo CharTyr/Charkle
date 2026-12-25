@@ -2551,6 +2551,7 @@ impl CharkleExternalAgentService {
                 include_palette_strip: true,
                 dark_appearance: dark,
                 container_width: width,
+                ..Default::default()
             };
             if let Ok(png_bytes) = self.engine.export_board_image_bytes(&doc, &opts) {
                 payload.insert(

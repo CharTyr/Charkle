@@ -10,19 +10,27 @@ import {
   ChevronRight16Regular,
   Clipboard16Regular,
   Color16Regular,
+  CompassNorthwest16Regular,
   Cube16Regular,
   Dismiss16Regular,
+  DocumentPdf16Regular,
   DocumentText16Regular,
   Filmstrip16Regular,
   Globe16Regular,
   Image16Regular,
   ImageMultiple16Regular,
   LayerDiagonal16Regular,
+  LockClosed16Regular,
+  LockOpen16Regular,
   MusicNote216Regular,
+  Note16Regular,
+  Open16Regular,
   PuzzlePiece16Regular,
   Search16Regular,
   Share16Regular,
   Sparkle16Regular,
+  SquareHint16Regular,
+  Stop16Regular,
   Warning16Regular,
 } from '@fluentui/react-icons';
 import { getTransport } from '../../api/transport';
@@ -44,6 +52,7 @@ import type {
   ScoredAsset,
 } from '../../types/domain';
 import { beginPointerDrag, wasRecentPointerDrag } from '../dnd/PointerDragContext';
+import { groupMembers } from './boardCommands';
 import { sanitizeExportFileName } from './editorial';
 
 export const CANDIDATE_DRAG_MIME = 'application/x-charkle-candidate-asset-id';
@@ -181,6 +190,7 @@ export interface CandidatePoolPanelProps {
   onSaveBoardImage?: (format: BoardImageFormat) => void;
   onCopyHex?: (hex: string) => void;
   onSearchByColorHex?: (hex: string) => void;
+  onRevealAsset?: (assetId: string) => void;
   exporting?: boolean;
 }
 
@@ -206,12 +216,13 @@ const SectionCard: React.FC<{
 
 /**
  * Moodboard Inspector Right Rail matching macOS `InspectorView.moodboardRightRail` 1:1:
+ * 0. Selection-Aware Compact Card (<= 140px, 0ms toggle)
  * 1. Board Identity + Active Board & Offline Pin controls
- * 2. In-Canvas AI Curator Assistant (with 3 quick chips & Undo support)
+ * 2. In-Canvas AI Curator Assistant (with 3 quick chips, stop button, & Undo support)
  * 3. Candidate Swap Pool (click-to-swap & drag-to-canvas)
  * 4. Harmonious Board Palette + Re-extract
  * 5. Quick Add from Library Search
- * 6. Export & Delivery (.charkleboard / Copy 2x / Save PNG / Save JPG)
+ * 6. Export & Delivery (.charkleboard / .pur / Copy 2x / Save PNG / Save JPG / Save PDF)
  */
 export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
   onAddAsset,
@@ -221,19 +232,23 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
   onSaveBoardImage,
   onCopyHex,
   onSearchByColorHex,
+  onRevealAsset,
   exporting: externalExporting = false,
 }) => {
   const activeMoodboardId = useCoordinatorStore((s) => s.activeMoodboardId);
   const setActiveMoodboardId = useCoordinatorStore((s) => s.setActiveMoodboardId);
   const openSettings = useCoordinatorStore((s) => s.openSettings);
+  const openQuickLook = useCoordinatorStore((s) => s.openQuickLook);
   const setDestination = useCoordinatorStore((s) => s.setDestination);
   const setVisualFilterBarOpen = useCoordinatorStore((s) => s.setVisualFilterBarOpen);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
 
   const allLibraryAssets = useLibraryStore((s) => s.allAssets);
   const filteredLibraryAssets = useLibraryStore((s) => s.assets);
+  const libraryBootstrapped = useLibraryStore((s) => s.bootstrapped);
   const libraryAssets = allLibraryAssets.length > 0 ? allLibraryAssets : filteredLibraryAssets;
   const setCriteria = useLibraryStore((s) => s.setCriteria);
+  const openAssetsWithDefaultApp = useLibraryStore((s) => s.openAssetsWithDefaultApp);
 
   const activeBoard = useMoodboardStore((s) => s.activeBoard);
   const selectedNodeIds = useMoodboardStore((s) => s.selectedNodeIds);
@@ -243,6 +258,7 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
   const isRefiningActiveBoard = useMoodboardStore((s) => s.isRefiningActiveBoard);
   const activeBoardAgentTrace = useMoodboardStore((s) => s.activeBoardAgentTrace);
   const activeBoardLastSummary = useMoodboardStore((s) => s.activeBoardLastSummary);
+  const lastError = useMoodboardStore((s) => s.lastError);
   const historyPast = useMoodboardStore((s) => s.historyPast);
   const undo = useMoodboardStore((s) => s.undo);
   const mutateActiveBoard = useMoodboardStore((s) => s.mutateActiveBoard);
@@ -251,6 +267,7 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
   const syncBoardPalette = useMoodboardStore((s) => s.syncBoardPalette);
   const addAssetNodeAt = useMoodboardStore((s) => s.addAssetNodeAt);
   const refineActiveBoard = useMoodboardStore((s) => s.refineActiveBoard);
+  const cancelRefinement = useMoodboardStore((s) => s.cancelRefinement);
 
   const isDark = useResolvedIsDark();
   const transport = getTransport();
@@ -293,6 +310,12 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
     }
     return set;
   }, [safeNodes]);
+
+  const selectedNodes = useMemo(() => {
+    if (selectedNodeIds.length === 0) return [];
+    const idSet = new Set(selectedNodeIds);
+    return safeNodes.filter((n) => idSet.has(n.id));
+  }, [safeNodes, selectedNodeIds]);
 
   const selectedAssetNodeId = useMemo(() => {
     if (selectedNodeIds.length !== 1) return null;
@@ -366,7 +389,7 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
     if (nextTitle !== activeBoard.title || nextSubtitle !== activeBoard.subtitle) {
       mutateActiveBoard(
         (doc) => ({ ...doc, title: nextTitle, subtitle: nextSubtitle }),
-        { immediateSave: true },
+        { immediateSave: true, actionName: '编辑标题', coalescingKey: 'boardHeader' },
       );
     }
   };
@@ -424,11 +447,12 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
     (Array.isArray(activeBoard.inkStrokes) && activeBoard.inkStrokes.length > 0);
 
   const fallbackOptions = (format: BoardImageFormat): MoodboardExportOptions => ({
-    scale: 2,
+    scale: format === 'pdf' ? 1 : 2,
     format,
     includeAnnotations: true,
     includePaletteStrip: true,
     darkAppearance: isDark,
+    background: 'matchAppearance',
     containerWidth: 1120,
   });
 
@@ -541,15 +565,19 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
     }
     setLocalExporting(true);
     try {
-      const ext = format === 'png' ? 'png' : 'jpg';
+      const ext = format === 'png' ? 'png' : format === 'pdf' ? 'pdf' : 'jpg';
       const stem = sanitizeExportFileName(activeBoard.title);
       const dest = await transport.saveFileDialog(`${stem}.${ext}`, [
         { name: format.toUpperCase(), extensions: [ext] },
       ]);
       if (!dest) return;
-      const bytes = await transport.exportBoardImageFile(activeBoard, fallbackOptions(format), dest);
+      const report = await transport.exportBoardFile(activeBoard, fallbackOptions(format), dest);
+      const kb = Math.max(1, Math.round(report.byteLength / 1024));
       pushToast({
-        message: `已保存 2× ${format.toUpperCase()}（${Math.round(bytes / 1024)} KB）`,
+        message:
+          format === 'pdf'
+            ? `已保存矢量 PDF（${kb} KB）`
+            : `已保存 ${report.effectiveScale.toFixed(report.wasDownscaled ? 1 : 0)}× ${format.toUpperCase()}（${kb} KB）`,
         tone: 'success',
       });
     } catch (err) {
@@ -560,6 +588,16 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
     } finally {
       setLocalExporting(false);
     }
+  };
+
+  const toggleNodeLocked = (nodeId: string, currentlyLocked: boolean) => {
+    mutateActiveBoard(
+      (doc) => ({
+        ...doc,
+        nodes: doc.nodes.map((n) => (n.id === nodeId ? { ...n, isLocked: !currentlyLocked } : n)),
+      }),
+      { recordUndo: true, immediateSave: true, actionName: currentlyLocked ? '解锁节点' : '锁定节点' },
+    );
   };
 
   const latestStep =
@@ -574,6 +612,242 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
       className="charkle-inspector-surface w-[300px] shrink-0 h-full border-l border-[var(--win-stroke-divider)] flex flex-col overflow-hidden select-none"
     >
       <div className="flex-1 min-h-0 overflow-y-auto charkle-scroll p-3 flex flex-col gap-2.5">
+        {/* Card 0: Selection-Aware Compact Inspector Card (<= 140px, 0ms toggle) */}
+        {selectedNodes.length > 0 && (() => {
+          if (selectedNodes.length === 1) {
+            const node = selectedNodes[0];
+            if ('assetRef' in node.kind) {
+              const assetId = node.kind.assetRef.assetID;
+              const asset = assetsById.get(assetId);
+              const isMissing = libraryBootstrapped && !asset;
+              const ext = asset?.fileName?.includes('.')
+                ? asset.fileName.split('.').pop()?.toUpperCase() ?? ''
+                : '';
+              const dimText =
+                asset && asset.pixelWidth > 0 && asset.pixelHeight > 0
+                  ? `${asset.pixelWidth} × ${asset.pixelHeight}${ext ? ` ${ext}` : ''}`
+                  : ext || '素材';
+              return (
+                <section
+                  data-testid="moodboard-selection-inspector"
+                  className="charkle-inspector-card max-h-[140px] rounded-[var(--win-radius-card)] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/25 p-2.5 flex flex-col gap-2 overflow-hidden"
+                >
+                  {isMissing ? (
+                    <div className="text-[11.5px] text-[var(--text-secondary)] leading-snug">
+                      原素材已从素材库移除，可按 Delete 从画布移除此占位卡片。
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex items-start gap-2 min-w-0">
+                        <button
+                          type="button"
+                          aria-label="快速预览当前素材"
+                          onClick={() => openQuickLook(assetId, null)}
+                          className="h-[52px] w-[52px] shrink-0 rounded-[var(--win-radius-control)] overflow-hidden border border-[var(--win-stroke-card)] bg-[var(--bg-elevated)] cursor-pointer"
+                        >
+                          {asset ? (
+                            <CandidateTileMedia asset={asset} compact />
+                          ) : (
+                            <div className="w-full h-full flex items-center justify-center text-[var(--text-tertiary)]">
+                              <Image16Regular className="w-4 h-4" />
+                            </div>
+                          )}
+                        </button>
+                        <div className="flex-1 min-w-0 flex flex-col gap-0.5">
+                          <div className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+                            {asset?.title || asset?.fileName || '素材'}
+                          </div>
+                          <div className="text-[10.5px] charkle-mono text-[var(--text-secondary)] truncate">
+                            {dimText}
+                          </div>
+                          {asset && asset.tags.length > 0 && (
+                            <div className="flex items-center gap-1 pt-0.5 overflow-hidden">
+                              {asset.tags.slice(0, 3).map((tag) => (
+                                <button
+                                  key={tag}
+                                  type="button"
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(tag).catch(() => {});
+                                    pushToast({
+                                      message: `已复制标签「${tag}」`,
+                                      tone: 'info',
+                                      durationMs: 1600,
+                                    });
+                                  }}
+                                  className="px-1.5 py-0.5 rounded-[var(--win-radius-control)] bg-[var(--bg-elevated)] border border-[var(--win-stroke-card)] text-[9.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] truncate max-w-[76px] cursor-pointer"
+                                >
+                                  #{tag}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        {onRevealAsset && (
+                          <button
+                            type="button"
+                            onClick={() => onRevealAsset(assetId)}
+                            className="charkle-pressable win-control-elevation flex-1 h-6.5 px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[10.5px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <CompassNorthwest16Regular className="w-3 h-3 shrink-0" />
+                            <span className="truncate">在素材库定位</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void openAssetsWithDefaultApp([assetId], { preferStackPrimary: true })
+                          }
+                          className="charkle-pressable win-control-elevation flex-1 h-6.5 px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[10.5px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1 cursor-pointer"
+                        >
+                          <Open16Regular className="w-3 h-3 shrink-0" />
+                          <span className="truncate">默认应用打开</span>
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </section>
+              );
+            }
+
+            if ('note' in node.kind) {
+              const note = node.kind.note;
+              const snippet = note.text.replace(/\s+/g, ' ').trim();
+              return (
+                <section
+                  data-testid="moodboard-selection-inspector"
+                  className="charkle-inspector-card max-h-[140px] rounded-[var(--win-radius-card)] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/25 p-2.5 flex flex-col gap-1.5 overflow-hidden"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Note16Regular className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                      <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+                        {note.title?.trim() || '画布便签'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleNodeLocked(node.id, node.isLocked)}
+                      className="charkle-pressable win-control-elevation h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[10.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      {node.isLocked ? (
+                        <LockOpen16Regular className="w-3 h-3" />
+                      ) : (
+                        <LockClosed16Regular className="w-3 h-3" />
+                      )}
+                      <span>{node.isLocked ? '解锁' : '锁定'}</span>
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                    {snippet || '双击画布便签即可进入屏幕空间编辑'}
+                  </div>
+                </section>
+              );
+            }
+
+            if ('groupFrame' in node.kind) {
+              const group = node.kind.groupFrame;
+              const memberCount = groupMembers(node, activeBoard.nodes, true).length;
+              return (
+                <section
+                  data-testid="moodboard-selection-inspector"
+                  className="charkle-inspector-card max-h-[140px] rounded-[var(--win-radius-card)] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/25 p-2.5 flex flex-col gap-1.5 overflow-hidden"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <SquareHint16Regular className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                      <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+                        {group.title.trim() || '分组框'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => toggleNodeLocked(node.id, node.isLocked)}
+                      className="charkle-pressable win-control-elevation h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[10.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      {node.isLocked ? (
+                        <LockOpen16Regular className="w-3 h-3" />
+                      ) : (
+                        <LockClosed16Regular className="w-3 h-3" />
+                      )}
+                      <span>{node.isLocked ? '解锁' : '锁定'}</span>
+                    </button>
+                  </div>
+                  <div className="text-[11px] text-[var(--text-secondary)]">
+                    包含 {memberCount} 项内容
+                  </div>
+                </section>
+              );
+            }
+
+            const pal = node.kind.paletteStrip;
+            const colorCount =
+              pal.autoSyncWithBoard && extractedPalette.length > 0
+                ? extractedPalette.length
+                : pal.colors.length;
+            return (
+              <section
+                data-testid="moodboard-selection-inspector"
+                className="charkle-inspector-card max-h-[140px] rounded-[var(--win-radius-card)] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/25 p-2.5 flex flex-col gap-1.5 overflow-hidden"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Color16Regular className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
+                    <span className="text-[12px] font-semibold text-[var(--text-primary)] truncate">
+                      色卡条
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => toggleNodeLocked(node.id, node.isLocked)}
+                    className="charkle-pressable win-control-elevation h-6 px-2 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[10.5px] font-medium text-[var(--text-primary)] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                  >
+                    {node.isLocked ? (
+                      <LockOpen16Regular className="w-3 h-3" />
+                    ) : (
+                      <LockClosed16Regular className="w-3 h-3" />
+                    )}
+                    <span>{node.isLocked ? '解锁' : '锁定'}</span>
+                  </button>
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  {colorCount} 组色彩（{pal.autoSyncWithBoard ? '同步全板' : '固定色值'}）
+                </div>
+              </section>
+            );
+          }
+
+          let assetCount = 0;
+          let noteCount = 0;
+          let groupCount = 0;
+          let paletteCount = 0;
+          for (const n of selectedNodes) {
+            if ('assetRef' in n.kind) assetCount += 1;
+            else if ('note' in n.kind) noteCount += 1;
+            else if ('groupFrame' in n.kind) groupCount += 1;
+            else paletteCount += 1;
+          }
+          const parts: string[] = [];
+          if (assetCount > 0) parts.push(`${assetCount} 张图片`);
+          if (noteCount > 0) parts.push(`${noteCount} 张便签`);
+          if (groupCount > 0) parts.push(`${groupCount} 个分组`);
+          if (paletteCount > 0) parts.push(`${paletteCount} 条色卡`);
+          return (
+            <section
+              data-testid="moodboard-selection-inspector"
+              className="charkle-inspector-card max-h-[140px] rounded-[var(--win-radius-card)] border border-[var(--accent-ring)] bg-[var(--accent-soft)]/25 p-2.5 flex flex-col gap-1 overflow-hidden"
+            >
+              <div className="text-[12px] font-semibold text-[var(--text-primary)] leading-snug">
+                已选 {selectedNodes.length} 项{parts.length > 0 ? `（${parts.join('、')}）` : ''}
+              </div>
+              <div className="text-[10.5px] text-[var(--text-secondary)] leading-relaxed">
+                可在画布底部栏对齐分布，或按 Ctrl+G 编组、Ctrl+L 锁定
+              </div>
+            </section>
+          );
+        })()}
+
         {/* Card 1: Board Identity & Status Controls */}
         <section className="charkle-inspector-card rounded-[var(--win-radius-card)] border border-[var(--win-stroke-card)] p-3 flex flex-col gap-2">
           <input
@@ -655,7 +929,18 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
           title="AI 策展助手"
           icon={<Sparkle16Regular className="w-3.5 h-3.5 text-[var(--accent)]" />}
           trailing={
-            historyPast.length > 0 && !isRefiningActiveBoard ? (
+            isRefiningActiveBoard ? (
+              <Tooltip content="停止当前精修任务" side="top">
+                <button
+                  type="button"
+                  onClick={() => cancelRefinement()}
+                  className="inline-flex items-center gap-1 text-[10.5px] font-medium text-[var(--danger)] hover:underline cursor-pointer"
+                >
+                  <Stop16Regular className="w-3 h-3" />
+                  <span>停止</span>
+                </button>
+              </Tooltip>
+            ) : historyPast.length > 0 ? (
               <Tooltip content="撤销上一步" shortcut="Ctrl+Z" side="top">
                 <button
                   type="button"
@@ -729,6 +1014,12 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
             ))}
           </div>
 
+          {!isRefiningActiveBoard && lastError && lastError.includes('精修期间') && (
+            <div className="px-2 py-1.5 rounded-[var(--win-radius-control)] bg-[var(--warning-soft)] text-[10.5px] text-[var(--text-primary)] leading-snug">
+              {lastError}
+            </div>
+          )}
+
           {isRefiningActiveBoard && latestStep && (
             <div className="flex items-start gap-2 pt-0.5 text-[10.5px]">
               <ArrowSync16Regular className="w-3 h-3 text-[var(--accent)] animate-spin motion-reduce:animate-none shrink-0 mt-0.5" />
@@ -793,7 +1084,7 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
           )}
 
           <div className="flex items-center justify-between text-[10px] text-[var(--text-tertiary)]">
-            <span>已锁定卡片会自动保留 · 支持 Ctrl+Z 撤销</span>
+            <span>已锁定卡片会自动保留，支持 Ctrl+Z 撤销</span>
             <span className="charkle-tabular shrink-0">{onBoardAssetIds.size} 张素材</span>
           </div>
         </SectionCard>
@@ -819,7 +1110,7 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
               </button>
             ) : displayedCandidates.length > 0 ? (
               <span className="text-[10px] text-[var(--text-tertiary)] charkle-tabular">
-                点击或拖入 · {displayedCandidates.length} 项
+                点击或拖入（{displayedCandidates.length} 项）
               </span>
             ) : null
           }
@@ -1079,12 +1370,12 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
               <span className="truncate">复制 2× 高清图（直接 Ctrl+V 粘贴）</span>
             </button>
 
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-3 gap-1.5">
               <button
                 type="button"
                 disabled={isExporting}
                 onClick={() => void triggerSaveImage('png')}
-                className="charkle-pressable win-control-elevation h-7.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                className="charkle-pressable win-control-elevation h-7.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
               >
                 保存 PNG
               </button>
@@ -1092,9 +1383,19 @@ export const CandidatePoolPanel: React.FC<CandidatePoolPanelProps> = ({
                 type="button"
                 disabled={isExporting}
                 onClick={() => void triggerSaveImage('jpeg')}
-                className="charkle-pressable win-control-elevation h-7.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11.5px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+                className="charkle-pressable win-control-elevation h-7.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11px] font-medium text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
               >
                 保存 JPG
+              </button>
+              <button
+                type="button"
+                disabled={isExporting}
+                data-testid="studio-export-pdf-rail"
+                onClick={() => void triggerSaveImage('pdf')}
+                className="charkle-pressable win-control-elevation h-7.5 rounded-[var(--win-radius-control)] bg-[var(--win-control-fill)] hover:bg-[var(--win-control-fill-hover)] text-[11px] font-medium text-[var(--text-primary)] inline-flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50"
+              >
+                <DocumentPdf16Regular className="w-3 h-3 shrink-0" />
+                <span>PDF</span>
               </button>
             </div>
           </div>

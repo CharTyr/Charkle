@@ -211,46 +211,56 @@ pub struct CollectClipboardResult {
     pub count: usize,
     pub move_report: Option<LocalImportMoveReport>,
     pub link_summary: Option<String>,
+    #[serde(default)]
+    pub linked_count: usize,
+    #[serde(default)]
+    pub copied_count: usize,
 }
 
-/// Formats the canonical move-result summary copy (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.6).
+/// Formats the canonical move-result summary copy (`ORIGINALS_AND_IMPORT_SYNC_SPEC.md` §6.6
+/// & macOS `305de02`), preserving an optional destination prefix.
 pub fn format_local_import_move_summary(report: &LocalImportMoveReport) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if report.moved > 0 {
-        parts.push(format!("已把 {} 项原文件移到废纸篓", report.moved));
-    }
-    if report.unverified > 0 {
-        parts.push(format!(
-            "{} 项与导入内容不一致，已保留原文件",
-            report.unverified
-        ));
-    }
-    if report.failed > 0 {
-        parts.push(format!("{} 项无法移到废纸篓，已保留原文件", report.failed));
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("；"))
-    }
+    format_local_import_move_summary_with_prefix(report, None)
 }
 
-fn link_summary(assets: &[AssetRecord]) -> Option<String> {
+pub fn format_local_import_move_summary_with_prefix(
+    report: &LocalImportMoveReport,
+    imported_summary: Option<&str>,
+) -> Option<String> {
+    if report.moved == 0 && report.unverified == 0 && report.failed == 0 {
+        return imported_summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+    }
+    Some(LocalImportTransfer::format_move_summary_with_prefix(
+        *report,
+        imported_summary,
+    ))
+}
+
+fn count_linked_assets(assets: &[AssetRecord]) -> (usize, usize) {
     let linked = assets
         .iter()
         .filter(|a| a.linked_original_path.is_some())
         .count();
+    let copied = assets.len().saturating_sub(linked);
+    (linked, copied)
+}
+
+fn link_summary_with_prefix(
+    assets: &[AssetRecord],
+    imported_summary: Option<&str>,
+) -> Option<String> {
+    let (linked, copied) = count_linked_assets(assets);
     if linked == 0 {
         return None;
     }
-    Some(if linked == assets.len() {
-        format!("已连接导入 {linked} 项素材，原文件保留在原目录")
-    } else {
-        format!(
-            "已连接导入 {linked} 项素材，其余 {} 项已复制入库",
-            assets.len() - linked
-        )
-    })
+    LocalImportTransfer::format_link_summary_with_prefix(linked, copied, imported_summary)
+}
+
+fn link_summary(assets: &[AssetRecord]) -> Option<String> {
+    link_summary_with_prefix(assets, None)
 }
 
 async fn execute_background_local_move_if_needed(
@@ -1139,7 +1149,9 @@ fn ingest_shelf_dropped_files(
             _ => None,
         };
         if let Some(ref report) = move_report {
-            let _ = handle.emit("local-import:move-report", report);
+            if report.unverified > 0 || report.failed > 0 {
+                let _ = handle.emit("local-import:move-report", report);
+            }
         }
 
         drop(busy_guard);
@@ -1201,14 +1213,14 @@ fn ingest_shelf_dropped_files(
                 } else {
                     format!("已收入「{dest_label}」({count} 项)")
                 };
-                if let Some(summary) = link_summary(&report.assets) {
+                if let Some(summary) = link_summary_with_prefix(&report.assets, Some(&message)) {
                     message = summary;
                 }
                 if let Some(move_summary) = move_report
                     .as_ref()
-                    .and_then(format_local_import_move_summary)
+                    .and_then(|mr| format_local_import_move_summary_with_prefix(mr, Some(&message)))
                 {
-                    message = format!("{message} · {move_summary}");
+                    message = move_summary;
                 }
                 tracing::info!(
                     count,
@@ -2020,6 +2032,8 @@ pub async fn collect_clipboard_into_library_with_mode(
             count: 0,
             move_report: None,
             link_summary: None,
+            linked_count: 0,
+            copied_count: 0,
         });
     };
 
@@ -2038,6 +2052,8 @@ pub async fn collect_clipboard_into_library_with_mode(
                     count: 0,
                     move_report: None,
                     link_summary: None,
+                    linked_count: 0,
+                    copied_count: 0,
                 });
             }
             let state = app.state::<AppState>();
@@ -2068,14 +2084,19 @@ pub async fn collect_clipboard_into_library_with_mode(
             )
             .await;
             if let Some(ref mr) = move_report {
-                let _ = app.emit("local-import:move-report", mr);
+                if mr.unverified > 0 || mr.failed > 0 {
+                    let _ = app.emit("local-import:move-report", mr);
+                }
             }
+            let (linked_count, copied_count) = count_linked_assets(&report.assets);
             let count = report.assets.len().max(report.created_folders.len());
             let _ = app.emit("clipboard:collected", count);
             return Ok(CollectClipboardResult {
                 count,
                 move_report,
                 link_summary: link_summary(&report.assets),
+                linked_count,
+                copied_count,
             });
         }
         ClipboardSnapshot::Url { url } => CaptureInput::WebUrl {
@@ -2112,6 +2133,8 @@ pub async fn collect_clipboard_into_library_with_mode(
         count,
         move_report: None,
         link_summary: None,
+        linked_count: 0,
+        copied_count: count,
     })
 }
 
@@ -2131,15 +2154,22 @@ pub async fn collect_clipboard_with_shelf_target(app: AppHandle) {
                 state
                     .shelf_hold_until_ms
                     .store(now_epoch_ms().saturating_add(2400), Ordering::SeqCst);
-                let mut msg = result
-                    .link_summary
-                    .unwrap_or_else(|| format!("已收入「{dest_label}」({} 项)", result.count));
+                let mut msg = format!("已收入「{dest_label}」({} 项)", result.count);
+                if result.linked_count > 0 {
+                    if let Some(summary) = LocalImportTransfer::format_link_summary_with_prefix(
+                        result.linked_count,
+                        result.copied_count,
+                        Some(&msg),
+                    ) {
+                        msg = summary;
+                    }
+                }
                 if let Some(move_summary) = result
                     .move_report
                     .as_ref()
-                    .and_then(format_local_import_move_summary)
+                    .and_then(|mr| format_local_import_move_summary_with_prefix(mr, Some(&msg)))
                 {
-                    msg = format!("{msg} · {move_summary}");
+                    msg = move_summary;
                 }
                 let _ = app.emit_to(
                     "shelf",

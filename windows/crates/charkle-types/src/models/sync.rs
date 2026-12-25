@@ -1349,6 +1349,8 @@ pub struct BoardChanges {
 }
 
 impl BoardChanges {
+    pub const LOCAL_ONLY: &'static [&'static str] = &["viewportCenter", "viewportZoom"];
+
     pub const EXCLUDED: &'static [&'static str] = &[
         "id",
         "nodes",
@@ -1356,6 +1358,8 @@ impl BoardChanges {
         "inkStrokes",
         "updatedAt",
         "updatedHLC",
+        "viewportCenter",
+        "viewportZoom",
     ];
 
     pub fn diff(

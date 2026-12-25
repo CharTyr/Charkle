@@ -208,7 +208,9 @@ impl Resolve for PublicDnsResolver {
             }
 
             if trimmed.is_empty()
+                || trimmed.starts_with('.')
                 || trimmed == "localhost"
+                || trimmed == "metadata.google.internal"
                 || trimmed.ends_with(".localhost")
                 || trimmed.ends_with(".local")
                 || trimmed.ends_with(".localdomain")
@@ -231,6 +233,13 @@ impl Resolve for PublicDnsResolver {
                 }
                 let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
                 return Ok(addrs);
+            }
+            if !trimmed.contains('.') {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Blocked single-label non-public hostname: {host}"),
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
             }
             let lookup = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -386,6 +395,7 @@ pub fn is_safe_public_url(url: &Url, require_https: bool) -> bool {
         Host::Domain(raw) => {
             let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
             if trimmed.is_empty()
+                || trimmed.starts_with('.')
                 || !trimmed.contains('.')
                 || trimmed == "localhost"
                 || trimmed.ends_with(".localhost")

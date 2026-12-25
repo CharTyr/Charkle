@@ -660,9 +660,13 @@ export interface LibraryState {
       destination?: SidebarDestination;
       surface?: LocalImportSurface;
       overrideMode?: LocalImportMode | null;
+      summaryFormatter?: (count: number) => string;
     },
   ) => Promise<AssetRecord[]>;
-  showLocalImportMoveReportToast: (report: LocalImportMoveReport) => void;
+  showLocalImportMoveReportToast: (
+    report: LocalImportMoveReport,
+    importedSummary?: string | null,
+  ) => void;
   openAssetsWithDefaultApp: (
     assetIds: string[],
     opts?: { preferStackPrimary?: boolean; silentErrorToast?: boolean },
@@ -2407,8 +2411,8 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     return result;
   },
 
-  showLocalImportMoveReportToast(report) {
-    const summary = formatLocalImportMoveSummary(report);
+  showLocalImportMoveReportToast(report, importedSummary) {
+    const summary = formatLocalImportMoveSummary(report, importedSummary);
     if (!summary) return;
     useCoordinatorStore.getState().pushToast({
       message: summary,
@@ -2455,14 +2459,25 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
 
     const targetFolderId = opts.targetFolderId ?? null;
     const targetBoardId = opts.targetBoardId ?? null;
+    const destLabel = targetFolderId
+      ? get().folders.find((f) => f.id === targetFolderId)?.name ?? '文件夹'
+      : '收件箱';
+    const formatSummary = (count: number) =>
+      opts.summaryFormatter ? opts.summaryFormatter(count) : `已导入「${destLabel}」(${count} 项)`;
     let created: AssetRecord[];
-    if (targetBoardId || mode === 'link') {
+    if (targetBoardId || mode === 'link' || mode === 'move' || opts.summaryFormatter) {
       const initialCoordDest = useCoordinatorStore.getState().destination;
       created = await transport.ingestFiles(paths, targetFolderId, targetBoardId, mode);
       await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, opts.destination));
-      if (created.length > 0) {
+      const importedSummary = formatSummary(created.length);
+      if (created.length > 0 && mode === 'link') {
         useCoordinatorStore.getState().pushToast({
-          message: formatLinkedImportSummary(created) ?? `已导入 ${created.length} 项素材`,
+          message: formatLinkedImportSummary(created, importedSummary) ?? importedSummary,
+          tone: 'success',
+        });
+      } else if (created.length > 0 && mode !== 'move') {
+        useCoordinatorStore.getState().pushToast({
+          message: importedSummary,
           tone: 'success',
         });
       }
@@ -2470,17 +2485,25 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       created = await get().ingestFiles(paths, targetFolderId, opts.destination);
     }
 
-    if (mode === 'move' && created.length > 0 && movable.length > 0) {
-      try {
-        const importedHashes = created
-          .map((a) => a.contentHash)
-          .filter((h): h is string => typeof h === 'string' && h.length > 0);
-        const report = await transport.trashVerifiedImportSources(movable, importedHashes);
-        get().showLocalImportMoveReportToast(report);
-      } catch (err) {
+    if (mode === 'move' && created.length > 0) {
+      const importedSummary = formatSummary(created.length);
+      if (movable.length > 0) {
+        try {
+          const importedHashes = created
+            .map((a) => a.contentHash)
+            .filter((h): h is string => typeof h === 'string' && h.length > 0);
+          const report = await transport.trashVerifiedImportSources(movable, importedHashes);
+          get().showLocalImportMoveReportToast(report, importedSummary);
+        } catch (err) {
+          useCoordinatorStore.getState().pushToast({
+            message: err instanceof Error ? err.message : `${importedSummary}；无法将原文件移至系统回收站，已保留原文件`,
+            tone: 'warning',
+          });
+        }
+      } else {
         useCoordinatorStore.getState().pushToast({
-          message: err instanceof Error ? err.message : '无法将原文件移到废纸篓，已保留原文件',
-          tone: 'warning',
+          message: importedSummary,
+          tone: 'success',
         });
       }
     }

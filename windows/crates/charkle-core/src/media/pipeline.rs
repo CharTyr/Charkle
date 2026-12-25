@@ -3143,11 +3143,29 @@ impl MediaPipeline {
                 }
             })
             .collect();
-        let trimmed: String = replaced.trim().chars().take(140).collect();
-        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        let cleaned = replaced.trim();
+        if let Some((raw_stem, ext)) = cleaned.rsplit_once('.') {
+            let valid_ext = !ext.is_empty()
+                && ext.len() <= 16
+                && ext.chars().all(|c| c.is_ascii_alphanumeric());
+            if valid_ext {
+                let max_stem = 140usize.saturating_sub(ext.len() + 1).max(1);
+                let stem_bounded: String = raw_stem.trim().chars().take(max_stem).collect();
+                let stem = stem_bounded.trim();
+                let safe_stem = if stem.is_empty() || stem == "." || stem == ".." {
+                    "Reference"
+                } else {
+                    stem
+                };
+                return format!("{safe_stem}.{ext}");
+            }
+        }
+        let bounded: String = cleaned.chars().take(140).collect();
+        let name = bounded.trim();
+        if name.is_empty() || name == "." || name == ".." {
             "Reference".to_string()
         } else {
-            trimmed
+            name.to_string()
         }
     }
 

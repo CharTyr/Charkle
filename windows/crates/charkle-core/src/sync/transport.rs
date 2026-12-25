@@ -123,8 +123,12 @@ pub fn sanitize_windows_filename(name: &str) -> String {
         trimmed.to_string()
     };
 
-    // Check reserved DOS/Win32 device names (match stem before first dot, case-insensitive)
-    let stem = candidate.split('.').next().unwrap_or("");
+    // Check reserved DOS/Win32 device names (match stem before first dot, trimming trailing spaces)
+    let stem = candidate
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ');
     if is_windows_reserved_device_name(stem) {
         candidate = format!("_{candidate}");
     }
