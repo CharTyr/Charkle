@@ -1,4 +1,4 @@
-# Charkle for iPadOS & iOS (`v1.6.1`)
+# Charkle for iPadOS & iOS (`v1.6.2`)
 
 Universal native SwiftUI + UIKit client for **iPadOS 18+** and **iOS 18+**, directly sharing [`Sources/CharkleCore`](../Sources/CharkleCore) and the lossless `/.charkle/` multi-backend bidirectional sync protocol with Charkle for macOS, Windows, Android, and Web.
 

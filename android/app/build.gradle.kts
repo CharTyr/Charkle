@@ -34,8 +34,8 @@ android {
         applicationId = "com.charkle.android"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.6.1"
+        versionCode = 4
+        versionName = "1.6.2"
 
         ndk {
             abiFilters += nativeAbis

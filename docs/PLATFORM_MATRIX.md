@@ -8,10 +8,10 @@
 
 | 平台 / 组件 | 代码目录 | 当前版本 | 底层技术栈 | 发布形态 |
 | :--- | :--- | :--- | :--- | :--- |
-| **macOS 原生端** | `Sources/` | **`v1.6.1`**（Build 15） | Swift 6.2 · SwiftUI + AppKit + Metal · `CharkleCore` | `Charkle-*-arm64.dmg` + 应用内自更新 |
-| **iOS / iPadOS 原生端** | `ios/` | **`v1.6.1`**（Build 15） | Swift 6.2 · SwiftUI + UIKit · 共享 `CharkleCore` | Xcode / TestFlight / IPA |
-| **Windows 原生端** | `windows/` | **`v1.6.1`** | Tauri v2 · Rust 1.85 (`charkle-core`) · React 19 Fluent 2 | `Charkle_*_x64-setup.exe`（NSIS）+ 应用内自更新 |
-| **Android 原生端** | `android/` | **`v1.6.1`**（versionCode 3） | Kotlin · Jetpack Compose M3 Expressive · UniFFI 共享 `charkle-core` | Debug / Release APK（arm64-v8a / x86_64） |
+| **macOS 原生端** | `Sources/` | **`v1.6.2`**（Build 16） | Swift 6.2 · SwiftUI + AppKit + Metal · `CharkleCore` | `Charkle-*-arm64.dmg` + 应用内自更新 |
+| **iOS / iPadOS 原生端** | `ios/` | **`v1.6.2`**（Build 16） | Swift 6.2 · SwiftUI + UIKit · 共享 `CharkleCore` | Xcode / TestFlight / IPA |
+| **Windows 原生端** | `windows/` | **`v1.6.2`** | Tauri v2 · Rust 1.85 (`charkle-core`) · React 19 Fluent 2 | `Charkle_*_x64-setup.exe`（NSIS）+ 应用内自更新 |
+| **Android 原生端** | `android/` | **`v1.6.2`**（versionCode 4） | Kotlin · Jetpack Compose M3 Expressive · UniFFI 共享 `charkle-core` | Debug / Release APK（arm64-v8a / x86_64） |
 | **Web / Cloudflare Workers** | `web/` | **`v1.0` + R4 / R2 演进** | TypeScript · Node.js `node:sqlite` + Hono + React 19 / Cloudflare DO + R2 | Docker 镜像 / Cloudflare Workers |
 | **浏览器扩展** | `Resources/BrowserExtension/` | **`v1.4.0`** | Manifest V3（零构建 JS）+ macOS Safari `.appex` | 随桌面包内置 / Chromium 解压加载 |
 | **Figma / FigJam 桥接** | `Resources/FigmaPlugin/` ≡ `web/figma-plugin/` | **`v1.0`** | Figma Plugin API (`dynamic-page`) | 随桌面与 Web 包内置 |
@@ -30,7 +30,7 @@
 | **文档版本历史（`历史版本`）、原生 Office/PDF 解析与多模态差异/双向合并** | ✅ | ✅ | ✅（`77ca01bc` 原生解析/FTS5/SimHash/多模态 Diff/方案 B 合并/文档工作室与视觉并排/卷帘对比 + `5dfc475` 第 5 视图 `compactList` 与历史版本弹层） | 📋 | 📋 |
 | **收件箱清理台（快捷键 / 逐张归档 / 推荐目录 / 版本栈原子性）** | ✅（`1–9` 闪电归档） | ✅（逐张归档 / 瀑布流双模） | ✅（`1–9` 闪电归档） | 🚧（手势归档 + 作品主色融合） | ✅ |
 | **统一搜图（FTS5 + 拼音 + 离线 OCR + CIELAB 筛色 + 相似图）** | ✅（Apple Vision） | ✅（Apple Vision） | ✅（WinRT OCR + 本地指纹） | 🚧（ML Kit + Rust 指纹） | ✅（FTS5 + 颜色） |
-| **快速提取主体与去除背景（Subject Cutout）** | 已实现（dev，`537e376`，Apple Vision 四模式） | 已实现（dev，`537e376`） | 📋（暂跳过） | 📋 | — |
+| **快速提取主体与去除背景（Subject Cutout）** | ✅（`v1.6.2`，Apple Vision 四模式） | ✅（`v1.6.2`） | 📋（暂跳过） | 📋 | — |
 | **Quick Look 全格式预览、左侧放大/影院模式、8 类格式规则与视觉版本对比** | ✅（同步 300pt 检查器 + 影院隐藏栏 + 非文档并排/卷帘对比） | ✅（原图缩放 + Office/差异预览 + 触屏影院模式 + 8 类格式规则 + 非文档并排/卷帘对比） | ✅（同步 300px 检查器 + 影院隐藏栏 + 视觉版本并排/卷帘对比） | 🚧（Zone B 作品主色 + 原色校对） | ✅（同步 300px 检查器） |
 | **视频书签（YouTube / B站 / 抖音）与通用网页批量提取** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **抖音社媒/视频同步（900×1440 竖卡）+ 未知平台无损容错** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | 📋 |
@@ -40,22 +40,22 @@
 | **侧栏/检查器定制（分组重排、板块显隐/默认折叠、预览调高、暗色透明图、低焦虑收件箱、标签复制、`⌃Tab`）** | ✅（全部齐备） | ✅（检查器定制与视频规格 + iPad 侧栏分组重排/预览调高 + 暗色透明图 + 标签复制 + 弱焦虑收件箱） | ✅（`f20f238` 暗色透明图、检查器折叠/预览调高与侧栏重排 + `5dfc475` 低焦虑收件箱计数、标签单击复制、折叠侧栏文件夹悬停预览、`Ctrl+Tab` 与检查器板块显隐） | 📋 | 📋 |
 | **TypeSafe Jev 零幻觉闭集自动打标（VLM 跳过加速）** | ✅ | ✅（设置页 + 单张/批量打标） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **双模情绪板工作室（自动 ⇄ 自由、便签、分组、连线、手绘）** | ✅ | ✅ | ✅ | 🚧 | ✅ |
-| **情绪板 v2 升级（Tidy v2 整理、成组落位、全节点富剪贴板、屏幕空间便签与 140ms 动效、缩放 LOD / HUD 避让、选区感知检查器）** | 已实现（dev，`e6d19b9`–`cd6a985` / `30b4a8a`） | 📋 | 已实现（dev，含 80 步语义撤销与 AI 并发修订守卫） | 📋 | 📋 |
-| **情绪板互通导出（高清 PNG / JPG / 矢量与透明底 PDF / `.charkleboard` Figma / PureRef `.pur`）** | 已实现（dev，PNG 支持透明底，PDF 与选区导出） | ✅（PNG / `.charkleboard` / `.pur`） | 已实现（dev，含透明底 PDF `/SMask`、1×/2×/3× 与选区导出） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
+| **情绪板 v2 升级（Tidy v2 整理、成组落位、全节点富剪贴板、屏幕空间便签与 140ms 动效、缩放 LOD / HUD 避让、选区感知检查器）** | ✅（`v1.6.2`） | 📋 | ✅（`v1.6.2`，含 80 步语义撤销与 AI 并发修订守卫） | 📋 | 📋 |
+| **情绪板互通导出（高清 PNG / JPG / 矢量与透明底 PDF / `.charkleboard` Figma / PureRef `.pur`）** | ✅（`v1.6.2`，PNG 支持透明底，PDF 与选区导出） | ✅（PNG / `.charkleboard` / `.pur`） | ✅（`v1.6.2`，含透明底 PDF `/SMask`、1×/2×/3× 与选区导出） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
 | **Pinterest 无限 2D 空间浏览器、托盘与按板批量导入** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | — |
 | **无 AI 全媒体智能去重（8 类媒体、保最高质量、无损合并）** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **`.eaglepack` / `.library` 素材包无损导入** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **多后端 `/.charkle/` 同步（GDrive / iCloud / WebDAV / Local + 片段 HLC 合并）** | ✅（含 `gdirect`） | ✅（含 iCloud 原生容器） | ✅（含 Win iCloud / `gdirect`） | 🚧（GDrive / WebDAV / SAF） | ✅（GDrive / WebDAV / R2） |
-| **可读原文件、旧布局迁移与缓存保护** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | 已实现（dev，`c1add8e` / `e244448`） | — |
-| **原件内容替换与同步冲突入历史版本** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | 已实现（dev，`c1add8e` / `e244448`） | — |
-| **原位外部编辑检测与自动刷新** | ✅（`v1.6.1`） | —（系统打开交接） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | —（私有原件只读交接） | — |
-| **系统打开原件、标题联动改名与本地导入复制/移动** | ✅（`v1.6.1`） | ✅（`v1.6.1`，系统打开方式与「文件」导入） | 已实现（dev，`3e26817`） | 已实现（dev，`c1add8e`） | — |
-| **连接（索引）式本地素材导入与仅云同步携带原件** | ✅（`v1.6.1`，`c1ecdbf` 同步加固） | —（移动端沙盒不适用） | 已实现（dev，`e244448` / `53b7f22`） | —（移动端沙盒不适用） | — |
-| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | ✅（`v1.6.1`） | ✅（Core 租约与单飞进度） | 已实现（dev，`3e26817` / `e244448` / `53b7f22`） | 已实现（dev，`c1add8e` / `e244448`） | — |
-| **核心层废纸篓永久删除守卫（R4：非废纸篓原子跳过 + 结构化回执 + 去重豁免）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，接入 `PermanentDeleteResult` 与 C5 文案） | 已实现（dev，`e244448` / `53b7f22`） | 已实现（dev，`e244448` / `53b7f22`） | — |
-| **素材库打开失败阻断恢复页与零写入隔离（R2：移除生产占位回退）** | ✅（`v1.6.1`，`c1ecdbf` WAL 只读探测） | ✅（`v1.6.1`，`MobileLibraryRecoveryView` D5/C6） | 已实现（dev，`e244448` / `53b7f22`） | 已实现（dev，`e244448` / `53b7f22`） | — |
-| **情绪板保存失败保稿、退避自动重试与全路径离开拦截（R1）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，全离开路径 C1–C3 / D2 + 后台刷盘 + R3 分享按项保留重试） | 已实现（dev，`e244448` / `53b7f22`） | 已实现（dev，`e244448` / `53b7f22` 基线三方合并） | — |
-| **首次启动轻量上手引导与移除预置示例种子（两屏向导 / 空库上手卡片 / 一次性情境提示）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，含移除 Swift Core 种子） | 已实现（dev，`e244448` / `53b7f22`） | 已实现（dev，`e244448`） | —（暂缓） |
+| **可读原文件、旧布局迁移与缓存保护** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | ✅（`v1.6.1`–`v1.6.2`） | ✅（`v1.6.2`） | — |
+| **原件内容替换与同步冲突入历史版本** | ✅（`v1.6.1`） | ✅（`v1.6.1`，共享 Core） | ✅（`v1.6.1`–`v1.6.2`） | ✅（`v1.6.2`） | — |
+| **原位外部编辑检测与自动刷新** | ✅（`v1.6.1`） | —（系统打开交接） | ✅（`v1.6.1`–`v1.6.2`） | —（私有原件只读交接） | — |
+| **系统打开原件、标题联动改名与本地导入复制/移动** | ✅（`v1.6.1`） | ✅（`v1.6.1`，系统打开方式与「文件」导入） | ✅（`v1.6.1`） | ✅（`v1.6.2`） | — |
+| **连接（索引）式本地素材导入与仅云同步携带原件** | ✅（`v1.6.1`–`v1.6.2` 同步加固） | —（移动端沙盒不适用） | ✅（`v1.6.1`–`v1.6.2` 同步加固） | —（移动端沙盒不适用） | — |
+| **批量原文件导出（无上限拖出 / 剪贴板拷贝与批量分享 / 云端原件单次交付 / 下载活动面板）** | ✅（`v1.6.1`） | ✅（Core 租约与单飞进度） | ✅（`v1.6.1`–`v1.6.2`） | ✅（`v1.6.2`） | — |
+| **核心层废纸篓永久删除守卫（R4：非废纸篓原子跳过 + 结构化回执 + 去重豁免）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，接入 `PermanentDeleteResult` 与 C5 文案） | ✅（`v1.6.1`–`v1.6.2`） | ✅（`v1.6.2`） | — |
+| **素材库打开失败阻断恢复页与零写入隔离（R2：移除生产占位回退）** | ✅（`v1.6.1`–`v1.6.2` WAL 只读探测） | ✅（`v1.6.1`–`v1.6.2`，`MobileLibraryRecoveryView` D5/C6） | ✅（`v1.6.1`–`v1.6.2`） | ✅（`v1.6.2`） | — |
+| **情绪板保存失败保稿、退避自动重试与全路径离开拦截（R1）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，全离开路径 C1–C3 / D2 + 后台刷盘 + R3 分享按项保留重试） | ✅（`v1.6.1`–`v1.6.2`） | ✅（`v1.6.2`，基线三方合并） | — |
+| **首次启动轻量上手引导与移除预置示例种子（两屏向导 / 空库上手卡片 / 一次性情境提示）** | ✅（`v1.6.1`） | ✅（`v1.6.1`，含移除 Swift Core 种子） | ✅（`v1.6.1`–`v1.6.2`） | ✅（`v1.6.2`） | —（暂缓） |
 | **平台原生零摩擦采集** | ✅（3 档刘海浮窗 + 全局截图/剪贴板） | ✅（Share Extension + 相册/相机） | ✅（顶边抽屉 + OLE 拖出 + 全局截图） | 🚧（ShareActivity + 磁贴 + 微件） | ✅（浏览器扩展 / 拖拽） |
 | **同机免密浏览器扩展桥接（7 平台社媒批量采集，含抖音 `v1.4.0`）** | ✅（Safari + Chromium） | — | ✅（Chromium / Edge） | — | ✅（REST Token 连接） |
 | **Pure MCP v2（10 工具双通道 `stdio` + Streamable HTTP + `rollback_run`）** | ✅（`charkle-cli`） | — | ✅（`charkle-cli.exe`） | — | 🚧（见 Pure MCP v2 任务单） |
