@@ -369,28 +369,42 @@ export const useSyncAIStore = create<SyncAIState>((set, get) => ({
     set({ errorMessage: null });
     try {
       const base: DriveSyncConfig = get().syncConfig ?? (await transport.syncConfig());
-      const existing = resolveBackends(base);
-      const remaining = existing.filter((b) => b.id !== backendId);
-      if (remaining.length === 0) {
-        const msg = '至少保留一个存储后端。';
-        set({ errorMessage: msg });
-        return false;
-      }
-      if (!remaining.some((b) => b.isPrimary)) {
-        remaining[0] = { ...remaining[0], isPrimary: true, isEnabled: true };
-      }
-      const nextCfg = synchronizePrimaryFields({ ...base, backends: remaining });
-      await transport.saveSyncConfig(nextCfg);
-      const syncStatus = await transport.syncStatus();
-      set({
+      const target = resolveBackends(base).find((b) => b.id === backendId);
+      const targetLabel = target?.name?.trim() || (target ? target.mode : '');
+      const nextCfg = await transport.removeSyncBackend(backendId);
+      const [syncStatus, authState] = await Promise.all([
+        transport.syncStatus(),
+        transport.getSyncAuthState().catch(() => null),
+      ]);
+      const revertedToLocalOnly =
+        nextCfg.mode === 'localOnly' &&
+        resolveBackends(nextCfg).every((b) => b.mode === 'localOnly');
+      const message = revertedToLocalOnly
+        ? targetLabel
+          ? `已删除同步后端「${targetLabel}」，已切回纯本地模式`
+          : '已删除同步后端，已切回纯本地模式'
+        : targetLabel
+          ? `已删除同步后端「${targetLabel}」`
+          : '已删除同步后端';
+      set((s) => ({
         syncConfig: nextCfg,
         syncStatus,
-        statusMessage: '已移除同步后端',
+        hasWebdavPassword: authState?.hasWebdavPassword ?? s.hasWebdavPassword,
+        lastSyncReport: revertedToLocalOnly ? null : s.lastSyncReport,
+        statusMessage: message,
+      }));
+      useCoordinatorStore.getState().pushToast({
+        message,
+        tone: 'success',
       });
       return true;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ errorMessage: msg });
+      useCoordinatorStore.getState().pushToast({
+        message: `删除同步后端失败：${msg}`,
+        tone: 'error',
+      });
       return false;
     }
   },

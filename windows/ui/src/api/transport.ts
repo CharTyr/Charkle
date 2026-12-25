@@ -53,6 +53,7 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
   }
 }
 import {
+  LEGACY_PRIMARY_BACKEND_ID,
   areMediaKindsStackCompatible,
   backendLocationSummary,
   computeOriginalFileNameForTitle,
@@ -466,6 +467,7 @@ export interface CharkleTransport {
     webdavPassword?: string | null,
   ): Promise<BackendTestResultDto>;
   syncBackend(backendId: string): Promise<SyncReport>;
+  removeSyncBackend(backendId: string): Promise<DriveSyncConfig>;
 
   // Window Chrome & Snap Layouts
   setWindowTheme(isDark: boolean): Promise<WindowSurfaceState>;
@@ -1243,6 +1245,10 @@ export class TauriTransport implements CharkleTransport {
 
   syncBackend(backendId: string): Promise<SyncReport> {
     return invoke('sync_backend', { backendId });
+  }
+
+  removeSyncBackend(backendId: string): Promise<DriveSyncConfig> {
+    return invoke('remove_sync_backend', { backendId });
   }
 
   setWindowTheme(isDark: boolean): Promise<WindowSurfaceState> {
@@ -4079,6 +4085,70 @@ export class InMemoryMockTransport implements CharkleTransport {
     };
   }
 
+  async removeSyncBackend(backendId: string): Promise<DriveSyncConfig> {
+    const existing = resolveBackends(this.syncCfg);
+    const removed = existing.find((b) => b.id === backendId);
+    if (!removed) {
+      throw new Error('未找到指定的同步后端。');
+    }
+    if (existing.length === 1 && removed.mode === 'localOnly') {
+      throw new Error('当前已是纯本地素材库，没有可删除的同步后端。');
+    }
+    const remaining = existing.filter((b) => b.id !== backendId);
+    let next: DriveSyncConfig;
+    if (remaining.length === 0) {
+      next = {
+        ...this.syncCfg,
+        mode: 'localOnly',
+        backends: [],
+        rootFolderName: 'Charkle',
+        sharedFolderURLOrID: '',
+        selectedGDirectAccount: null,
+        iCloudFolderName: 'Charkle',
+        iCloudCustomFolderPath: '',
+        webDAVServerURL: '',
+        webDAVUsername: '',
+        webDAVRemotePath: '/Charkle',
+      };
+    } else {
+      if (!remaining.some((b) => b.isPrimary)) {
+        const promoteIdx = remaining.findIndex((b) => b.isEnabled);
+        const targetIdx = promoteIdx >= 0 ? promoteIdx : 0;
+        remaining[targetIdx] = { ...remaining[targetIdx], isPrimary: true };
+      }
+      next = synchronizePrimaryFields({ ...this.syncCfg, backends: remaining });
+      if (next.backends && next.backends.length === 1 && next.backends[0].mode === 'localOnly') {
+        next = { ...next, backends: [] };
+      }
+      const remainingResolved = resolveBackends(next);
+      if (
+        !remainingResolved.some(
+          (b) => b.mode === 'directAPIWithGDirect' || b.mode === 'gdirectMount',
+        )
+      ) {
+        next = { ...next, sharedFolderURLOrID: '', selectedGDirectAccount: null };
+      }
+      if (!remainingResolved.some((b) => b.mode === 'iCloudDrive')) {
+        next = { ...next, iCloudCustomFolderPath: '' };
+      }
+      if (!remainingResolved.some((b) => b.mode === 'webDAV')) {
+        next = { ...next, webDAVServerURL: '', webDAVUsername: '', webDAVRemotePath: '/Charkle' };
+      }
+    }
+    this.syncCfg = next;
+    this.mockBackendLastSynced.delete(backendId);
+    if (removed.mode === 'webDAV') {
+      this.mockBackendWebdavPasswords.delete(backendId);
+      if (
+        removed.id === LEGACY_PRIMARY_BACKEND_ID &&
+        !resolveBackends(next).some((b) => b.mode === 'webDAV' && b.id === LEGACY_PRIMARY_BACKEND_ID)
+      ) {
+        this.mockHasWebdavPassword = false;
+      }
+    }
+    return this.syncConfig();
+  }
+
   public mockSystemAccentHex: string | null = '#0078D4';
   public mockDesktopBackdropHex: string | null = '#2E6E6B';
   private surfaceListeners = new Set<(state: WindowSurfaceState) => void>();
@@ -5119,6 +5189,7 @@ export class InMemoryMockTransport implements CharkleTransport {
   public mockAppPreferences: AppPreferences = {
     localImportMode: 'ask',
     renameFileWithTitle: 'ask',
+    autostartSilent: true,
   };
   public mockClipboardFilePaths: string[] = [];
   public mockMainDropModifierOverride: LocalImportMode | null = null;

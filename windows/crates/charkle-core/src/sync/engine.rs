@@ -422,6 +422,44 @@ impl DriveSyncEngine {
         }
     }
 
+    /// Reconciles in-memory `SyncStatus` after sync configuration or backend list changes
+    /// while idle/errored, pruning removed backend statuses and clearing stale error state.
+    pub fn reconcile_after_config_change_if_idle(
+        &self,
+        active_mode: DriveTransportMode,
+        backend_statuses: Vec<SyncBackendStatus>,
+        clear_error: bool,
+        clear_last_synced_at: bool,
+    ) {
+        self.clear_fast_path_sessions();
+        let mut updated_snapshot = None;
+        if let Ok(mut guard) = self.status.try_write() {
+            if matches!(guard.phase, SyncPhase::Idle | SyncPhase::Error(_)) {
+                guard.active_mode = active_mode;
+                guard.backend_statuses = backend_statuses;
+                if let Some(ref account) = guard.account {
+                    if !account.matches_mode(active_mode) {
+                        guard.account = None;
+                    }
+                }
+                if clear_error {
+                    guard.last_error = None;
+                    guard.current_detail = None;
+                    if matches!(guard.phase, SyncPhase::Error(_)) {
+                        guard.phase = SyncPhase::Idle;
+                    }
+                }
+                if clear_last_synced_at {
+                    guard.last_synced_at = None;
+                }
+                updated_snapshot = Some(guard.clone());
+            }
+        }
+        if let Some(snapshot) = updated_snapshot {
+            self.broadcast(&snapshot);
+        }
+    }
+
     pub async fn update_signed_in_account(
         &self,
         account: Option<DriveAccountInfo>,

@@ -5659,15 +5659,49 @@ impl LiveCharkleEngine {
         }
         config.shared_folder_url_or_id = config.shared_folder_url_or_id.trim().to_string();
         config.auto_sync_interval_seconds = config.auto_sync_interval_seconds.max(0);
-        let previous_mode = self.sync_config().mode;
+        let previous_config = self.sync_config();
+        let previous_mode = previous_config.mode;
+        let previous_backends: HashSet<(Uuid, DriveTransportMode)> = previous_config
+            .resolved_backends()
+            .into_iter()
+            .map(|b| (b.id, b.mode))
+            .collect();
         self.db.set_state("driveConfig", Some(&config))?;
         self.sync.clear_fast_path_sessions();
 
-        // Prevent a stale account from another backend (such as LocalFolderTransport's
-        // local directory path) from leaking across mode switches.
-        if previous_mode != config.mode {
-            self.sync.clear_mismatched_account_if_idle(config.mode);
-            if let Ok(Some(mut persisted)) = self.db.state::<SyncStatus>("lastSyncStatus") {
+        let current_backends: HashSet<(Uuid, DriveTransportMode)> = config
+            .resolved_backends()
+            .into_iter()
+            .map(|b| (b.id, b.mode))
+            .collect();
+        let backends_changed = previous_backends != current_backends;
+
+        // Prevent stale accounts, removed backend rows, or old errors from leaking across
+        // mode switches or sync backend removals.
+        if previous_mode != config.mode || backends_changed {
+            let persisted_before: Option<SyncStatus> =
+                self.db.state("lastSyncStatus").ok().flatten();
+            let live_statuses = persisted_before
+                .as_ref()
+                .map(|s| s.backend_statuses.as_slice())
+                .unwrap_or(&[]);
+            let pruned_statuses = self.merged_backend_statuses(&config, live_statuses);
+            let _ = self
+                .db
+                .set_state("backendSyncStatuses", Some(&pruned_statuses));
+
+            let switched_to_local_only = config.mode == DriveTransportMode::LocalOnly
+                && config.enabled_cloud_backends().is_empty();
+            let has_remaining_error = pruned_statuses.iter().any(|st| st.last_error.is_some());
+            let should_clear_error = switched_to_local_only || !has_remaining_error;
+
+            self.sync.reconcile_after_config_change_if_idle(
+                config.mode,
+                pruned_statuses.clone(),
+                should_clear_error,
+                switched_to_local_only,
+            );
+            if let Some(mut persisted) = persisted_before {
                 persisted.active_mode = config.mode;
                 if persisted
                     .account
@@ -5676,8 +5710,17 @@ impl LiveCharkleEngine {
                 {
                     persisted.account = None;
                 }
-                persisted.backend_statuses =
-                    self.merged_backend_statuses(&config, &persisted.backend_statuses);
+                if should_clear_error {
+                    persisted.last_error = None;
+                    persisted.current_detail = None;
+                    if matches!(persisted.phase, SyncPhase::Error(_)) {
+                        persisted.phase = SyncPhase::Idle;
+                    }
+                }
+                if switched_to_local_only {
+                    persisted.last_synced_at = None;
+                }
+                persisted.backend_statuses = pruned_statuses;
                 let _ = self.db.set_state("lastSyncStatus", Some(&persisted));
             }
         }
@@ -5685,6 +5728,127 @@ impl LiveCharkleEngine {
             self.stop_auto_sync();
         }
         Ok(())
+    }
+
+    /// Removes a configured sync backend by ID (including the last cloud backend, which
+    /// cleanly reverts storage to pure local mode without touching local or remote files).
+    pub async fn remove_sync_backend(&self, backend_id: Uuid) -> CoreResult<DriveSyncConfig> {
+        if self.is_migrating.load(Ordering::SeqCst) {
+            return Err(CoreError::InvalidOperation(
+                "当前正在执行存储迁移，请等待迁移完成后再删除同步后端。".to_string(),
+            ));
+        }
+        let Ok(_sync_guard) = self.sync_run_lock.try_lock() else {
+            return Err(CoreError::InvalidOperation(
+                "当前正在同步素材库，请等待同步完成后再删除同步后端。".to_string(),
+            ));
+        };
+        if self.is_migrating.load(Ordering::SeqCst) {
+            return Err(CoreError::InvalidOperation(
+                "当前正在执行存储迁移，请等待迁移完成后再删除同步后端。".to_string(),
+            ));
+        }
+
+        let base = self.sync_config();
+        let existing = base.resolved_backends();
+        let Some(removed) = existing.iter().find(|b| b.id == backend_id).cloned() else {
+            return Err(CoreError::NotConfigured(
+                "未找到指定的同步后端。".to_string(),
+            ));
+        };
+
+        if existing.len() == 1 && removed.mode == DriveTransportMode::LocalOnly {
+            return Err(CoreError::InvalidOperation(
+                "当前已是纯本地素材库，没有可删除的同步后端。".to_string(),
+            ));
+        }
+
+        let mut remaining: Vec<SyncBackendProfile> = existing
+            .into_iter()
+            .filter(|b| b.id != backend_id)
+            .collect();
+
+        let mut next = base.clone();
+        if remaining.is_empty() {
+            next.mode = DriveTransportMode::LocalOnly;
+            next.backends = Vec::new();
+            next.root_folder_name = "Charkle".to_string();
+            next.shared_folder_url_or_id = String::new();
+            next.selected_gdirect_account = None;
+            next.icloud_folder_name = "Charkle".to_string();
+            next.icloud_custom_folder_path = String::new();
+            next.webdav_server_url = String::new();
+            next.webdav_username = String::new();
+            next.webdav_remote_path = "/Charkle".to_string();
+        } else {
+            if !remaining.iter().any(|b| b.is_primary) {
+                let promote_idx = remaining.iter().position(|b| b.is_enabled).unwrap_or(0);
+                remaining[promote_idx].is_primary = true;
+            }
+            next.backends = remaining;
+            next.synchronize_primary_fields();
+            if next.backends.len() == 1 && next.backends[0].mode == DriveTransportMode::LocalOnly {
+                next.backends.clear();
+            }
+            let remaining_resolved = next.resolved_backends();
+            let has_google = remaining_resolved.iter().any(|b| {
+                matches!(
+                    b.mode,
+                    DriveTransportMode::DirectApiWithGDirect | DriveTransportMode::GDirectMount
+                )
+            });
+            let has_icloud = remaining_resolved
+                .iter()
+                .any(|b| b.mode == DriveTransportMode::ICloudDrive);
+            let has_webdav = remaining_resolved
+                .iter()
+                .any(|b| b.mode == DriveTransportMode::WebDav);
+            if !has_google {
+                next.shared_folder_url_or_id = String::new();
+                next.selected_gdirect_account = None;
+            }
+            if !has_icloud {
+                next.icloud_custom_folder_path = String::new();
+            }
+            if !has_webdav {
+                next.webdav_server_url = String::new();
+                next.webdav_username = String::new();
+                next.webdav_remote_path = "/Charkle".to_string();
+            }
+        }
+
+        self.save_sync_config(next.clone())?;
+
+        // Clean up any per-backend WebDAV password stored in the OS credential vault.
+        if removed.mode == DriveTransportMode::WebDav {
+            let key = Self::backend_webdav_password_key(removed.id);
+            let still_used_by_remaining = next.resolved_backends().iter().any(|b| {
+                b.mode == DriveTransportMode::WebDav
+                    && Self::backend_webdav_password_key(b.id) == key
+            });
+            if !still_used_by_remaining {
+                let _ = self.vault.delete_secret(&key).await;
+            }
+        }
+
+        // Remove per-backend secondary sync tracking keys for deleted non-legacy profiles.
+        if removed.id != SyncBackendProfile::LEGACY_PRIMARY_ID {
+            let id_str = format_swift_uuid(&removed.id);
+            let _ = self
+                .db
+                .set_state::<String>(&format!("backend.activeScope.{id_str}"), None);
+            let _ = self
+                .db
+                .set_state::<String>(&format!("backend.opCursor.{id_str}"), None);
+            let _ = self
+                .db
+                .set_state::<String>(&format!("backend.remoteAssets.{id_str}"), None);
+            let _ = self
+                .db
+                .set_state::<String>(&format!("backend.remoteFolders.{id_str}"), None);
+        }
+
+        Ok(self.sync_config())
     }
 
     fn merged_backend_statuses(
@@ -5711,6 +5875,7 @@ impl LiveCharkleEngine {
             .map(|profile| {
                 let mut entry = by_id
                     .remove(&profile.id)
+                    .filter(|existing| existing.mode == profile.mode)
                     .unwrap_or_else(|| SyncBackendStatus::from_profile(&profile));
                 entry.name = profile.display_name();
                 entry.mode = profile.mode;
@@ -10011,5 +10176,183 @@ mod tests {
         // Explicit manual cache clear still evicts unpinned cache when requested by the user
         let _ = engine.evict_cache_now().unwrap();
         assert!(!paths[0].is_file());
+    }
+
+    #[tokio::test]
+    async fn remove_sync_backend_reverts_last_cloud_backend_to_local_and_clears_stale_errors() {
+        let dir = tempdir().unwrap();
+        let engine = LiveCharkleEngine::open(dir.path()).unwrap();
+
+        let google_profile = SyncBackendProfile {
+            id: SyncBackendProfile::LEGACY_PRIMARY_ID,
+            name: "Google Drive".to_string(),
+            mode: DriveTransportMode::DirectApiWithGDirect,
+            is_enabled: false,
+            is_primary: true,
+            root_folder_name: "StudioLib".to_string(),
+            shared_folder_url_or_id: "1AbCdEfGhIjKlMnOpQrStUv".to_string(),
+            mount_path: "G:\\".to_string(),
+            selected_gdirect_account: Some("designer@example.com".to_string()),
+            use_gdirect_ip_acceleration: true,
+            icloud_folder_name: "Charkle".to_string(),
+            icloud_custom_folder_path: String::new(),
+            icloud_container_identifier: String::new(),
+            webdav_server_url: String::new(),
+            webdav_username: String::new(),
+            webdav_remote_path: "/Charkle".to_string(),
+            local_library_path: "D:\\CharkleLocal".to_string(),
+        };
+        let cfg = DriveSyncConfig {
+            local_library_path: "D:\\CharkleLocal".to_string(),
+            auto_sync_interval_seconds: 300,
+            backends: vec![google_profile.clone()],
+            ..DriveSyncConfig::default()
+        };
+        engine.save_sync_config(cfg).unwrap();
+
+        // Simulate stale invalid_grant error in both backendSyncStatuses and lastSyncStatus
+        let mut errored_backend = SyncBackendStatus::from_profile(&google_profile);
+        errored_backend.last_error =
+            Some(r#"HTTP error (400): { "error": "invalid_grant" }"#.to_string());
+        engine
+            .db
+            .set_state("backendSyncStatuses", Some(&vec![errored_backend.clone()]))
+            .unwrap();
+        engine
+            .sync
+            .update_backend_statuses(
+                vec![errored_backend],
+                Some(DriveTransportMode::DirectApiWithGDirect),
+                Some(SyncPhase::Error(
+                    r#"HTTP error (400): { "error": "invalid_grant" }"#.to_string(),
+                )),
+                None,
+                None,
+                Some(Some(
+                    r#"HTTP error (400): { "error": "invalid_grant" }"#.to_string(),
+                )),
+                false,
+            )
+            .await;
+
+        let updated = engine
+            .remove_sync_backend(SyncBackendProfile::LEGACY_PRIMARY_ID)
+            .await
+            .expect("removing the last cloud backend must succeed");
+        assert_eq!(updated.mode, DriveTransportMode::LocalOnly);
+        assert!(updated.backends.is_empty());
+        assert_eq!(updated.local_library_path, "D:\\CharkleLocal");
+        assert_eq!(updated.auto_sync_interval_seconds, 300);
+        assert!(updated.shared_folder_url_or_id.is_empty());
+        assert!(updated.selected_gdirect_account.is_none());
+
+        let status = engine.sync_status().await;
+        assert_eq!(status.active_mode, DriveTransportMode::LocalOnly);
+        assert!(matches!(status.phase, SyncPhase::Idle));
+        assert!(status.last_error.is_none());
+        assert!(status.account.is_none());
+        assert!(status
+            .backend_statuses
+            .iter()
+            .all(|s| s.last_error.is_none()));
+
+        // Re-enabling Google Drive must NEVER resurrect the old invalid_grant error.
+        let mut reenabled = updated.clone();
+        reenabled.mode = DriveTransportMode::DirectApiWithGDirect;
+        reenabled.backends.clear();
+        engine.save_sync_config(reenabled).unwrap();
+        let after_reenable = engine.sync_status().await;
+        assert!(after_reenable.last_error.is_none());
+        assert!(after_reenable
+            .backend_statuses
+            .iter()
+            .all(|s| s.last_error.is_none()));
+
+        // Removing the sole default LocalOnly storage is rejected cleanly.
+        engine
+            .save_sync_config(DriveSyncConfig {
+                mode: DriveTransportMode::LocalOnly,
+                ..DriveSyncConfig::default()
+            })
+            .unwrap();
+        let err = engine
+            .remove_sync_backend(SyncBackendProfile::LEGACY_PRIMARY_ID)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("纯本地素材库"));
+    }
+
+    #[tokio::test]
+    async fn remove_sync_backend_promotes_remaining_and_cleans_webdav_secret() {
+        let dir = tempdir().unwrap();
+        let engine = LiveCharkleEngine::open(dir.path()).unwrap();
+
+        let webdav_id = Uuid::new_v4();
+        let icloud_id = Uuid::new_v4();
+        let google_profile = SyncBackendProfile {
+            id: SyncBackendProfile::LEGACY_PRIMARY_ID,
+            name: "Google Drive".to_string(),
+            mode: DriveTransportMode::DirectApiWithGDirect,
+            is_enabled: true,
+            is_primary: true,
+            ..SyncBackendProfile::default()
+        };
+        let webdav_profile = SyncBackendProfile {
+            id: webdav_id,
+            name: "坚果云备份".to_string(),
+            mode: DriveTransportMode::WebDav,
+            is_enabled: true,
+            is_primary: false,
+            webdav_server_url: "https://dav.example.com/dav/".to_string(),
+            webdav_username: "user@example.com".to_string(),
+            webdav_remote_path: "/Charkle".to_string(),
+            ..SyncBackendProfile::default()
+        };
+        let icloud_profile = SyncBackendProfile {
+            id: icloud_id,
+            name: "iCloud 镜像".to_string(),
+            mode: DriveTransportMode::ICloudDrive,
+            is_enabled: true,
+            is_primary: false,
+            icloud_folder_name: "CharkleMirror".to_string(),
+            ..SyncBackendProfile::default()
+        };
+
+        let cfg = DriveSyncConfig {
+            backends: vec![google_profile, webdav_profile, icloud_profile],
+            ..DriveSyncConfig::default()
+        };
+        engine.save_sync_config(cfg).unwrap();
+        engine
+            .save_backend_webdav_password(webdav_id, "app-secret-xyz")
+            .await
+            .unwrap();
+        assert!(engine.has_backend_webdav_password(webdav_id).await);
+
+        let webdav_scope_key = format!("backend.activeScope.{}", format_swift_uuid(&webdav_id));
+        engine
+            .db
+            .set_state(&webdav_scope_key, Some(&"scope-1".to_string()))
+            .unwrap();
+
+        // Remove secondary WebDAV backend -> cleans up vault secret and tracking state
+        let after_webdav_removed = engine.remove_sync_backend(webdav_id).await.unwrap();
+        assert_eq!(after_webdav_removed.backends.len(), 2);
+        assert!(!engine.has_backend_webdav_password(webdav_id).await);
+        assert!(engine
+            .db
+            .state::<String>(&webdav_scope_key)
+            .unwrap()
+            .is_none());
+
+        // Remove primary Google Drive -> promotes remaining enabled iCloud backend
+        let after_google_removed = engine
+            .remove_sync_backend(SyncBackendProfile::LEGACY_PRIMARY_ID)
+            .await
+            .unwrap();
+        assert_eq!(after_google_removed.backends.len(), 1);
+        assert_eq!(after_google_removed.backends[0].id, icloud_id);
+        assert!(after_google_removed.backends[0].is_primary);
+        assert_eq!(after_google_removed.mode, DriveTransportMode::ICloudDrive);
     }
 }

@@ -1382,6 +1382,13 @@ pub fn set_app_preferences(
     if let Ok(mut guard) = state.app_preferences.lock() {
         *guard = preferences;
     }
+    #[cfg(target_os = "windows")]
+    {
+        use tauri_plugin_autostart::ManagerExt as AutostartManagerExt;
+        if preferences.autostart_silent && app.autolaunch().is_enabled().unwrap_or(false) {
+            let _ = app.autolaunch().enable();
+        }
+    }
     let _ = app.emit("app:preferences-changed", preferences);
     Ok(preferences)
 }

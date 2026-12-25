@@ -177,15 +177,31 @@ impl ShelfSettings {
     }
 }
 
+fn default_autostart_silent() -> bool {
+    true
+}
+
 /// Shared Rust-persisted user preferences readable by both WebView windows and native
-/// background entrypoints (Drop Shelf OLE drops, global clipboard hotkeys).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// background entrypoints (Drop Shelf OLE drops, global clipboard hotkeys, silent autostart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
     #[serde(default)]
     pub local_import_mode: LocalImportMode,
     #[serde(default)]
     pub rename_file_with_title: RenameFileWithTitleMode,
+    #[serde(default = "default_autostart_silent")]
+    pub autostart_silent: bool,
+}
+
+impl Default for AppPreferences {
+    fn default() -> Self {
+        Self {
+            local_import_mode: LocalImportMode::default(),
+            rename_file_with_title: RenameFileWithTitleMode::default(),
+            autostart_silent: default_autostart_silent(),
+        }
+    }
 }
 
 impl AppPreferences {
@@ -203,6 +219,95 @@ impl AppPreferences {
             write_json_atomic(&path, &json);
         }
     }
+}
+
+/// Returns `true` when process arguments contain the Windows login autostart flag (`--autostart`).
+pub fn has_autostart_launch_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter()
+        .skip(1)
+        .any(|arg| arg.as_ref().trim().eq_ignore_ascii_case("--autostart"))
+}
+
+/// Returns `true` when process arguments explicitly request a background/silent launch
+/// (`--silent` or `--background`).
+pub fn has_explicit_silent_launch_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|arg| {
+        let trimmed = arg.as_ref().trim();
+        trimmed.eq_ignore_ascii_case("--silent") || trimmed.eq_ignore_ascii_case("--background")
+    })
+}
+
+/// Returns `true` when launch arguments contain a `charkle://` deep link that targets the
+/// main window (`openAsset`, `openFolder`, or `openBoard`).
+pub fn has_main_window_deep_link_arg<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().skip(1).any(|arg| {
+        matches!(
+            parse_deep_link(arg.as_ref()),
+            Some(
+                DeepLinkPayload::OpenAsset { .. }
+                    | DeepLinkPayload::OpenFolder { .. }
+                    | DeepLinkPayload::OpenBoard { .. }
+            )
+        )
+    })
+}
+
+/// Decides whether cold start should stay hidden in the Windows system tray without popping up
+/// or focusing the `"main"` window.
+///
+/// Safety guarantees:
+/// - Never suppresses the main window when startup entered `Recovery` (`!startup_ready`).
+/// - Never suppresses the main window if the system tray failed to initialize (`!tray_active`).
+/// - Never suppresses the main window if a main-window `charkle://` deep link was passed.
+pub fn should_start_silently_from_launch_args<I, S>(
+    args: I,
+    autostart_silent: bool,
+    startup_ready: bool,
+    tray_active: bool,
+) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if !startup_ready || !tray_active {
+        return false;
+    }
+    let collected: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string())
+        .collect();
+    if has_main_window_deep_link_arg(&collected) {
+        return false;
+    }
+    has_explicit_silent_launch_arg(&collected)
+        || (autostart_silent && has_autostart_launch_arg(&collected))
+}
+
+/// Decides whether a secondary single-instance invocation (with no deep links) should skip
+/// popping up the `"main"` window because it was triggered as a silent/autostart launch.
+pub fn should_suppress_secondary_instance_focus<I, S>(args: I, autostart_silent: bool) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let collected: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_string())
+        .collect();
+    has_explicit_silent_launch_arg(&collected)
+        || (autostart_silent && has_autostart_launch_arg(&collected))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2806,5 +2911,120 @@ mod tests {
         assert_eq!(link_tone, "success");
         assert!(link_msg.contains("已收入「项目A」(3 项)"));
         assert!(link_msg.contains("已连接"));
+    }
+
+    #[test]
+    fn app_preferences_autostart_silent_defaults_true_and_round_trips() {
+        // Legacy app-preferences.json without `autostartSilent` must default to true
+        // so existing autostart users get silent background startup automatically.
+        let legacy: AppPreferences =
+            serde_json::from_str(r#"{"localImportMode":"copy","renameFileWithTitle":"always"}"#)
+                .expect("decode legacy AppPreferences");
+        assert!(legacy.autostart_silent);
+        assert_eq!(legacy.local_import_mode, LocalImportMode::Copy);
+        assert_eq!(
+            legacy.rename_file_with_title,
+            RenameFileWithTitleMode::Always
+        );
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let custom = AppPreferences {
+            local_import_mode: LocalImportMode::Move,
+            rename_file_with_title: RenameFileWithTitleMode::Ask,
+            autostart_silent: false,
+        };
+        custom.save(tmp.path());
+        let loaded = AppPreferences::load(tmp.path());
+        assert_eq!(loaded, custom);
+        assert!(!loaded.autostart_silent);
+    }
+
+    #[test]
+    fn silent_background_launch_respects_flags_preference_recovery_tray_and_deep_links() {
+        // Normal manual launch -> show main window
+        assert!(!should_start_silently_from_launch_args(
+            ["Charkle.exe"],
+            true,
+            true,
+            true
+        ));
+        // Windows autostart with silent preference ON -> stay hidden in tray
+        assert!(should_start_silently_from_launch_args(
+            ["Charkle.exe", "--autostart"],
+            true,
+            true,
+            true
+        ));
+        // Case-insensitive flag handling
+        assert!(should_start_silently_from_launch_args(
+            ["Charkle.exe", "--AUTOSTART"],
+            true,
+            true,
+            true
+        ));
+        // Windows autostart with silent preference OFF -> show main window
+        assert!(!should_start_silently_from_launch_args(
+            ["Charkle.exe", "--autostart"],
+            false,
+            true,
+            true
+        ));
+        // Explicit --silent / --background flags always launch silently when healthy
+        assert!(should_start_silently_from_launch_args(
+            ["Charkle.exe", "--silent"],
+            false,
+            true,
+            true
+        ));
+        assert!(should_start_silently_from_launch_args(
+            ["Charkle.exe", "--background"],
+            false,
+            true,
+            true
+        ));
+        // Safety nets: Recovery mode or missing tray MUST show main window
+        assert!(!should_start_silently_from_launch_args(
+            ["Charkle.exe", "--autostart"],
+            true,
+            false,
+            true
+        ));
+        assert!(!should_start_silently_from_launch_args(
+            ["Charkle.exe", "--autostart"],
+            true,
+            true,
+            false
+        ));
+        // Deep links targeting main window override silent startup; shelf/capture do not
+        assert!(!should_start_silently_from_launch_args(
+            ["Charkle.exe", "--autostart", "charkle://open/asset/123"],
+            true,
+            true,
+            true
+        ));
+        assert!(should_start_silently_from_launch_args(
+            ["Charkle.exe", "--autostart", "charkle://shelf"],
+            true,
+            true,
+            true
+        ));
+
+        // Secondary single-instance focus suppression
+        assert!(!should_suppress_secondary_instance_focus(
+            ["Charkle.exe"],
+            true
+        ));
+        assert!(should_suppress_secondary_instance_focus(
+            ["Charkle.exe", "--autostart"],
+            true
+        ));
+        assert!(!should_suppress_secondary_instance_focus(
+            ["Charkle.exe", "--autostart"],
+            false
+        ));
+        assert!(should_suppress_secondary_instance_focus(
+            ["Charkle.exe", "--silent"],
+            false
+        ));
     }
 }

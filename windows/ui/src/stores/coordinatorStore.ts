@@ -437,6 +437,7 @@ export interface CoordinatorState {
   destinationClearSearchNonce: number;
   localImportMode: LocalImportMode;
   renameFileWithTitle: RenameFileWithTitleMode;
+  autostartSilent: boolean;
   appPreferencesLoaded: boolean;
   localImportPrompt: LocalImportPromptState | null;
   toasts: ToastItem[];
@@ -562,6 +563,7 @@ export interface CoordinatorState {
   loadAppPreferences: () => Promise<AppPreferences>;
   setLocalImportMode: (mode: LocalImportMode) => Promise<void>;
   setRenameFileWithTitle: (mode: RenameFileWithTitleMode) => Promise<void>;
+  setAutostartSilent: (enabled: boolean) => Promise<void>;
   applyAppPreferencesFromEvent: (prefs: AppPreferences) => void;
   promptLocalImportMode: (count: number, movableCount: number, linkableCount: number) => Promise<LocalImportPromptChoice>;
   resolveLocalImportPrompt: (choice: LocalImportPromptChoice) => void;
@@ -633,6 +635,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   destinationClearSearchNonce: 0,
   localImportMode: 'ask',
   renameFileWithTitle: 'ask',
+  autostartSilent: true,
   appPreferencesLoaded: false,
   localImportPrompt: null,
   toasts: [],
@@ -1724,16 +1727,19 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
   async loadAppPreferences() {
     try {
       const prefs = await getTransport().getAppPreferences();
+      const autostartSilent = prefs.autostartSilent ?? true;
       set({
         localImportMode: prefs.localImportMode,
         renameFileWithTitle: prefs.renameFileWithTitle,
+        autostartSilent,
         appPreferencesLoaded: true,
       });
-      return prefs;
+      return { ...prefs, autostartSilent };
     } catch {
       const fallback: AppPreferences = {
         localImportMode: get().localImportMode,
         renameFileWithTitle: get().renameFileWithTitle,
+        autostartSilent: get().autostartSilent,
       };
       set({ appPreferencesLoaded: true });
       return fallback;
@@ -1744,6 +1750,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     const next: AppPreferences = {
       localImportMode: mode,
       renameFileWithTitle: get().renameFileWithTitle,
+      autostartSilent: get().autostartSilent,
     };
     set({ localImportMode: mode, appPreferencesLoaded: true });
     try {
@@ -1751,6 +1758,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       set({
         localImportMode: saved.localImportMode,
         renameFileWithTitle: saved.renameFileWithTitle,
+        autostartSilent: saved.autostartSilent ?? next.autostartSilent,
       });
     } catch {
       // Keep optimistic state if transport is unavailable
@@ -1761,6 +1769,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     const next: AppPreferences = {
       localImportMode: get().localImportMode,
       renameFileWithTitle: mode,
+      autostartSilent: get().autostartSilent,
     };
     set({ renameFileWithTitle: mode, appPreferencesLoaded: true });
     try {
@@ -1768,6 +1777,26 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
       set({
         localImportMode: saved.localImportMode,
         renameFileWithTitle: saved.renameFileWithTitle,
+        autostartSilent: saved.autostartSilent ?? next.autostartSilent,
+      });
+    } catch {
+      // Keep optimistic state if transport is unavailable
+    }
+  },
+
+  async setAutostartSilent(enabled) {
+    const next: AppPreferences = {
+      localImportMode: get().localImportMode,
+      renameFileWithTitle: get().renameFileWithTitle,
+      autostartSilent: enabled,
+    };
+    set({ autostartSilent: enabled, appPreferencesLoaded: true });
+    try {
+      const saved = await getTransport().setAppPreferences(next);
+      set({
+        localImportMode: saved.localImportMode,
+        renameFileWithTitle: saved.renameFileWithTitle,
+        autostartSilent: saved.autostartSilent ?? enabled,
       });
     } catch {
       // Keep optimistic state if transport is unavailable
@@ -1778,6 +1807,7 @@ export const useCoordinatorStore = create<CoordinatorState>((set, get) => ({
     set({
       localImportMode: prefs.localImportMode,
       renameFileWithTitle: prefs.renameFileWithTitle,
+      autostartSilent: prefs.autostartSilent ?? true,
       appPreferencesLoaded: true,
     });
   },

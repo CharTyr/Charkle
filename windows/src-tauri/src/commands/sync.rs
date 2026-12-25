@@ -325,3 +325,18 @@ pub async fn sync_backend(state: State<'_, AppState>, backend_id: String) -> Ipc
     let id = parse_uuid(&backend_id)?;
     state.engine.sync_backend(id).await.map_err(IpcError::from)
 }
+
+#[tauri::command]
+pub async fn remove_sync_backend(
+    state: State<'_, AppState>,
+    backend_id: String,
+) -> IpcResult<DriveSyncConfig> {
+    let id = parse_uuid(&backend_id)?;
+    let updated = state
+        .engine
+        .remove_sync_backend(id)
+        .await
+        .map_err(IpcError::from)?;
+    state.engine.refresh_auto_sync();
+    Ok(updated)
+}

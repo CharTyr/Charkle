@@ -468,6 +468,7 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
       expect(mock.mockAppPreferences).toEqual({
         localImportMode: 'move',
         renameFileWithTitle: 'always',
+        autostartSilent: true,
       });
     });
     unmount();

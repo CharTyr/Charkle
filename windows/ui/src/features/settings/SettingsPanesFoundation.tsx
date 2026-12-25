@@ -47,7 +47,6 @@ import {
   backendModeLabel,
   createDefaultBackendProfile,
   enabledBackends,
-  enabledCloudBackends,
   formatVideoDurationText,
   isDirectGoogleDriveAccount,
   resolveBackends,
@@ -477,7 +476,8 @@ export const BackendProfileEditorModal: React.FC<{
   onClose: () => void;
   initialProfile: SyncBackendProfile | null;
   isNew: boolean;
-}> = ({ open, onClose, initialProfile, isNew }) => {
+  onRequestDelete?: (profile: SyncBackendProfile) => void;
+}> = ({ open, onClose, initialProfile, isNew, onRequestDelete }) => {
   const iCloudAvailability = useSyncAIStore((s) => s.iCloudAvailability);
   const testingBackend = useSyncAIStore((s) => s.testingBackend);
   const testBackendConnection = useSyncAIStore((s) => s.testBackendConnection);
@@ -568,6 +568,21 @@ export const BackendProfileEditorModal: React.FC<{
       width="md"
       footer={
         <>
+          {!isNew && onRequestDelete && initialProfile && (
+            <SettingsButton
+              variant="danger"
+              disabled={saving || testingBackend}
+              data-testid="modal-delete-sync-backend-btn"
+              className="mr-auto"
+              onClick={() => {
+                onClose();
+                onRequestDelete(initialProfile);
+              }}
+            >
+              <Delete16Regular className="w-3.5 h-3.5 shrink-0" />
+              删除后端
+            </SettingsButton>
+          )}
           <SettingsButton variant="standard" disabled={saving || testingBackend} onClick={onClose}>
             取消
           </SettingsButton>
@@ -1173,6 +1188,10 @@ export const GeneralSettingsPane: React.FC = () => {
   const resetQuickLookPreviewPrefs = useCoordinatorStore((s) => s.resetQuickLookPreviewPrefs);
   const openOnboarding = useCoordinatorStore((s) => s.openOnboarding);
   const pushToast = useCoordinatorStore((s) => s.pushToast);
+  const autostartSilent = useCoordinatorStore((s) => s.autostartSilent);
+  const setAutostartSilent = useCoordinatorStore((s) => s.setAutostartSilent);
+  const appPreferencesLoaded = useCoordinatorStore((s) => s.appPreferencesLoaded);
+  const loadAppPreferences = useCoordinatorStore((s) => s.loadAppPreferences);
   const setStatusFeedback = useSyncAIStore((s) => s.setStatusFeedback);
   const isDark = useResolvedIsDark(themeMode);
 
@@ -1200,7 +1219,10 @@ export const GeneralSettingsPane: React.FC = () => {
       .getDesktopIntegrationStatus()
       .then((st) => setAutostart(st.autostartEnabled))
       .catch(() => {});
-  }, []);
+    if (!appPreferencesLoaded) {
+      void loadAppPreferences();
+    }
+  }, [appPreferencesLoaded, loadAppPreferences]);
 
   return (
     <div data-testid="settings-pane-general" className="flex flex-col gap-5">
@@ -1524,7 +1546,11 @@ export const GeneralSettingsPane: React.FC = () => {
       <SettingsSection title="系统集成">
         <SettingsRow
           title="开机自动启动 Charkle"
-          subtitle="登录 Windows 后驻留系统托盘，保持全局快捷键与顶部浮窗随时待命"
+          subtitle={
+            autostartSilent
+              ? '登录 Windows 后自动在后台静默启动，驻留系统托盘保持全局快捷键与顶部浮窗待命'
+              : '登录 Windows 后自动启动 Charkle 并打开主窗口'
+          }
         >
           <SettingsSwitch
             checked={autostart}
@@ -1534,7 +1560,11 @@ export const GeneralSettingsPane: React.FC = () => {
                 const applied = await getTransport().setAutostartEnabled(next);
                 setAutostart(applied);
                 pushToast({
-                  message: applied ? '已开启开机自启动' : '已关闭开机自启动',
+                  message: applied
+                    ? autostartSilent
+                      ? '已开启开机自启动（后台静默运行）'
+                      : '已开启开机自启动'
+                    : '已关闭开机自启动',
                   tone: 'info',
                 });
               } catch (err) {
@@ -1543,6 +1573,34 @@ export const GeneralSettingsPane: React.FC = () => {
                   tone: 'error',
                 });
               }
+            }}
+          />
+        </SettingsRow>
+
+        <SettingsCardDivider />
+
+        <SettingsRow
+          data-testid="settings-autostart-silent-row"
+          title="开机后台静默启动"
+          subtitle={
+            autostart
+              ? '开机自启时不弹出主窗口，仅在系统托盘后台隐秘运行；点击托盘图标或悬浮窗可随时打开主窗口'
+              : '请先开启「开机自动启动 Charkle」；开启后登录 Windows 时将隐藏主窗口并在系统托盘静默运行'
+          }
+          disabled={!autostart}
+        >
+          <SettingsSwitch
+            checked={autostartSilent}
+            disabled={!autostart}
+            ariaLabel="开机后台静默启动"
+            onChange={async (next) => {
+              await setAutostartSilent(next);
+              pushToast({
+                message: next
+                  ? '已开启开机后台静默启动，下次登录将驻留系统托盘'
+                  : '已关闭开机后台静默启动，下次登录将打开主窗口',
+                tone: 'info',
+              });
             }}
           />
         </SettingsRow>
@@ -2200,6 +2258,8 @@ export const SyncSettingsPane: React.FC = () => {
     profile: SyncBackendProfile;
     isNew: boolean;
   } | null>(null);
+  const [pendingDeleteBackend, setPendingDeleteBackend] = useState<SyncBackendProfile | null>(null);
+  const [deletingBackend, setDeletingBackend] = useState(false);
   const [iCloudTestResult, setICloudTestResult] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
@@ -2217,12 +2277,17 @@ export const SyncSettingsPane: React.FC = () => {
   };
 
   const isBusy =
-    syncing || signingInGoogle || testingWebdav || testingBackend || isSyncPhaseBusy(syncStatus);
+    syncing ||
+    signingInGoogle ||
+    testingWebdav ||
+    testingBackend ||
+    deletingBackend ||
+    isSyncPhaseBusy(syncStatus);
   const isSyncingNow = syncing || isSyncPhaseBusy(syncStatus);
   const hasGDirect = Boolean(diagnostics?.gdirect.cliPath);
 
   const resolvedBackendsList = resolveBackends(draft);
-  const activeCloudBackends = enabledCloudBackends(draft);
+  const hasAnyCloudBackend = resolvedBackendsList.some((b) => b.mode !== 'localOnly');
   const hasAnyGoogleBackend = resolvedBackendsList.some(
     (b) => b.mode === 'directAPIWithGDirect' || b.mode === 'gdirectMount',
   );
@@ -2276,8 +2341,21 @@ export const SyncSettingsPane: React.FC = () => {
     });
   };
 
-  // State A: Local-only guidance (no cloud backends configured)
-  if (draft.mode === 'localOnly' && activeCloudBackends.length === 0) {
+  const handleConfirmDeleteBackend = async () => {
+    if (!pendingDeleteBackend || deletingBackend) return;
+    setDeletingBackend(true);
+    try {
+      const removed = await removeBackend(pendingDeleteBackend.id);
+      if (removed) {
+        setPendingDeleteBackend(null);
+      }
+    } finally {
+      setDeletingBackend(false);
+    }
+  };
+
+  // State A: Local-only guidance (no cloud backends or extra mirror backends configured)
+  if (draft.mode === 'localOnly' && !hasAnyCloudBackend && resolvedBackendsList.length <= 1) {
     return (
       <div data-testid="settings-pane-sync" className="flex flex-col gap-5">
         <SettingsSection title="云端同步服务">
@@ -2591,6 +2669,19 @@ export const SyncSettingsPane: React.FC = () => {
                     <Edit16Regular className="w-3.5 h-3.5 shrink-0" />
                     编辑
                   </SettingsButton>
+                  {(resolvedBackendsList.length > 1 || profile.mode !== 'localOnly') && (
+                    <button
+                      type="button"
+                      title={`删除 ${displayName}`}
+                      aria-label={`删除 ${displayName}`}
+                      data-testid="delete-sync-backend-btn"
+                      disabled={isBusy}
+                      onClick={() => setPendingDeleteBackend(profile)}
+                      className="h-7 w-7 inline-flex items-center justify-center rounded-[var(--win-radius-control)] border border-[var(--win-stroke-control)] bg-[var(--win-control-fill)] text-[var(--text-secondary)] hover:text-[var(--settings-destructive)] hover:border-[var(--settings-destructive)]/40 hover:bg-[var(--settings-destructive)]/10 disabled:opacity-45 cursor-pointer"
+                    >
+                      <Delete16Regular className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <DropdownMenu
                     align="end"
                     trigger={
@@ -2618,15 +2709,15 @@ export const SyncSettingsPane: React.FC = () => {
                         设为主后端
                       </MenuItem>
                     )}
-                    {resolvedBackendsList.length > 1 && (
+                    {(resolvedBackendsList.length > 1 || profile.mode !== 'localOnly') && (
                       <>
                         <MenuSeparator />
                         <MenuItem
                           danger
                           icon={<Delete16Regular className="w-4 h-4" />}
-                          onSelect={() => void removeBackend(profile.id)}
+                          onSelect={() => setPendingDeleteBackend(profile)}
                         >
-                          移除此后端
+                          删除此同步后端
                         </MenuItem>
                       </>
                     )}
@@ -3143,7 +3234,77 @@ export const SyncSettingsPane: React.FC = () => {
         onClose={() => setEditingBackend(null)}
         initialProfile={editingBackend?.profile ?? null}
         isNew={editingBackend?.isNew ?? false}
+        onRequestDelete={
+          editingBackend &&
+          !editingBackend.isNew &&
+          (resolvedBackendsList.length > 1 || editingBackend.profile.mode !== 'localOnly')
+            ? (profile) => setPendingDeleteBackend(profile)
+            : undefined
+        }
       />
+      <SettingsSubModal
+        open={pendingDeleteBackend != null}
+        onClose={() => {
+          if (!deletingBackend) setPendingDeleteBackend(null);
+        }}
+        title="删除同步后端"
+        subtitle={
+          pendingDeleteBackend
+            ? `确认移除「${pendingDeleteBackend.name?.trim() || backendModeLabel(pendingDeleteBackend.mode)}」？`
+            : undefined
+        }
+        width="sm"
+        footer={
+          <>
+            <SettingsButton
+              variant="standard"
+              disabled={deletingBackend}
+              onClick={() => setPendingDeleteBackend(null)}
+            >
+              取消
+            </SettingsButton>
+            <SettingsButton
+              variant="danger"
+              loading={deletingBackend}
+              data-testid="confirm-delete-sync-backend-btn"
+              onClick={() => void handleConfirmDeleteBackend()}
+            >
+              {deletingBackend ? '删除中…' : '确认删除'}
+            </SettingsButton>
+          </>
+        }
+      >
+        {pendingDeleteBackend && (
+          <div
+            data-testid="delete-sync-backend-modal"
+            className="text-[12.5px] leading-relaxed text-[var(--text-secondary)] flex flex-col gap-2"
+          >
+            {resolvedBackendsList.length <= 1 ? (
+              <p>
+                这是当前最后一个云同步后端。删除后将断开与「
+                <span className="font-medium text-[var(--text-primary)]">
+                  {backendLocationSummary(pendingDeleteBackend)}
+                </span>
+                」的同步连接，并切回纯本地模式。
+              </p>
+            ) : (
+              <p>
+                移除后将停止向「
+                <span className="font-medium text-[var(--text-primary)]">
+                  {backendLocationSummary(pendingDeleteBackend)}
+                </span>
+                」同步。
+                {pendingDeleteBackend.isPrimary
+                  ? '当前主后端移除后，系统将自动由剩余后端接管主后端。'
+                  : ''}
+              </p>
+            )}
+            <p className="text-[12px] text-[var(--text-tertiary)]">
+              本机素材库与云端已保存的文件均不会被删除，随时可重新添加连接。
+            </p>
+          </div>
+        )}
+      </SettingsSubModal>
       <StorageLocationWizardModal open={showWizard} onClose={() => setShowWizard(false)} />
     </div>
   );

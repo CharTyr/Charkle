@@ -136,10 +136,10 @@ pub fn run() {
     let built = tauri::Builder::default()
         // Single-instance MUST be registered first so secondary invocations forward args & exit
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if app.try_state::<AppState>().is_none() {
+            let Some(state) = app.try_state::<AppState>() else {
                 show_or_focus_main_window(app);
                 return;
-            }
+            };
             let deep_links: Vec<&str> = args
                 .iter()
                 .skip(1)
@@ -147,7 +147,14 @@ pub fn run() {
                 .map(String::as_str)
                 .collect();
             if deep_links.is_empty() {
-                show_or_focus_main_window(app);
+                let autostart_silent = state
+                    .app_preferences
+                    .lock()
+                    .map(|prefs| prefs.autostart_silent)
+                    .unwrap_or(true);
+                if !desktop::should_suppress_secondary_instance_focus(&args, autostart_silent) {
+                    show_or_focus_main_window(app);
+                }
             } else {
                 for link in deep_links {
                     handle_deep_link_url(app, link);
@@ -228,13 +235,39 @@ pub fn run() {
         })
         .setup(|app| {
             let startup = startup::StartupState::new();
-            startup.open(app.handle());
+            let startup_mode = startup.open(app.handle());
             app.manage(startup);
+            let launch_args: Vec<String> = std::env::args().collect();
+            let startup_ready = matches!(startup_mode, startup::StartupMode::Ready);
+            let autostart_silent = app
+                .try_state::<AppState>()
+                .and_then(|st| st.app_preferences.lock().ok().map(|p| p.autostart_silent))
+                .unwrap_or(true);
+            let tray_active = app.tray_by_id("charkle-tray").is_some();
+            let start_silently = desktop::should_start_silently_from_launch_args(
+                &launch_args,
+                autostart_silent,
+                startup_ready,
+                tray_active,
+            );
             if let Some(main_win) = app.get_webview_window("main") {
                 configure_main_window(app.handle(), &main_win);
                 commands::window::attach_surface_change_emitter(&main_win);
-                let _ = main_win.show();
-                let _ = main_win.set_focus();
+                if start_silently {
+                    tracing::info!(
+                        "Started silently in background; main window remains hidden in system tray"
+                    );
+                    if app
+                        .try_state::<AppState>()
+                        .and_then(|st| st.shelf_settings.lock().ok().map(|cfg| cfg.minimal_mode))
+                        .unwrap_or(false)
+                    {
+                        desktop::enter_minimal_mode_session(app.handle());
+                    }
+                } else {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
             }
 
             Ok(())
@@ -317,6 +350,7 @@ pub fn run() {
             commands::sync::has_backend_webdav_password,
             commands::sync::test_backend_connection,
             commands::sync::sync_backend,
+            commands::sync::remove_sync_backend,
             // Window Chrome & Snap Layouts
             commands::window::set_window_theme,
             commands::window::set_window_fullscreen_chrome,

@@ -3484,6 +3484,7 @@ export type LocalImportResolution = LocalImportMode;
 export interface AppPreferences {
   localImportMode: LocalImportMode;
   renameFileWithTitle: RenameFileWithTitleMode;
+  autostartSilent: boolean;
 }
 
 export interface LocalImportMoveReport {
