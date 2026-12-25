@@ -96,7 +96,18 @@ impl MoodboardCurator {
 
         let excluded: HashSet<Uuid> = request.excluded_asset_ids.iter().copied().collect();
         let seed_set: HashSet<Uuid> = request.seed_asset_ids.iter().copied().collect();
-        let locked_set: HashSet<Uuid> = request.locked_asset_ids.iter().copied().collect();
+        let mut locked_set: HashSet<Uuid> = request.locked_asset_ids.iter().copied().collect();
+        if let Some(ref existing_board) = request.existing_board {
+            for node in &existing_board.nodes {
+                if node.is_locked {
+                    if let crate::models::moodboard::BoardNodeKind::AssetRef { asset_id, .. } =
+                        node.kind
+                    {
+                        locked_set.insert(asset_id);
+                    }
+                }
+            }
+        }
         let required_tags: Vec<String> = request
             .required_tags
             .iter()

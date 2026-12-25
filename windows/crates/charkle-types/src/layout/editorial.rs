@@ -154,7 +154,7 @@ impl EditorialLayoutSolver {
                     let char_count = text.chars().count();
                     let estimated_lines = (((char_count as f64) / 18.0) as i32 + 2).clamp(3, 10);
                     let safe_font = if font_size.is_finite() {
-                        font_size.clamp(10.0, 48.0)
+                        font_size.clamp(12.0, 96.0)
                     } else {
                         14.0
                     };

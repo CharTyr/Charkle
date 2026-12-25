@@ -436,7 +436,9 @@ pub fn shelf_point_is_interactive(
 struct ShelfHitState {
     capsule_rect: Option<ClientRect>,
     window_origin: (i32, i32),
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     dpi_scale: f64,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     dock_edge: ShelfDockEdge,
     allow_activate: bool,
     outbound_dragging: bool,
@@ -1015,6 +1017,7 @@ pub struct ShelfMonitorConfig {
     pub shelf_hwnd: Arc<AtomicIsize>,
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn current_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

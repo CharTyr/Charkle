@@ -476,6 +476,7 @@ pub fn unregister_surface_change_callback(hwnd: isize) {
 
 /// Dispatches `surface` to any callback registered for `hwnd`, dropping the registry mutex
 /// before invocation so re-entrant calls cannot deadlock.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn notify_surface_change_callback(hwnd: isize, surface: WindowSurfaceState) {
     if hwnd == 0 {
         return;

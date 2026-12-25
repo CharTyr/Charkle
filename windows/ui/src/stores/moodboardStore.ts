@@ -1,6 +1,6 @@
 import { setBoardLeaveGuard } from './boardNavigation';
 import { create } from 'zustand';
-import { getTransport } from '../api/transport';
+import { getTransport, isTauriRuntime } from '../api/transport';
 import {
   alignBoardNodes,
   clampMoodboardZoom,
@@ -11,6 +11,7 @@ import {
   moveBoardNodeLayer,
   nodeBoundingBox,
   nudgeBoardNodes,
+  parseBoardFragmentJson,
   pasteBoardFragment,
   reverseBoardConnector,
   scaleBoardNodes,
@@ -98,7 +99,7 @@ function normalizeNode(raw: BoardNode): BoardNode {
         title: safeKind.note.title ?? null,
         text: typeof safeKind.note.text === 'string' ? safeKind.note.text : '',
         style: safeKind.note.style ?? 'paper',
-        fontSize: Math.max(10, Math.min(36, finiteOr(safeKind.note.fontSize, 14))),
+        fontSize: Math.max(12, Math.min(96, finiteOr(safeKind.note.fontSize, 14))),
       },
     };
   } else if (safeKind && 'groupFrame' in safeKind) {
@@ -400,22 +401,28 @@ function syncDirtyFlag() {
   });
 }
 
+function setInlineDirtyState(next: boolean) {
+  inlineDirty = next;
+  if (useMoodboardStore.getState().inlineDirty !== next) {
+    useMoodboardStore.setState({ inlineDirty: next });
+  }
+  syncDirtyFlag();
+}
+
 export function registerBoardDrafts(committer: () => void, hasDraft: boolean) {
   commitDrafts = committer;
-  inlineDirty = hasDraft;
-  syncDirtyFlag();
+  setInlineDirtyState(hasDraft);
   return () => {
     if (commitDrafts === committer) commitDrafts = null;
     queueMicrotask(() => {
-      if (!commitDrafts) { inlineDirty = false; syncDirtyFlag(); }
+      if (!commitDrafts) { setInlineDirtyState(false); }
     });
   };
 }
 
 function commitInlineDrafts() {
   commitDrafts?.();
-  inlineDirty = false;
-  syncDirtyFlag();
+  setInlineDirtyState(false);
 }
 
 function clearSaveTimers() {
@@ -492,10 +499,22 @@ async function drainSaves(): Promise<boolean> {
         store.setState({ persistedRevision: editRevision, lastPersistedDoc: attempt });
         continue;
       }
+      const mergedActive =
+        viewportDirty && latestViewportOverride?.boardId === activeBoard.id
+          ? {
+              ...saved,
+              viewportCenter: latestViewportOverride.center,
+              viewportZoom: latestViewportOverride.zoom,
+            }
+          : saved;
       store.setState({
         ...rebaseBoardHistory(attempt, saved, live),
-        persistedRevision: editRevision, lastPersistedDoc: saved, activeBoard: saved,
-        saveStatus: 'saved', saveError: null, boards: upsertBoardSummary(live.boards, saved),
+        persistedRevision: editRevision,
+        lastPersistedDoc: saved,
+        activeBoard: mergedActive,
+        saveStatus: 'saved',
+        saveError: null,
+        boards: upsertBoardSummary(live.boards, mergedActive),
       });
       retryCount = 0;
       syncDirtyFlag();
@@ -614,6 +633,7 @@ export interface MoodboardState {
   lastPersistedDoc: MoodboardDocument | null;
   editRevision: number;
   persistedRevision: number;
+  inlineDirty: boolean;
   saveStatus: 'saved' | 'dirty' | 'saving' | 'failed';
   saveError: string | null;
   showUnsavedGuard: boolean;
@@ -631,7 +651,11 @@ export interface MoodboardState {
   renameBoard: (id: string, title: string, subtitle?: string) => Promise<void>;
   deleteBoard: (id: string) => Promise<void>;
   setBoardPinnedOffline: (id: string, pinned: boolean) => Promise<void>;
-  addAssetsToBoard: (boardId: string, assetIds: string[]) => Promise<void>;
+  addAssetsToBoard: (
+    boardId: string,
+    assetIds: string[],
+    opts?: { silentToast?: boolean },
+  ) => Promise<void>;
 
   // Studio editing, Undo/Redo, Curation, Palette & Swap
   setSelectedNodeIds: (ids: string[]) => void;
@@ -690,7 +714,11 @@ export interface MoodboardState {
   eraseInkAndConnectors: (strokeIds: string[], connectorIds: string[]) => void;
   removeNodes: (
     nodeIds: string[],
-    opts?: { assetsById?: Map<string, AssetRecord>; showUndoToast?: boolean },
+    opts?: {
+      assetsById?: Map<string, AssetRecord>;
+      showUndoToast?: boolean;
+      forceLocked?: boolean;
+    },
   ) => number;
   switchBoardMode: (
     nextMode: 'autoEditorial' | 'freeform',
@@ -717,6 +745,7 @@ export interface MoodboardState {
 export const useMoodboardStore = create<MoodboardState>((set, get) => ({
   boards: [],
   ...cleanBoard(null),
+  inlineDirty: false,
   showUnsavedGuard: false,
   historyPast: [],
   historyFuture: [],
@@ -777,8 +806,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       historyFutureMeta: [],
       boards: doc ? upsertBoardSummary(get().boards, doc) : get().boards,
     });
-    inlineDirty = false;
-    syncDirtyFlag();
+    setInlineDirtyState(false);
     finishLeave(true);
   },
   cancelLeave: () => finishLeave(false),
@@ -1060,8 +1088,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     } finally {
       if (deletingId === id) {
         deletingId = null;
-        inlineDirty = false;
-        syncDirtyFlag();
+        setInlineDirtyState(false);
         if (dirty()) void flushPendingBoardSaves();
       }
     }
@@ -1092,7 +1119,7 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     }
   },
 
-  async addAssetsToBoard(boardId, assetIds) {
+  async addAssetsToBoard(boardId, assetIds, opts = {}) {
     if (assetIds.length === 0) return;
     await flushPendingBoardSaves();
     try {
@@ -1172,10 +1199,12 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         set((s) => ({ boards: upsertBoardSummary(s.boards, saved) }));
         await get().fetchBoards();
       }
-      useCoordinatorStore.getState().pushToast({
-        message: `已添加 ${assetIds.length} 项到情绪板「${updatedDoc.title}」`,
-        tone: 'success',
-      });
+      if (!opts.silentToast) {
+        useCoordinatorStore.getState().pushToast({
+          message: `已添加 ${assetIds.length} 项到情绪板「${updatedDoc.title}」`,
+          tone: 'success',
+        });
+      }
     } catch (err) {
       reportBoardError('添加到情绪板失败', err);
     }
@@ -1340,8 +1369,8 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
         set({ isRefiningActiveBoard: false, curating: false });
         return null;
       }
-      // Guard against concurrent manual edits made while AI refinement was in flight
-      if (get().editRevision !== startEditRevision) {
+      // Guard against concurrent manual edits or unsaved inline drafts made while AI refinement was in flight
+      if (get().editRevision !== startEditRevision || get().inlineDirty || inlineDirty) {
         const msg = '精修期间画布已有新改动，已跳过覆盖以保护你的修改';
         set({
           isRefiningActiveBoard: false,
@@ -1660,20 +1689,42 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     const current = state.activeBoard;
     if (!current || !current.nodes.some((n) => n.id === nodeId)) return;
 
-    // Pop matching ghost undo snapshot if the top entry was the creation of this node
+    // Roll back to the pre-creation snapshot even if style toggles or 450ms auto-saves pushed
+    // intermediate edit snapshots for this newly created node, leaving zero ghost undo entries.
     set((s) => {
-      const topSnap = s.historyPast[s.historyPast.length - 1];
-      const topMeta = s.historyPastMeta[s.historyPastMeta.length - 1];
-      const matchesAction =
-        !expectedActionName || !topMeta?.actionName || topMeta.actionName === expectedActionName;
-      const shouldPopTop =
-        Boolean(topSnap) && matchesAction && !topSnap.nodes.some((n) => n.id === nodeId);
+      const alignedMeta: MoodboardUndoMeta[] =
+        s.historyPastMeta.length === s.historyPast.length
+          ? s.historyPastMeta
+          : s.historyPast.map(() => ({ timestamp: 0 }));
+
+      let creationIdx = -1;
+      for (let i = s.historyPast.length - 1; i >= 0; i -= 1) {
+        const snap = s.historyPast[i];
+        const meta = alignedMeta[i];
+        const hasNode = snap.nodes.some((n) => n.id === nodeId);
+        if (!hasNode) {
+          const matchesAction =
+            !expectedActionName || !meta?.actionName || meta.actionName === expectedActionName;
+          if (matchesAction) {
+            creationIdx = i;
+          }
+          break;
+        }
+        const isTransientNoteEdit =
+          meta?.coalescingKey === `note-${nodeId}` || meta?.actionName === '编辑便签';
+        if (!isTransientNoteEdit) {
+          break;
+        }
+      }
+
       return {
         selectedNodeIds: s.selectedNodeIds.filter((id) => id !== nodeId),
-        ...(shouldPopTop
+        ...(creationIdx >= 0
           ? {
-              historyPast: s.historyPast.slice(0, -1),
-              historyPastMeta: s.historyPastMeta.slice(0, -1),
+              historyPast: s.historyPast.slice(0, creationIdx),
+              historyPastMeta: alignedMeta.slice(0, creationIdx),
+              historyFuture: [],
+              historyFutureMeta: [],
             }
           : {}),
       };
@@ -2012,7 +2063,12 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     const current = get().activeBoard;
     if (!current || nodeIds.length === 0) return 0;
     const drop = new Set(nodeIds);
-    const removedCount = current.nodes.filter((n) => drop.has(n.id)).length;
+    const removableIds = new Set(
+      current.nodes
+        .filter((n) => drop.has(n.id) && (opts.forceLocked || !n.isLocked))
+        .map((n) => n.id),
+    );
+    const removedCount = removableIds.size;
     if (removedCount === 0) return 0;
 
     const resolvedAssets = resolveAssetsMap(opts.assetsById);
@@ -2020,9 +2076,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       (doc) => {
         const filteredDoc: MoodboardDocument = {
           ...doc,
-          nodes: doc.nodes.filter((n) => !drop.has(n.id)),
+          nodes: doc.nodes.filter((n) => !removableIds.has(n.id)),
           connectors: doc.connectors.filter(
-            (c) => !drop.has(c.fromNodeID) && !drop.has(c.toNodeID),
+            (c) => !removableIds.has(c.fromNodeID) && !removableIds.has(c.toNodeID),
           ),
         };
         return applySyncedPaletteToDoc(filteredDoc, resolvedAssets);
@@ -2030,8 +2086,9 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
       { recordUndo: true, immediateSave: true, actionName: '删除节点' },
     );
     set((s) => ({
-      selectedNodeIds: s.selectedNodeIds.filter((id) => !drop.has(id)),
-      swappingNodeId: s.swappingNodeId && drop.has(s.swappingNodeId) ? null : s.swappingNodeId,
+      selectedNodeIds: s.selectedNodeIds.filter((id) => !removableIds.has(id)),
+      swappingNodeId:
+        s.swappingNodeId && removableIds.has(s.swappingNodeId) ? null : s.swappingNodeId,
     }));
 
     if (opts.showUndoToast) {
@@ -2203,6 +2260,162 @@ export const useMoodboardStore = create<MoodboardState>((set, get) => ({
     return pastedIds;
   },
 }));
+
+let inflightMoodboardNativePaste: {
+  startedAt: number;
+  promise: Promise<boolean>;
+} | null = null;
+
+export function getInflightMoodboardNativePaste(): Promise<boolean> | null {
+  if (
+    inflightMoodboardNativePaste &&
+    Date.now() - inflightMoodboardNativePaste.startedAt < 500
+  ) {
+    return inflightMoodboardNativePaste.promise;
+  }
+  return null;
+}
+
+/**
+ * Single-source-of-truth Moodboard clipboard paste coordinator:
+ * - Always queries OS `com.charkle.board-fragment` first (covers cross-restart / cross-window paste).
+ * - In Tauri desktop runtime, when OS clipboard no longer holds a board fragment, clears stale
+ *   in-memory fragment/asset caches so external copies (files / screenshots / URLs) are never
+ *   hijacked, and imports external `CF_HDROP` files directly onto the active board.
+ * - Falls back to in-memory `clipboardFragmentJson` / `clipboardAssetIds` only in non-Tauri
+ *   browser/Vitest environments where no OS clipboard channel exists.
+ */
+export async function pasteMoodboardFromClipboard(opts?: {
+  dropPt?: BoardPoint | null;
+  assetsById?: Map<string, AssetRecord>;
+  allowEmptyToast?: boolean;
+}): Promise<boolean> {
+  const mb = useMoodboardStore.getState();
+  const board = mb.activeBoard;
+  if (!board) return false;
+  const transport = getTransport();
+  const coord = useCoordinatorStore.getState();
+  const lib = useLibraryStore.getState();
+  const origin = opts?.dropPt ?? resolveBoardCenter(board);
+  const assetsMap = opts?.assetsById ?? resolveAssetsMap();
+  const tauri = isTauriRuntime();
+
+  // 1. OS clipboard rich board fragment (`com.charkle.board-fragment`)
+  const systemJson = await transport.readBoardFragmentClipboard().catch(() => null);
+  let rawJson: string | null = systemJson;
+  if (!systemJson) {
+    if (tauri) {
+      if (mb.clipboardFragmentJson !== null) {
+        mb.setBoardFragmentClipboard(null);
+      }
+      if (mb.clipboardAssetIds.length > 0 || mb.clipboardIsCut) {
+        mb.setBoardClipboard([], false);
+      }
+      rawJson = null;
+    } else {
+      rawJson = mb.clipboardFragmentJson;
+    }
+  }
+
+  const fragment = parseBoardFragmentJson(rawJson);
+  if (fragment && fragment.nodes.length > 0) {
+    const pastedIds = mb.pasteBoardFragment(fragment, origin, assetsMap);
+    if (pastedIds.length > 0) {
+      if (mb.clipboardIsCut) {
+        mb.setBoardClipboard([], false);
+      }
+      coord.pushToast({
+        message: `已粘贴 ${pastedIds.length} 项画布元素`,
+        tone: 'success',
+        durationMs: 2200,
+      });
+      return true;
+    }
+  }
+
+  // 2. Non-Tauri in-memory asset-ID fallback
+  if (!tauri && mb.clipboardAssetIds.length > 0) {
+    const ids = [...mb.clipboardAssetIds];
+    ids.forEach((aid, idx) => {
+      mb.addAssetNodeAt(
+        aid,
+        { x: origin.x + idx * 24, y: origin.y + idx * 24 },
+        assetsMap.get(aid) ?? null,
+        assetsMap,
+      );
+    });
+    if (mb.clipboardIsCut) {
+      mb.setBoardClipboard([], false);
+    }
+    mb.syncBoardPalette(assetsMap);
+    coord.pushToast({
+      message: `已粘贴 ${ids.length} 项素材到情绪板`,
+      tone: 'success',
+    });
+    return true;
+  }
+
+  // 3. External OS local files (`CF_HDROP`) -> import and place directly onto the active board
+  const nativeFiles = await transport.readClipboardFilePaths().catch(() => [] as string[]);
+  if (nativeFiles.length > 0) {
+    const boardTitle = board.title || '情绪板';
+    const created = await lib.importLocalFilesWithMode(nativeFiles, {
+      targetFolderId: null,
+      destination: coord.destination,
+      surface: 'mainWindow',
+      overrideMode: null,
+      summaryFormatter: (count) => `已导入并上板 ${count} 项素材到「${boardTitle}」`,
+    });
+    if (created.length > 0) {
+      const latestMb = useMoodboardStore.getState();
+      const latestLib = useLibraryStore.getState();
+      const freshAssetsMap = new Map<string, AssetRecord>(assetsMap);
+      for (const a of latestLib.allAssets) freshAssetsMap.set(a.id, a);
+      for (const a of latestLib.assets) freshAssetsMap.set(a.id, a);
+      for (const a of created) freshAssetsMap.set(a.id, a);
+
+      if (opts?.dropPt && latestMb.activeBoard?.id === board.id) {
+        created.forEach((asset, idx) => {
+          latestMb.addAssetNodeAt(
+            asset.id,
+            { x: origin.x + idx * 28, y: origin.y + idx * 24 },
+            asset,
+            freshAssetsMap,
+          );
+        });
+      } else {
+        await latestMb.addAssetsToBoard(
+          board.id,
+          created.map((a) => a.id),
+          { silentToast: true },
+        );
+      }
+    }
+    return true;
+  }
+
+  if (opts?.allowEmptyToast) {
+    coord.pushToast({
+      message: '剪贴板中没有可粘贴的情绪板元素',
+      tone: 'info',
+      durationMs: 2200,
+    });
+  }
+  return false;
+}
+
+export function startMoodboardNativePasteCheck(opts?: {
+  dropPt?: BoardPoint | null;
+  assetsById?: Map<string, AssetRecord>;
+}): Promise<boolean> {
+  const promise = pasteMoodboardFromClipboard({
+    dropPt: opts?.dropPt,
+    assetsById: opts?.assetsById,
+    allowEmptyToast: false,
+  });
+  inflightMoodboardNativePaste = { startedAt: Date.now(), promise };
+  return promise;
+}
 
 setBoardLeaveGuard((resume) => {
   if (!prepareBoardLeave()) return false;

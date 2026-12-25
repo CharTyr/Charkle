@@ -41,7 +41,7 @@
 | **TypeSafe Jev 零幻觉闭集自动打标（VLM 跳过加速）** | ✅ | ✅（设置页 + 单张/批量打标） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **双模情绪板工作室（自动 ⇄ 自由、便签、分组、连线、手绘）** | ✅ | ✅ | ✅ | 🚧 | ✅ |
 | **情绪板 v2 升级（Tidy v2 整理、成组落位、全节点富剪贴板、屏幕空间便签与 140ms 动效、缩放 LOD / HUD 避让、选区感知检查器）** | 已实现（dev，`e6d19b9`–`cd6a985` / `30b4a8a`） | 📋 | 已实现（dev，含 80 步语义撤销与 AI 并发修订守卫） | 📋 | 📋 |
-| **情绪板互通导出（高清 PNG / JPG / 矢量与透明底 PDF / `.charkleboard` Figma / PureRef `.pur`）** | 已实现（dev，含透明底 PDF 与选区导出） | ✅（PNG / `.charkleboard` / `.pur`） | 已实现（dev，含透明底 PDF、1×/2×/3× 与选区导出） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
+| **情绪板互通导出（高清 PNG / JPG / 矢量与透明底 PDF / `.charkleboard` Figma / PureRef `.pur`）** | 已实现（dev，PNG 支持透明底，PDF 与选区导出） | ✅（PNG / `.charkleboard` / `.pur`） | 已实现（dev，含透明底 PDF `/SMask`、1×/2×/3× 与选区导出） | 🚧（复用 Rust Core） | ✅（PNG + `.charkleboard`） |
 | **Pinterest 无限 2D 空间浏览器、托盘与按板批量导入** | ✅ | ✅ | ✅ | 🚧（复用 Rust Core） | — |
 | **无 AI 全媒体智能去重（8 类媒体、保最高质量、无损合并）** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |
 | **`.eaglepack` / `.library` 素材包无损导入** | ✅ | ✅（Core 能力） | ✅ | 🚧（复用 Rust Core） | 📋 |

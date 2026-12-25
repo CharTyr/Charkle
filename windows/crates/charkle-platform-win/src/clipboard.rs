@@ -696,12 +696,16 @@ pub fn png_bytes_to_dib(png_bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(dib)
 }
 
-/// Copies PNG bytes onto the Windows system clipboard as `CF_DIB` for direct `Ctrl+V` into
-/// Figma, PowerPoint, Photoshop, and Explorer.
+/// Copies PNG bytes onto the Windows system clipboard as both `CF_DIB` and raw `"PNG"`
+/// within a single `OpenClipboard..CloseClipboard` transaction so Figma, Chrome, PowerPoint,
+/// and Photoshop preserve straight alpha transparency while legacy apps still read `CF_DIB`.
 #[cfg(target_os = "windows")]
 pub fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
-    use windows::Win32::Foundation::{GlobalFree, HANDLE};
-    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, SetClipboardData};
+    use windows::core::w;
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, RegisterClipboardFormatW, SetClipboardData,
+    };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::System::Ole::CF_DIB;
 
@@ -716,25 +720,44 @@ pub fn write_png_to_clipboard(png_bytes: &[u8]) -> Result<(), String> {
         }
     }
 
-    // SAFETY: Standard Win32 clipboard write sequence transferring owned HGLOBAL to OS on success.
-    unsafe {
-        open_clipboard_with_retry()?;
-        let _guard = ClipboardGuard;
-        EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+    struct GlobalLockGuard(HGLOBAL);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalUnlock(self.0);
+            }
+        }
+    }
 
-        let hmem = GlobalAlloc(GMEM_MOVEABLE, dib.len())
+    unsafe fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
             .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
             let _ = GlobalFree(Some(hmem));
             return Err("GlobalLock failed".to_string());
         }
-        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr.cast::<u8>(), dib.len());
-        let _ = GlobalUnlock(hmem);
-
-        if let Err(err) = SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))) {
+        {
+            let _lock = GlobalLockGuard(hmem);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+        }
+        if let Err(err) = SetClipboardData(format, Some(HANDLE(hmem.0))) {
             let _ = GlobalFree(Some(hmem));
-            return Err(format!("SetClipboardData failed: {err}"));
+            return Err(format!("SetClipboardData({format}) failed: {err}"));
+        }
+        Ok(())
+    }
+
+    // SAFETY: Standard Win32 clipboard write sequence transferring owned HGLOBALs to OS on success.
+    unsafe {
+        open_clipboard_with_retry()?;
+        let _guard = ClipboardGuard;
+        EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
+
+        set_clipboard_bytes(CF_DIB.0 as u32, &dib)?;
+        let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+        if png_fmt != 0 {
+            set_clipboard_bytes(png_fmt, png_bytes)?;
         }
         Ok(())
     }
@@ -750,6 +773,7 @@ const CLIPBOARD_LISTENER_CLOSED: isize = -1;
 
 /// Handle stopping the background `AddClipboardFormatListener` message window on drop.
 pub struct ClipboardListenerHandle {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     hwnd_raw: Arc<AtomicIsize>,
 }
 
@@ -1151,25 +1175,54 @@ pub fn write_board_fragment_to_clipboard(
     {
         use crate::drag_out::build_hdrop_bytes;
         use windows::core::w;
-        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
         use windows::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, RegisterClipboardFormatW, SetClipboardData,
         };
         use windows::Win32::System::Memory::{
-            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
         };
         use windows::Win32::System::Ole::{CF_DIB, CF_HDROP};
 
-        unsafe fn set_global_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
-            let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes.len())
-                .map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+        struct GlobalLockGuard(HGLOBAL);
+        impl Drop for GlobalLockGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = GlobalUnlock(self.0);
+                }
+            }
+        }
+
+        unsafe fn set_global_bytes(
+            format: u32,
+            bytes: &[u8],
+            nul_terminate: bool,
+        ) -> Result<(), String> {
+            let alloc_len = if nul_terminate {
+                bytes.len().saturating_add(1)
+            } else {
+                bytes.len()
+            };
+            let flags = if nul_terminate {
+                GMEM_MOVEABLE | GMEM_ZEROINIT
+            } else {
+                GMEM_MOVEABLE
+            };
+            let hmem =
+                GlobalAlloc(flags, alloc_len).map_err(|e| format!("GlobalAlloc failed: {e}"))?;
             let ptr = GlobalLock(hmem);
             if ptr.is_null() {
                 let _ = GlobalFree(Some(hmem));
                 return Err("GlobalLock failed".to_string());
             }
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-            let _ = GlobalUnlock(hmem);
+            {
+                let _lock = GlobalLockGuard(hmem);
+                let dst = ptr.cast::<u8>();
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+                if nul_terminate {
+                    *dst.add(bytes.len()) = 0u8;
+                }
+            }
             if let Err(err) = SetClipboardData(format, Some(HANDLE(hmem.0))) {
                 let _ = GlobalFree(Some(hmem));
                 return Err(format!("SetClipboardData({format}) failed: {err}"));
@@ -1204,16 +1257,16 @@ pub fn write_board_fragment_to_clipboard(
                         "RegisterClipboardFormatW(com.charkle.board-fragment) failed".to_string(),
                     );
                 }
-                set_global_bytes(frag_fmt, fragment_json.as_bytes())?;
+                set_global_bytes(frag_fmt, fragment_json.as_bytes(), true)?;
                 if let Some(ref hdrop) = hdrop_bytes {
-                    set_global_bytes(CF_HDROP.0 as u32, hdrop)?;
+                    set_global_bytes(CF_HDROP.0 as u32, hdrop, false)?;
                     if normalized.len() == 1 {
                         if let Some(img) = single_image {
-                            let _ = set_global_bytes(CF_DIB.0 as u32, &img.dib_bytes);
+                            let _ = set_global_bytes(CF_DIB.0 as u32, &img.dib_bytes, false);
                             if let Some(ref png) = img.png_bytes {
                                 let png_fmt = RegisterClipboardFormatW(w!("PNG"));
                                 if png_fmt != 0 {
-                                    let _ = set_global_bytes(png_fmt, png);
+                                    let _ = set_global_bytes(png_fmt, png, false);
                                 }
                             }
                         }
@@ -1249,7 +1302,16 @@ pub fn read_board_fragment_from_clipboard() -> Option<String> {
         };
         use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
-        // SAFETY: Standard Win32 clipboard read with explicit GlobalUnlock + CloseClipboard.
+        struct GlobalLockGuard(HGLOBAL);
+        impl Drop for GlobalLockGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = GlobalUnlock(self.0);
+                }
+            }
+        }
+
+        // SAFETY: Standard Win32 clipboard read with RAII GlobalLockGuard + CloseClipboard.
         unsafe {
             let frag_fmt = RegisterClipboardFormatW(w!("com.charkle.board-fragment"));
             if frag_fmt == 0 || IsClipboardFormatAvailable(frag_fmt).is_err() {
@@ -1269,14 +1331,13 @@ pub fn read_board_fragment_from_clipboard() -> Option<String> {
                 if ptr.is_null() {
                     return None;
                 }
+                let _lock_guard = GlobalLockGuard(hglobal);
                 let bytes = std::slice::from_raw_parts(ptr as *const u8, size);
                 let trimmed = match bytes.iter().position(|&b| b == 0) {
                     Some(nul) => &bytes[..nul],
                     None => bytes,
                 };
-                let text = std::str::from_utf8(trimmed).ok()?.to_string();
-                let _ = GlobalUnlock(hglobal);
-                Some(text)
+                Some(std::str::from_utf8(trimmed).ok()?.to_string())
             })();
             let _ = CloseClipboard();
             out
@@ -1512,7 +1573,8 @@ mod tests {
 
         let seq_before = clipboard_sequence_number();
         let outcome =
-            copy_files_to_clipboard_checked(&[f1.clone()], Some(seq_before), None).unwrap();
+            copy_files_to_clipboard_checked(std::slice::from_ref(&f1), Some(seq_before), None)
+                .unwrap();
         match outcome {
             ClipboardWriteOutcome::Written {
                 count,

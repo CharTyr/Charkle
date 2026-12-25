@@ -76,15 +76,17 @@ export function computeNoteEditPresentationGeometry(params: {
     ),
   };
 
-  const baseFont = Number.isFinite(params.nodeFontSize) ? params.nodeFontSize : 14;
+  const baseFont = Number.isFinite(params.nodeFontSize)
+    ? Math.max(12, Math.min(96, params.nodeFontSize))
+    : 14;
   return {
     width,
     height,
     liftedCenter,
     restingOffset,
     restingRotationDegrees: shortestRotationDegrees(params.nodeRotationDegrees),
-    scaledTitleFont: Math.max(13, Math.min(36, Math.max(13, baseFont) * safeZoom)),
-    scaledBodyFont: Math.max(12, Math.min(32, Math.max(12, baseFont) * safeZoom)),
+    scaledTitleFont: Math.max(13, Math.min(96, Math.max(13, baseFont) * safeZoom)),
+    scaledBodyFont: Math.max(12, Math.min(96, Math.max(12, baseFont) * safeZoom)),
     padding: Math.max(12, Math.min(20, 12 * safeZoom)),
   };
 }
@@ -132,10 +134,27 @@ export const NoteEditOverlay: React.FC<NoteEditOverlayProps> = ({
   const reduceMotion = useMemo(() => isSystemMotionReduced(), []);
   const isComposingRef = useRef(false);
   const finishedRef = useRef(false);
+  const closedRef = useRef(false);
+  const dismissTimerRef = useRef<number | null>(null);
   const titleRef = useRef<HTMLInputElement | null>(null);
   const bodyRef = useRef<HTMLTextAreaElement | null>(null);
   const draftRef = useRef({ title: initialTitle, text: initialText, style: initialStyle });
   draftRef.current = { title, text, style };
+
+  const clearDismissTimer = useCallback(() => {
+    if (dismissTimerRef.current !== null) {
+      window.clearTimeout(dismissTimerRef.current);
+      dismissTimerRef.current = null;
+    }
+  }, []);
+
+  const closeOnce = useCallback(() => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    onCloseComplete();
+  }, [onCloseComplete]);
+
+  useEffect(() => () => clearDismissTimer(), [clearDismissTimer]);
 
   const geom = useMemo(
     () =>
@@ -183,18 +202,20 @@ export const NoteEditOverlay: React.FC<NoteEditOverlayProps> = ({
 
   const finishImmediately = useCallback(
     (skipCancelCheck = false) => {
-      if (finishedRef.current) return;
-      finishedRef.current = true;
-      const cur = draftRef.current;
-      const isEmpty = cur.title.trim().length === 0 && cur.text.trim().length === 0;
-      if (!skipCancelCheck && isNewlyCreated && isEmpty) {
-        onCancelEmptyCreation();
-      } else {
-        onCommit(cur, true);
+      clearDismissTimer();
+      if (!finishedRef.current) {
+        finishedRef.current = true;
+        const cur = draftRef.current;
+        const isEmpty = cur.title.trim().length === 0 && cur.text.trim().length === 0;
+        if (!skipCancelCheck && isNewlyCreated && isEmpty) {
+          onCancelEmptyCreation();
+        } else {
+          onCommit(cur, true);
+        }
       }
-      onCloseComplete();
+      closeOnce();
     },
-    [isNewlyCreated, onCancelEmptyCreation, onCommit, onCloseComplete],
+    [clearDismissTimer, closeOnce, isNewlyCreated, onCancelEmptyCreation, onCommit],
   );
 
   useEffect(() => {
@@ -215,23 +236,37 @@ export const NoteEditOverlay: React.FC<NoteEditOverlayProps> = ({
         return;
       }
       setIsPresented(false);
-      window.setTimeout(() => finishImmediately(false), NOTE_LIFT_EXIT_MS);
+      clearDismissTimer();
+      dismissTimerRef.current = window.setTimeout(() => {
+        dismissTimerRef.current = null;
+        finishImmediately(false);
+      }, NOTE_LIFT_EXIT_MS);
       return;
     }
 
-    // Commit synchronously BEFORE exit animation so world-space handoff never flickers
+    // Commit synchronously BEFORE exit animation so world-space handoff never flickers,
+    // and mark finishedRef immediately so concurrent flush/unmount cannot double-commit.
+    finishedRef.current = true;
     onCommit(cur, true);
     if (reduceMotion) {
-      finishedRef.current = true;
-      onCloseComplete();
+      closeOnce();
       return;
     }
     setIsPresented(false);
-    window.setTimeout(() => {
-      finishedRef.current = true;
-      onCloseComplete();
+    clearDismissTimer();
+    dismissTimerRef.current = window.setTimeout(() => {
+      dismissTimerRef.current = null;
+      closeOnce();
     }, NOTE_LIFT_EXIT_MS);
-  }, [isDismissing, isNewlyCreated, reduceMotion, finishImmediately, onCommit, onCloseComplete]);
+  }, [
+    clearDismissTimer,
+    closeOnce,
+    finishImmediately,
+    isDismissing,
+    isNewlyCreated,
+    onCommit,
+    reduceMotion,
+  ]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
@@ -329,7 +364,8 @@ export const NoteEditOverlay: React.FC<NoteEditOverlayProps> = ({
                 !e.ctrlKey &&
                 !e.metaKey &&
                 !isComposingRef.current &&
-                !e.nativeEvent.isComposing
+                !e.nativeEvent.isComposing &&
+                e.keyCode !== 229
               ) {
                 e.preventDefault();
                 bodyRef.current?.focus();

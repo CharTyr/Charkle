@@ -1,5 +1,9 @@
 import { pasteLocalFiles } from '../capture/pasteLocalFiles';
-import { registerBoardDrafts } from '../../stores/moodboardStore';
+import {
+  pasteMoodboardFromClipboard,
+  registerBoardDrafts,
+  startMoodboardNativePasteCheck,
+} from '../../stores/moodboardStore';
 import { MoodboardUnsavedIndicator } from './MoodboardUnsavedGuard';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -118,7 +122,7 @@ import {
   clampMoodboardZoom,
   contentBoundingBox,
   extractBoardFragment,
-  parseBoardFragmentJson,
+  rotatedPoint,
   scaleBoardNodes,
   unionNodeBoundingBox,
 } from './boardCommands';
@@ -187,7 +191,8 @@ interface LiveMultiScaleState {
   nodeIds: string[];
   corner: ResizeCorner;
   origBounds: BoardRect;
-  anchorWorld: BoardPoint;
+  cornerAnchorWorld: BoardPoint;
+  activeAnchorWorld: BoardPoint;
   startDist: number;
   factor: number;
   previewFrames: Record<string, BoardRect>;
@@ -255,15 +260,39 @@ function escapeCssAttrValue(value: string): string {
     : value.replace(/["\\]/g, '\\$&');
 }
 
-function isRectInsideGroup(child: BoardRect, group: BoardRect): boolean {
+function isRectInsideGroup(
+  child: BoardRect,
+  group: BoardRect,
+  groupRotationDegrees = 0,
+): boolean {
   const cx = child.x + child.width * 0.5;
   const cy = child.y + child.height * 0.5;
+  const center = { x: group.x + group.width * 0.5, y: group.y + group.height * 0.5 };
+  const local =
+    Number.isFinite(groupRotationDegrees) && Math.abs(groupRotationDegrees) > 0.0001
+      ? rotatedPoint({ x: cx, y: cy }, center, -groupRotationDegrees)
+      : { x: cx, y: cy };
   return (
-    cx >= group.x &&
-    cx <= group.x + group.width &&
-    cy >= group.y &&
-    cy <= group.y + group.height
+    local.x >= group.x &&
+    local.x <= group.x + group.width &&
+    local.y >= group.y &&
+    local.y <= group.y + group.height
   );
+}
+
+function isPointInsideHollowGroupInterior(
+  worldPt: BoardPoint,
+  rect: BoardRect,
+  rotationDegrees: number,
+): boolean {
+  const center = { x: rect.x + rect.width * 0.5, y: rect.y + rect.height * 0.5 };
+  const local =
+    Number.isFinite(rotationDegrees) && Math.abs(rotationDegrees) > 0.0001
+      ? rotatedPoint(worldPt, center, -rotationDegrees)
+      : worldPt;
+  const relX = local.x - rect.x;
+  const relY = local.y - rect.y;
+  return relY > 38 && relX > 12 && relX < rect.width - 12 && relY < rect.height - 12;
 }
 
 function positiveMod(a: number, m: number): number {
@@ -563,9 +592,6 @@ export const MoodboardStudioView: React.FC = () => {
   const selectedNodeIds = useMoodboardStore((s) => s.selectedNodeIds);
   const selectedConnectorId = useMoodboardStore((s) => s.selectedConnectorId);
   const swappingNodeId = useMoodboardStore((s) => s.swappingNodeId);
-  const clipboardAssetIds = useMoodboardStore((s) => s.clipboardAssetIds);
-  const clipboardIsCut = useMoodboardStore((s) => s.clipboardIsCut);
-  const clipboardFragmentJson = useMoodboardStore((s) => s.clipboardFragmentJson);
   const setSelectedNodeIds = useMoodboardStore((s) => s.setSelectedNodeIds);
   const setSelectedConnectorId = useMoodboardStore((s) => s.setSelectedConnectorId);
   const setSwappingNodeId = useMoodboardStore((s) => s.setSwappingNodeId);
@@ -591,7 +617,6 @@ export const MoodboardStudioView: React.FC = () => {
   const removeNodes = useMoodboardStore((s) => s.removeNodes);
   const switchBoardMode = useMoodboardStore((s) => s.switchBoardMode);
   const tidyActiveBoard = useMoodboardStore((s) => s.tidyActiveBoard);
-  const syncBoardPalette = useMoodboardStore((s) => s.syncBoardPalette);
   const alignSelectedNodes = useMoodboardStore((s) => s.alignSelectedNodes);
   const distributeSelectedNodes = useMoodboardStore((s) => s.distributeSelectedNodes);
   const moveSelectedLayer = useMoodboardStore((s) => s.moveSelectedLayer);
@@ -599,7 +624,6 @@ export const MoodboardStudioView: React.FC = () => {
   const ungroupSelectedNodes = useMoodboardStore((s) => s.ungroupSelectedNodes);
   const nudgeSelectedNodes = useMoodboardStore((s) => s.nudgeSelectedNodes);
   const duplicateSelectedNodes = useMoodboardStore((s) => s.duplicateSelectedNodes);
-  const pasteBoardFragment = useMoodboardStore((s) => s.pasteBoardFragment);
 
   const isDark = useResolvedIsDark();
   const transport = getTransport();
@@ -1263,10 +1287,13 @@ export const MoodboardStudioView: React.FC = () => {
     const isScrollableFloatingDescendant = (target: EventTarget | null): boolean => {
       let cur = target as HTMLElement | null;
       while (cur && cur !== el) {
+        if (cur.dataset?.testid === 'note-edit-overlay') {
+          return true;
+        }
         if (cur.tagName === 'TEXTAREA') {
           if (cur.scrollHeight > cur.clientHeight + 1) return true;
         }
-        if (cur.dataset?.stageFloatingUi === 'true' || cur.dataset?.testid === 'note-edit-overlay') {
+        if (cur.dataset?.stageFloatingUi === 'true') {
           const style = window.getComputedStyle(cur);
           if (
             (style.overflowY === 'auto' || style.overflowY === 'scroll') &&
@@ -1342,7 +1369,7 @@ export const MoodboardStudioView: React.FC = () => {
     for (const other of safeNodes) {
       if ('groupFrame' in other.kind) continue;
       for (const g of groups) {
-        if (isRectInsideGroup(other.frame, g.frame)) {
+        if (isRectInsideGroup(other.frame, g.frame, g.rotationDegrees)) {
           counts.set(g.id, (counts.get(g.id) ?? 0) + 1);
         }
       }
@@ -1430,7 +1457,7 @@ export const MoodboardStudioView: React.FC = () => {
             other.id !== groupNode.id &&
             !other.isLocked &&
             !('groupFrame' in other.kind) &&
-            isRectInsideGroup(other.frame, groupNode.frame),
+            isRectInsideGroup(other.frame, groupNode.frame, groupNode.rotationDegrees),
         )
         .map((o) => o.id),
     [],
@@ -1511,11 +1538,19 @@ export const MoodboardStudioView: React.FC = () => {
   );
 
   const removeBoardNodesWithFeedback = useCallback(
-    (nodeIds: string[]) => {
+    (nodeIds: string[], opts?: { forceLocked?: boolean }) => {
       if (nodeIds.length === 0) return;
-      setEditingNoteId((cur) => (cur && nodeIds.includes(cur) ? null : cur));
-      setEditingGroupId((cur) => (cur && nodeIds.includes(cur) ? null : cur));
-      removeNodes(nodeIds, { assetsById: assetsByIdRef.current, showUndoToast: true });
+      const removable = safeNodesRef.current
+        .filter((n) => nodeIds.includes(n.id) && (opts?.forceLocked || !n.isLocked))
+        .map((n) => n.id);
+      if (removable.length === 0) return;
+      setEditingNoteId((cur) => (cur && removable.includes(cur) ? null : cur));
+      setEditingGroupId((cur) => (cur && removable.includes(cur) ? null : cur));
+      removeNodes(removable, {
+        assetsById: assetsByIdRef.current,
+        showUndoToast: true,
+        forceLocked: opts?.forceLocked,
+      });
     },
     [removeNodes],
   );
@@ -1542,8 +1577,11 @@ export const MoodboardStudioView: React.FC = () => {
         }
         void transport.writeBoardFragmentClipboard(json, assetIds).catch(() => {});
       }
+      // Include all extracted group-member nodes so cutting a group removes its unlocked members atomically
+      const cutCandidateIds =
+        fragment.nodes.length > 0 ? new Set(fragment.nodes.map((n) => n.id)) : idSet;
       const existingUnlockedIds = safeNodesRef.current
-        .filter((n) => idSet.has(n.id) && !n.isLocked)
+        .filter((n) => cutCandidateIds.has(n.id) && !n.isLocked)
         .map((n) => n.id);
       if (existingUnlockedIds.length > 0) {
         setEditingNoteId((cur) => (cur && existingUnlockedIds.includes(cur) ? null : cur));
@@ -1564,62 +1602,42 @@ export const MoodboardStudioView: React.FC = () => {
   const handlePasteIntoBoard = useCallback(
     async (dropPt?: BoardPoint) => {
       const origin = dropPt ?? getSpawnWorldCenter();
-      // 1. Prefer full-node rich board fragment from system clipboard or store mirror
-      try {
-        const systemJson = await transport.readBoardFragmentClipboard().catch(() => null);
-        const rawJson = systemJson ?? clipboardFragmentJson;
-        const fragment = parseBoardFragmentJson(rawJson);
-        if (fragment && fragment.nodes.length > 0) {
-          const pastedIds = pasteBoardFragment(fragment, origin, assetsByIdRef.current);
-          if (pastedIds.length > 0) {
-            if (clipboardIsCut) {
-              setBoardClipboard([], false);
-            }
-            pushToast({
-              message: `已粘贴 ${pastedIds.length} 项画布元素`,
-              tone: 'success',
-              durationMs: 2200,
-            });
-            return;
-          }
+      const handled = await pasteMoodboardFromClipboard({
+        dropPt: origin,
+        assetsById: assetsByIdRef.current,
+        allowEmptyToast: false,
+      });
+      if (handled) return;
+
+      // Context-menu fallback for clipboard URLs when DOM `paste` event did not fire
+      const text = (await navigator.clipboard?.readText?.().catch(() => ''))?.trim() ?? '';
+      if (/^https?:\/\/\S+$/i.test(text)) {
+        const coord = useCoordinatorStore.getState();
+        const lib = useLibraryStore.getState();
+        const created = await lib.ingestUrl(text, null, null, null, coord.destination, {
+          silentToast: true,
+        });
+        if (created.length > 0) {
+          created.forEach((asset, idx) => {
+            addAssetNodeAt(
+              asset.id,
+              { x: origin.x + idx * 28, y: origin.y + idx * 24 },
+              asset,
+              assetsByIdRef.current,
+            );
+          });
+          const boardTitle = useMoodboardStore.getState().activeBoard?.title || '情绪板';
+          pushToast({
+            message: `已粘贴链接并上板到「${boardTitle}」`,
+            tone: 'success',
+          });
+          return;
         }
-      } catch {
-        // Fall through to asset clipboard
       }
 
-      // 2. Fallback to asset-ID clipboard
-      if (clipboardAssetIds.length > 0) {
-        clipboardAssetIds.forEach((aid, idx) => {
-          addAssetNodeAt(
-            aid,
-            { x: origin.x + idx * 24, y: origin.y + idx * 24 },
-            assetsByIdRef.current.get(aid) ?? null,
-          );
-        });
-        if (clipboardIsCut) {
-          setBoardClipboard([], false);
-        }
-        syncBoardPalette(assetsByIdRef.current);
-        pushToast({
-          message: `已粘贴 ${clipboardAssetIds.length} 项素材到情绪板`,
-          tone: 'success',
-        });
-        return;
-      }
       pushToast({ message: '剪贴板中没有可粘贴的情绪板元素', tone: 'info', durationMs: 2200 });
     },
-    [
-      addAssetNodeAt,
-      clipboardAssetIds,
-      clipboardFragmentJson,
-      clipboardIsCut,
-      getSpawnWorldCenter,
-      pasteBoardFragment,
-      pushToast,
-      setBoardClipboard,
-      syncBoardPalette,
-      transport,
-    ],
+    [addAssetNodeAt, getSpawnWorldCenter, pushToast],
   );
 
   const openBoardAsset = useCallback(
@@ -1740,6 +1758,22 @@ export const MoodboardStudioView: React.FC = () => {
         return;
       }
 
+      // Layer order shortcuts: Ctrl+]/[ (forward/backward) & Ctrl+Shift+]/[ (front/back)
+      if (mod && !e.altKey && !isEditorialRef.current && selectedNodeIds.length > 0) {
+        const isRightBracket = e.code === 'BracketRight' || e.key === ']' || e.key === '}';
+        const isLeftBracket = e.code === 'BracketLeft' || e.key === '[' || e.key === '{';
+        if (isRightBracket) {
+          e.preventDefault();
+          moveSelectedLayer(e.shiftKey ? 'front' : 'forward');
+          return;
+        }
+        if (isLeftBracket) {
+          e.preventDefault();
+          moveSelectedLayer(e.shiftKey ? 'back' : 'backward');
+          return;
+        }
+      }
+
       if (mod && !e.shiftKey && !e.altKey) {
         if (lower === 's') {
           e.preventDefault();
@@ -1771,9 +1805,11 @@ export const MoodboardStudioView: React.FC = () => {
           return;
         }
         if (lower === 'v') {
-          if (clipboardFragmentJson || clipboardAssetIds.length > 0) {
-            e.preventDefault();
-            void handlePasteIntoBoard();
+          if (!e.repeat) {
+            void startMoodboardNativePasteCheck({
+              dropPt: getSpawnWorldCenter(),
+              assetsById: assetsByIdRef.current,
+            });
           }
           return;
         }
@@ -1999,8 +2035,8 @@ export const MoodboardStudioView: React.FC = () => {
     zoomMenuOpen,
     tool,
     genOpen,
-    clipboardAssetIds,
-    clipboardFragmentJson,
+    getSpawnWorldCenter,
+    moveSelectedLayer,
     setSelectedNodeIds,
     setSwappingNodeId,
     rotateNodes,
@@ -2008,7 +2044,6 @@ export const MoodboardStudioView: React.FC = () => {
     switchBoardMode,
     handleCopyNodes,
     handleCutNodes,
-    handlePasteIntoBoard,
     duplicateSelectedNodes,
     groupSelectedNodes,
     ungroupSelectedNodes,
@@ -2225,7 +2260,7 @@ export const MoodboardStudioView: React.FC = () => {
         return;
       }
 
-      // 6b. Multi-select similarity corner scale (Alt scales around center, default opposite corner)
+      // 6b. Multi-select similarity corner scale (Alt toggles center vs original opposite corner without jumping)
       const ms = liveMultiScaleRef.current;
       if (ms) {
         const doc = useMoodboardStore.getState().activeBoard;
@@ -2236,18 +2271,32 @@ export const MoodboardStudioView: React.FC = () => {
               x: ms.origBounds.x + ms.origBounds.width * 0.5,
               y: ms.origBounds.y + ms.origBounds.height * 0.5,
             }
-          : ms.anchorWorld;
+          : ms.cornerAnchorWorld;
         const refStartDist = altKey ? ms.startDist * 0.5 : ms.startDist;
         const curDist = Math.hypot(curWorld.x - anchor.x, curWorld.y - anchor.y);
         const factor = Math.max(0.1, Math.min(8, curDist / Math.max(12, refStartDist)));
         const scaledDoc = scaleBoardNodes(doc, new Set(ms.nodeIds), factor, anchor);
+        const origById = new Map(doc.nodes.map((n) => [n.id, n.frame]));
+        const selectedSet = new Set(ms.nodeIds);
         const previewFrames: Record<string, BoardRect> = {};
         for (const n of scaledDoc.nodes) {
-          if (ms.nodeIds.includes(n.id)) {
+          const prevFrame = origById.get(n.id);
+          const changed =
+            !prevFrame ||
+            Math.abs(n.frame.x - prevFrame.x) > 1e-4 ||
+            Math.abs(n.frame.y - prevFrame.y) > 1e-4 ||
+            Math.abs(n.frame.width - prevFrame.width) > 1e-4 ||
+            Math.abs(n.frame.height - prevFrame.height) > 1e-4;
+          if (selectedSet.has(n.id) || changed) {
             previewFrames[n.id] = n.frame;
           }
         }
-        const next: LiveMultiScaleState = { ...ms, anchorWorld: anchor, factor, previewFrames };
+        const next: LiveMultiScaleState = {
+          ...ms,
+          activeAnchorWorld: anchor,
+          factor,
+          previewFrames,
+        };
         liveMultiScaleRef.current = next;
         setLiveMultiScale(next);
         return;
@@ -2498,7 +2547,7 @@ export const MoodboardStudioView: React.FC = () => {
 
       if (ms && Math.abs(ms.factor - 1) > 0.005) {
         mutateActiveBoard(
-          (doc) => scaleBoardNodes(doc, new Set(ms.nodeIds), ms.factor, ms.anchorWorld),
+          (doc) => scaleBoardNodes(doc, new Set(ms.nodeIds), ms.factor, ms.activeAnchorWorld),
           { actionName: '等比缩放选区' },
         );
       }
@@ -3103,7 +3152,8 @@ export const MoodboardStudioView: React.FC = () => {
       nodeIds: selectedUnlockedNodes.map((n) => n.id),
       corner,
       origBounds,
-      anchorWorld,
+      cornerAnchorWorld: anchorWorld,
+      activeAnchorWorld: anchorWorld,
       startDist,
       factor: 1,
       previewFrames: {},
@@ -3113,7 +3163,6 @@ export const MoodboardStudioView: React.FC = () => {
   };
 
   const showTransformPill = tool === 'select' && selectedNodeIds.length > 0;
-  const dockLayout = resolveMoodboardDockLayout(stageSize.width);
   const hudSelectionKind =
     selectedConnectorId
       ? 'connector'
@@ -3139,6 +3188,19 @@ export const MoodboardStudioView: React.FC = () => {
     isActivelyInteracting: isActiveCanvasManipulation,
     isActivelyPanning: Boolean(livePan),
   });
+  const headerCompact = hudLayout.tier >= 7 || stageSize.width < 520;
+  const hudDockMode = hudLayout.stackZoomAboveDock
+    ? hudLayout.dockNeedsHorizontalScroll
+      ? 'stacked-scroll'
+      : 'stacked'
+    : hudLayout.dockCentered
+      ? 'centered'
+      : 'inline-flex';
+  const hudDockTierLabel: MoodboardDockLayoutTier = hudLayout.stackZoomAboveDock
+    ? 'compact'
+    : hudLayout.dockCentered
+      ? 'wide'
+      : 'medium';
   const showEditorialStyleInHeader = stageSize.width + (inspectorOpen ? 300 : 0) >= 580;
 
   return (
@@ -3158,7 +3220,7 @@ export const MoodboardStudioView: React.FC = () => {
               onClick={() => setDestination({ type: 'moodboardsHome' })}
             >
               <ArrowLeft16Regular className="w-3.5 h-3.5" />
-              {!dockLayout.compactHeader && <span>情绪板</span>}
+              {!headerCompact && <span>情绪板</span>}
             </Button>
           </Tooltip>
           <input
@@ -3239,7 +3301,7 @@ export const MoodboardStudioView: React.FC = () => {
               className="shrink-0 whitespace-nowrap"
             >
               <Sparkle16Regular className="w-3.5 h-3.5" />
-              {!dockLayout.compactHeader && <span>智能策展</span>}
+              {!headerCompact && <span>智能策展</span>}
             </Button>
           </Tooltip>
 
@@ -3249,11 +3311,12 @@ export const MoodboardStudioView: React.FC = () => {
               variant="accent"
               size="xs"
               aria-label="导出"
+              data-export-icon-only={hudLayout.showsExportLabel ? 'false' : 'true'}
               onClick={() => setExportOpen((v) => !v)}
               className="shrink-0 whitespace-nowrap"
             >
               <ArrowDownload16Regular className="w-3.5 h-3.5" />
-              {dockLayout.showExportLabel && <span>导出</span>}
+              {hudLayout.showsExportLabel && <span>导出</span>}
             </Button>
           </Tooltip>
 
@@ -3370,14 +3433,9 @@ export const MoodboardStudioView: React.FC = () => {
               }
               const worldPt = clientToWorld(e.clientX, e.clientY);
               const r = effectiveFramesRef.current.get(hitNode.id) ?? hitNode.frame;
-              const relX = worldPt.x - r.x;
-              const relY = worldPt.y - r.y;
               const isInsideHollowInterior =
                 !selectedNodeIdSet.has(hitNode.id) &&
-                relY > 38 &&
-                relX > 12 &&
-                relX < r.width - 12 &&
-                relY < r.height - 12;
+                isPointInsideHollowGroupInterior(worldPt, r, effectiveRotation(hitNode));
               if (!isInsideHollowInterior) {
                 return;
               }
@@ -3520,9 +3578,7 @@ export const MoodboardStudioView: React.FC = () => {
                 // Hollow groupFrame hit zone: interior passes through for canvas marquee when not already selected
                 if (!isEditorial && tool === 'select' && 'groupFrame' in node.kind && !selected) {
                   const worldPt = clientToWorld(e.clientX, e.clientY);
-                  const relX = worldPt.x - rect.x;
-                  const relY = worldPt.y - rect.y;
-                  if (relY > 38 && relX > 12 && relX < rect.width - 12 && relY < rect.height - 12) {
+                  if (isPointInsideHollowGroupInterior(worldPt, rect, rot)) {
                     return;
                   }
                 }
@@ -3908,7 +3964,9 @@ export const MoodboardStudioView: React.FC = () => {
                             preferHighRes={zoomLod === 'near'}
                             autoplayLoop={refKind.autoplayLoop}
                             cropStyle={cropStyle}
-                            onRemoveMissing={() => removeBoardNodesWithFeedback([node.id])}
+                            onRemoveMissing={() =>
+                              removeBoardNodesWithFeedback([node.id], { forceLocked: true })
+                            }
                           />
                         </div>
 
@@ -4755,7 +4813,7 @@ export const MoodboardStudioView: React.FC = () => {
               <div
                 style={{
                   paddingLeft: 14,
-                  paddingRight: dockLayout.paletteTrailingClearance ? 96 : 14,
+                  paddingRight: hudLayout.tier >= 6 ? 96 : 14,
                   opacity: hudLayout.hideContextualChrome ? 0 : 1,
                 }}
                 className="pointer-events-none absolute top-3.5 inset-x-0 z-30 flex justify-center"
@@ -4882,19 +4940,20 @@ export const MoodboardStudioView: React.FC = () => {
               </div>
             );
 
-            const toolBtnSize = dockLayout.compactButtons ? 'h-7 w-7' : 'h-8 w-8';
-            const toolIconSize = dockLayout.compactButtons ? 14 : 16;
-            const insertBtnSize = dockLayout.compactButtons ? 'h-7 px-1.5' : 'h-8 px-2';
-            const insertIconSize = dockLayout.compactButtons ? 14 : 15;
+            const toolBtnSize = hudLayout.dockCompact ? 'h-7 w-7' : 'h-8 w-8';
+            const toolIconSize = hudLayout.dockCompact ? 14 : 16;
+            const insertBtnSize = hudLayout.dockCompact ? 'h-7 px-1.5' : 'h-8 px-2';
+            const insertIconSize = hudLayout.dockCompact ? 14 : 15;
             const toolIconStyle = { width: toolIconSize, height: toolIconSize };
             const insertIconStyle = { width: insertIconSize, height: insertIconSize };
 
             const toolDockElement = (
               <div
                 data-testid="moodboard-tool-dock"
+                data-dock-compact={hudLayout.dockCompact ? 'true' : 'false'}
                 className={[
                   'pointer-events-auto win-acrylic flex items-center text-[12px] shrink-0 rounded-[var(--win-radius-overlay)]',
-                  dockLayout.compactButtons ? 'px-1.5 py-1 gap-0.5' : 'px-2 py-1.5 gap-1',
+                  hudLayout.dockCompact ? 'px-1.5 py-1 gap-0.5' : 'px-2 py-1.5 gap-1',
                 ].join(' ')}
               >
                 <Tooltip content="选择" shortcut="V" side="top">
@@ -4991,14 +5050,14 @@ export const MoodboardStudioView: React.FC = () => {
                   </button>
                 </Tooltip>
 
-                {/* Inline contextual options strictly on >= 960px wide canvas */}
-                {dockLayout.inlineToolOptions && hudLayout.inlineToolOptions && tool === 'ink' && (
+                {/* Inline contextual options negotiated by 7-tier HUD solver (Tiers 1–2) */}
+                {hudLayout.inlineToolOptions && hudLayout.activeToolOptions === 'pen' && (
                   <>
                     <div className="h-4.5 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
                     {penOptionsContent}
                   </>
                 )}
-                {dockLayout.inlineToolOptions && hudLayout.inlineToolOptions && tool === 'connector' && (
+                {hudLayout.inlineToolOptions && hudLayout.activeToolOptions === 'connector' && (
                   <>
                     <div className="h-4.5 w-px bg-[var(--win-stroke-divider)] mx-0.5 shrink-0" />
                     {connectorOptionsContent}
@@ -5019,7 +5078,7 @@ export const MoodboardStudioView: React.FC = () => {
                     ].join(' ')}
                   >
                     <Note16Regular style={insertIconStyle} />
-                    {dockLayout.showInsertLabels && <span>便签</span>}
+                    {!hudLayout.dockCompact && <span>便签</span>}
                   </button>
                 </Tooltip>
 
@@ -5034,7 +5093,7 @@ export const MoodboardStudioView: React.FC = () => {
                     ].join(' ')}
                   >
                     <SquareHint16Regular style={insertIconStyle} />
-                    {dockLayout.showInsertLabels && <span>分组</span>}
+                    {!hudLayout.dockCompact && <span>分组</span>}
                   </button>
                 </Tooltip>
 
@@ -5049,7 +5108,7 @@ export const MoodboardStudioView: React.FC = () => {
                     ].join(' ')}
                   >
                     <Color16Regular style={insertIconStyle} />
-                    {dockLayout.showInsertLabels && <span>色卡</span>}
+                    {!hudLayout.dockCompact && <span>色卡</span>}
                   </button>
                 </Tooltip>
 
@@ -5071,12 +5130,13 @@ export const MoodboardStudioView: React.FC = () => {
               </div>
             );
 
-            const zoomCompact = dockLayout.tier !== 'wide';
+            const zoomCompact = hudLayout.zoomCompact;
             const zoomBtnSize = zoomCompact ? 'h-5.5 w-5.5' : 'h-6 w-6';
             const zoomIconClass = zoomCompact ? 'w-3 h-3' : 'w-3.5 h-3.5';
             const zoomPillElement = !isEditorial ? (
               <div
                 data-testid="freeform-zoom-controls"
+                data-zoom-compact={zoomCompact ? 'true' : 'false'}
                 data-stage-floating-ui="true"
                 className={[
                   'pointer-events-auto win-acrylic rounded-[var(--win-radius-overlay)] flex items-center select-none shrink-0',
@@ -5152,13 +5212,15 @@ export const MoodboardStudioView: React.FC = () => {
             return (
               <div
                 data-testid="moodboard-bottom-hud"
-                data-dock-tier={dockLayout.tier}
+                data-dock-tier={hudDockTierLabel}
+                data-dock-mode={hudDockMode}
                 data-hud-tier={hudLayout.tier}
                 data-stage-floating-ui="true"
                 className="pointer-events-none absolute inset-x-0 bottom-0 z-30 px-3.5 pb-4 flex flex-col items-center gap-2"
               >
                 {/* Connector Inline Selection Bar (when a connector is selected) */}
                 {selectedConnector &&
+                  hudLayout.showsSelectionBar &&
                   !showTransformPill &&
                   !hudLayout.hideContextualChrome && (
                     <div
@@ -5241,6 +5303,7 @@ export const MoodboardStudioView: React.FC = () => {
 
                 {/* Floating Selected Transform & Layout Bar (stacked cleanly above Tool Dock; 0ms hidden during manipulation) */}
                 {showTransformPill &&
+                  hudLayout.showsSelectionBar &&
                   !hudLayout.hideContextualChrome &&
                   (() => {
                     const selectedNodesList = safeNodes.filter((n) =>
@@ -5607,20 +5670,40 @@ export const MoodboardStudioView: React.FC = () => {
                     );
                   })()}
 
-                {/* Floating Contextual Tool Options Sub-Capsule when not inlined */}
-                {!(dockLayout.inlineToolOptions && hudLayout.inlineToolOptions) &&
-                  (tool === 'ink' || tool === 'connector') &&
+                {/* Floating Contextual Tool Options Sub-Capsule when 7-tier HUD detaches options */}
+                {hudLayout.showsFloatingToolOptionsBar &&
                   !hudLayout.hideContextualChrome && (
                     <div
                       data-testid="floating-tool-options-pill"
-                      className="pointer-events-auto win-acrylic charkle-reveal-bottom rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 max-w-full overflow-x-auto charkle-scroll-hidden"
+                      data-stage-floating-ui="true"
+                      style={{ maxWidth: hudLayout.floatingToolOptionsWidth }}
+                      className="pointer-events-auto win-acrylic charkle-reveal-bottom rounded-[var(--win-radius-overlay)] px-2.5 py-1.5 flex items-center gap-1.5 overflow-x-auto charkle-scroll-hidden"
                     >
-                      {tool === 'ink' ? penOptionsContent : connectorOptionsContent}
+                      {hudLayout.activeToolOptions === 'pen'
+                        ? penOptionsContent
+                        : connectorOptionsContent}
                     </div>
                   )}
 
-                {/* Adaptive Bottom Tool Dock + Zoom Controls Row */}
-                {dockLayout.tier === 'wide' ? (
+                {/* Adaptive 7-Tier Bottom Tool Dock + Zoom Controls Row */}
+                {hudLayout.stackZoomAboveDock ? (
+                  <div className="w-full flex flex-col items-center gap-2">
+                    {zoomPillElement && (
+                      <div className="w-full flex justify-end">{zoomPillElement}</div>
+                    )}
+                    {hudLayout.dockNeedsHorizontalScroll ? (
+                      <div
+                        data-testid="moodboard-dock-scroll-wrap"
+                        data-stage-floating-ui="true"
+                        className="pointer-events-auto max-w-full overflow-x-auto charkle-scroll-hidden px-0.5"
+                      >
+                        {toolDockElement}
+                      </div>
+                    ) : (
+                      toolDockElement
+                    )}
+                  </div>
+                ) : hudLayout.dockCentered ? (
                   <div className="relative w-full flex items-center justify-center">
                     {toolDockElement}
                     {zoomPillElement && (
@@ -5629,28 +5712,12 @@ export const MoodboardStudioView: React.FC = () => {
                       </div>
                     )}
                   </div>
-                ) : dockLayout.tier === 'medium' ? (
+                ) : (
                   <div className="w-full flex items-center justify-between gap-2.5">
                     <div className="flex-1 flex justify-center min-w-0">
                       {toolDockElement}
                     </div>
                     {zoomPillElement && <div className="shrink-0">{zoomPillElement}</div>}
-                  </div>
-                ) : (
-                  <div className="w-full flex flex-col items-center gap-2">
-                    {zoomPillElement && (
-                      <div className="w-full flex justify-end">{zoomPillElement}</div>
-                    )}
-                    {dockLayout.scrollDockFallback ? (
-                      <div
-                        data-testid="moodboard-dock-scroll-wrap"
-                        className="pointer-events-auto max-w-full overflow-x-auto charkle-scroll-hidden px-0.5"
-                      >
-                        {toolDockElement}
-                      </div>
-                    ) : (
-                      toolDockElement
-                    )}
                   </div>
                 )}
               </div>
@@ -6242,6 +6309,7 @@ export const MoodboardStudioView: React.FC = () => {
               <MenuSeparator />
               <MenuItem
                 tone="danger"
+                disabled={allLocked}
                 icon={<Delete16Regular className="w-4 h-4" />}
                 shortcut="Delete"
                 onSelect={() => {

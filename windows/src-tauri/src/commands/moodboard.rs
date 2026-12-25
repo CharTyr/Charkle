@@ -221,18 +221,26 @@ pub async fn export_moodboard_to_pureref(
     let engine = state.engine.clone();
     let path = PathBuf::from(destination_path);
     let effective_doc = match selected_node_ids {
-        Some(raw_ids) if !raw_ids.is_empty() => {
+        Some(raw_ids) => {
+            if raw_ids.is_empty() {
+                return Err(charkle_core::error::CoreError::InvalidOperation(
+                    "当前选区为空，没有可导出的画布元素".to_string(),
+                )
+                .into());
+            }
             let ids: HashSet<Uuid> = raw_ids
                 .iter()
                 .filter_map(|s| Uuid::parse_str(s).ok())
                 .collect();
-            if ids.is_empty() {
-                document
-            } else {
-                BoardCommands::export_subset(&document, &ids)
+            if ids.is_empty() || !document.nodes.iter().any(|n| ids.contains(&n.id)) {
+                return Err(charkle_core::error::CoreError::InvalidOperation(
+                    "当前选区未匹配到任何可导出的画布元素".to_string(),
+                )
+                .into());
             }
+            BoardCommands::export_subset(&document, &ids)
         }
-        _ => document,
+        None => document,
     };
     let report = tokio::task::spawn_blocking(move || {
         engine.export_moodboard_to_pure_ref(&effective_doc, &path)

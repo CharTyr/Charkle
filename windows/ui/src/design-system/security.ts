@@ -49,39 +49,114 @@ const STRICT_RELEASE_NOTES_TAGS = [
   'a',
 ];
 
+function parseIpv4Octets(raw: string): [number, number, number, number] | null {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(raw);
+  if (!m) return null;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = Number(m[3]);
+  const d = Number(m[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return null;
+  return [a, b, c, d];
+}
+
+function isNonPublicIpv4(a: number, b: number, c: number, _d: number): boolean {
+  // 0.0.0.0/8, 10.0.0.0/8, 127.0.0.0/8, multicast/reserved >= 224
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  // 100.64.0.0/10 (CGNAT)
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 169 && b === 254) return true;
+  // 172.16.0.0/12 (RFC1918)
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  // 192.0.0.0/24 (IETF Protocol Assignments) & 192.0.2.0/24 (TEST-NET-1)
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  // 192.168.0.0/16 (RFC1918)
+  if (a === 192 && b === 168) return true;
+  // 198.18.0.0/15 (Benchmarking)
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  // 198.51.100.0/24 (TEST-NET-2) & 203.0.113.0/24 (TEST-NET-3)
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return false;
+}
+
+function parseIpv6Segments(raw: string): number[] | null {
+  if (!raw || raw.includes('%')) return null;
+  const halves = raw.split('::');
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string, allowIpv4Tail: boolean): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!tok) return null;
+      if (allowIpv4Tail && i === tokens.length - 1 && tok.includes('.')) {
+        const v4 = parseIpv4Octets(tok);
+        if (!v4) return null;
+        out.push(((v4[0] << 8) | v4[1]) & 0xffff);
+        out.push(((v4[2] << 8) | v4[3]) & 0xffff);
+        continue;
+      }
+      if (!/^[0-9a-f]{1,4}$/i.test(tok)) return null;
+      out.push(Number.parseInt(tok, 16));
+    }
+    return out;
+  };
+
+  if (halves.length === 1) {
+    const segs = parseSide(halves[0], true);
+    return segs && segs.length === 8 ? segs : null;
+  }
+
+  const left = parseSide(halves[0], false);
+  const right = parseSide(halves[1], true);
+  if (!left || !right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isNonPublicIpv6(segs: number[]): boolean {
+  const [s0, s1, s2, s3, s4, s5, s6, s7] = segs;
+  // ::/96 (unspecified ::, loopback ::1, deprecated IPv4-compatible ::a.b.c.d / ::7f00:1)
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0) {
+    return true;
+  }
+  // ::ffff:0:0/96 (IPv4-mapped IPv6)
+  if (s0 === 0 && s1 === 0 && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0xffff) {
+    return isNonPublicIpv4((s6 >> 8) & 0xff, s6 & 0xff, (s7 >> 8) & 0xff, s7 & 0xff);
+  }
+  // 64:ff9b::/96 (NAT64 well-known prefix)
+  if (s0 === 0x0064 && s1 === 0xff9b && s2 === 0 && s3 === 0 && s4 === 0 && s5 === 0) {
+    return isNonPublicIpv4((s6 >> 8) & 0xff, s6 & 0xff, (s7 >> 8) & 0xff, s7 & 0xff);
+  }
+  // fc00::/7 (Unique local)
+  if ((s0 & 0xfe00) === 0xfc00) return true;
+  // fe80::/10 (Link-local) and fec0::/10 (deprecated Site-local)
+  if ((s0 & 0xffc0) === 0xfe80 || (s0 & 0xffc0) === 0xfec0) return true;
+  // ff00::/8 (Multicast)
+  if ((s0 & 0xff00) === 0xff00) return true;
+  // 2001:db8::/32 (Documentation)
+  if (s0 === 0x2001 && s1 === 0x0db8) return true;
+  return false;
+}
+
 function isPrivateOrNonPublicIpLiteral(host: string): boolean {
   const unbracketed =
     host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   // IPv4 dotted quad
-  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(unbracketed);
+  const v4 = parseIpv4Octets(unbracketed);
   if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a === 198 && (b === 18 || b === 19)) return true;
-    return false;
+    return isNonPublicIpv4(v4[0], v4[1], v4[2], v4[3]);
   }
-  // IPv6 literal
+  // IPv6 literal (fail closed on malformed or zoned literals)
   if (unbracketed.includes(':')) {
-    const low = unbracketed.toLowerCase();
-    if (
-      low === '::' ||
-      low === '::1' ||
-      low.startsWith('fc') ||
-      low.startsWith('fd') ||
-      low.startsWith('fe8') ||
-      low.startsWith('fe9') ||
-      low.startsWith('fea') ||
-      low.startsWith('feb') ||
-      low.startsWith('::ffff:') ||
-      low.startsWith('64:ff9b::')
-    ) {
-      return true;
-    }
+    const segs = parseIpv6Segments(unbracketed.toLowerCase());
+    if (!segs) return true;
+    return isNonPublicIpv6(segs);
   }
   return false;
 }

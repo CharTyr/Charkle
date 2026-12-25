@@ -4,6 +4,7 @@
 
 import {
   isAutoEditorialMode,
+  msToCocoaSeconds,
   type AssetRecord,
   type AutoLayoutConfig,
   type BoardConnector,
@@ -20,6 +21,7 @@ import {
   type NormalizedCropRect,
   type NoteStyle,
 } from '../../types/domain';
+import { nodeBoundingBox } from './boardCommands';
 
 export interface NoteStyleTheme {
   label: string;
@@ -668,8 +670,16 @@ export function tidyNodesInFreeform(
     );
 
   const lockedObstacles = nodes
-    .filter((n) => n.isLocked && !targetIdSet.has(n.id) && Number.isFinite(n.frame.width) && n.frame.width > 0)
-    .map((n) => n.frame);
+    .filter(
+      (n) =>
+        n.isLocked &&
+        !targetIdSet.has(n.id) &&
+        Number.isFinite(n.frame.width) &&
+        n.frame.width > 0 &&
+        Number.isFinite(n.frame.height) &&
+        n.frame.height > 0,
+    )
+    .map((n) => nodeBoundingBox(n));
 
   const gap = 18;
   const maxRowW = Math.max(targetSpanW, ...blocks.map((b) => b.width), 560);
@@ -731,14 +741,28 @@ export function tidyNodesInFreeform(
     currentRowH = Math.max(currentRowH, candidate.height);
   }
 
-  return {
-    ...document,
-    nodes: nodes.map((n) => {
-      const nextFrame = placed.get(n.id);
-      if (!nextFrame || n.isLocked) return n;
-      return { ...n, frame: nextFrame };
-    }),
-  };
+  const now = msToCocoaSeconds(Date.now());
+  let anyMoved = false;
+  const nextNodes = nodes.map((n) => {
+    const nextFrame = placed.get(n.id);
+    if (!nextFrame || n.isLocked) return n;
+    const moved =
+      Math.abs(nextFrame.x - n.frame.x) > 1e-4 ||
+      Math.abs(nextFrame.y - n.frame.y) > 1e-4 ||
+      Math.abs(nextFrame.width - n.frame.width) > 1e-4 ||
+      Math.abs(nextFrame.height - n.frame.height) > 1e-4;
+    if (!moved) return n;
+    anyMoved = true;
+    return { ...n, frame: nextFrame, updatedAt: now };
+  });
+
+  return anyMoved
+    ? {
+        ...document,
+        nodes: nextNodes,
+        updatedAt: now,
+      }
+    : document;
 }
 
 function resolveAnchor(
@@ -930,16 +954,23 @@ export function sanitizeExportFileName(
   rawTitle: string | null | undefined,
   fallback = '未命名情绪板',
 ): string {
-  const cleaned = (rawTitle ?? '')
+  const normalized = (rawTitle ?? '')
     // eslint-disable-next-line no-control-regex
     .replace(/[<>:"/\\|?*\u0000-\u001F]/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
+    .trim();
+  const cleaned = Array.from(normalized)
     .slice(0, 120)
+    .join('')
     .replace(/[. ]+$/g, '')
     .trim();
   if (!cleaned) return fallback;
-  if (WINDOWS_RESERVED_BASENAMES.has(cleaned.toUpperCase())) {
+  const baseStem = cleaned.split('.')[0].trimEnd().toUpperCase();
+  if (WINDOWS_RESERVED_BASENAMES.has(baseStem)) {
+    const dotIdx = cleaned.indexOf('.');
+    if (dotIdx >= 0) {
+      return `${cleaned.slice(0, dotIdx).trimEnd()}_board${cleaned.slice(dotIdx)}`;
+    }
     return `${cleaned}_board`;
   }
   return cleaned;

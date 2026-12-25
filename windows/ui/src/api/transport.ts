@@ -212,6 +212,14 @@ export type WindowResizeDirection =
   | 'SouthEast'
   | 'SouthWest';
 
+export type ClipboardCollectedPayload =
+  | number
+  | {
+      count: number;
+      message?: string | null;
+      tone?: 'success' | 'warning' | 'info';
+    };
+
 export interface CharkleEventHandlers {
   onLibraryChanged?: () => void;
   onSyncStatus?: (status: SyncStatus) => void;
@@ -220,7 +228,7 @@ export interface CharkleEventHandlers {
   onAssetEnriched?: (assetId: string) => void;
   onBoardUpdated?: (boardId: string) => void;
   onClipboardChanged?: (preview: ClipboardPreview) => void;
-  onClipboardCollected?: (count: number) => void;
+  onClipboardCollected?: (payload: ClipboardCollectedPayload) => void;
   onExtensionImported?: (payload: {
     count: number;
     targetFolderId?: string | null;
@@ -1976,7 +1984,7 @@ export class TauriTransport implements CharkleTransport {
     }
     if (handlers.onClipboardCollected) {
       registrations.push(() =>
-        listen<number>('clipboard:collected', (e) => {
+        listen<ClipboardCollectedPayload>('clipboard:collected', (e) => {
           if (!disposed) handlers.onClipboardCollected?.(e.payload);
         }),
       );
@@ -5133,6 +5141,7 @@ export class InMemoryMockTransport implements CharkleTransport {
   private syncConflictListeners = new Set<(payload: { count: number }) => void>();
   private appPreferencesListeners = new Set<(prefs: AppPreferences) => void>();
   private localImportMoveListeners = new Set<(report: LocalImportMoveReport) => void>();
+  private clipboardCollectedListeners = new Set<(payload: ClipboardCollectedPayload) => void>();
 
   public emitSyncContentConflictsResolved(count: number): void {
     for (const listener of this.syncConflictListeners) {
@@ -5143,6 +5152,12 @@ export class InMemoryMockTransport implements CharkleTransport {
   public emitLocalImportMoveReport(report: LocalImportMoveReport): void {
     for (const listener of this.localImportMoveListeners) {
       listener(report);
+    }
+  }
+
+  public emitClipboardCollected(payload: ClipboardCollectedPayload): void {
+    for (const listener of this.clipboardCollectedListeners) {
+      listener(payload);
     }
   }
 
@@ -5464,6 +5479,10 @@ export class InMemoryMockTransport implements CharkleTransport {
     if (localMoveHandler) {
       this.localImportMoveListeners.add(localMoveHandler);
     }
+    const clipboardCollectedHandler = handlers?.onClipboardCollected;
+    if (clipboardCollectedHandler) {
+      this.clipboardCollectedListeners.add(clipboardCollectedHandler);
+    }
     const dlBatchesHandler = handlers?.onOriginalDownloadBatches;
     if (dlBatchesHandler) {
       this.originalDownloadBatchListeners.add(dlBatchesHandler);
@@ -5503,6 +5522,9 @@ export class InMemoryMockTransport implements CharkleTransport {
       }
       if (localMoveHandler) {
         this.localImportMoveListeners.delete(localMoveHandler);
+      }
+      if (clipboardCollectedHandler) {
+        this.clipboardCollectedListeners.delete(clipboardCollectedHandler);
       }
       if (dlBatchesHandler) {
         this.originalDownloadBatchListeners.delete(dlBatchesHandler);

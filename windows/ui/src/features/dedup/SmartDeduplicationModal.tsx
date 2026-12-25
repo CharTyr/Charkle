@@ -781,7 +781,7 @@ export const SmartDeduplicationModal: React.FC = () => {
                       : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--win-subtle-hover)]',
                   ].join(' ')}
                 >
-                  移至废纸篓（可恢复）
+                  移至回收站（可恢复）
                 </button>
                 <button
                   type="button"

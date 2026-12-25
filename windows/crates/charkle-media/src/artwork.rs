@@ -1429,6 +1429,7 @@ fn cached_ui_fontdb() -> Arc<usvg::fontdb::Database> {
     Arc::clone(FONT_DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
         let mut loaded_fast = false;
+        let mut loaded_consolas = false;
         if let Some(windir) = std::env::var_os("WINDIR") {
             let fonts_dir = std::path::PathBuf::from(windir).join("Fonts");
             for file in ["msyh.ttc", "msyhbd.ttc", "segoeui.ttf", "segoeuib.ttf"] {
@@ -1437,11 +1438,20 @@ fn cached_ui_fontdb() -> Arc<usvg::fontdb::Database> {
                     loaded_fast = true;
                 }
             }
+            for mono_file in ["consola.ttf", "consolab.ttf"] {
+                let p = fonts_dir.join(mono_file);
+                if p.is_file() && db.load_font_file(&p).is_ok() {
+                    loaded_consolas = true;
+                }
+            }
         }
         if !loaded_fast {
             db.load_system_fonts();
         }
         db.set_sans_serif_family("Microsoft YaHei UI");
+        if loaded_consolas {
+            db.set_monospace_family("Consolas");
+        }
         Arc::new(db)
     }))
 }

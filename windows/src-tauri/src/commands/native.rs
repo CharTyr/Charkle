@@ -740,7 +740,7 @@ pub async fn trash_verified_import_sources(
         })
     })
     .await
-    .map_err(|e| native_err(format!("移动原文件到废纸篓失败：{e}")))
+    .map_err(|e| native_err(format!("移动原文件到系统回收站失败：{e}")))
 }
 
 /// Collects the OS clipboard into the library using background local-import semantics with an

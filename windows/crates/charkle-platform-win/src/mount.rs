@@ -3,7 +3,9 @@
 
 #![allow(unsafe_code)]
 
-use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "windows")]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use charkle_types::traits::VolumeMountInspector;
 use serde::{Deserialize, Serialize};
@@ -52,6 +54,7 @@ impl VolumeMountInspector for WinVolumeMountInspector {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn extract_root_drive(path: &Path) -> Option<String> {
     let mut comps = path.components();
     match comps.next() {

@@ -1737,7 +1737,7 @@ export const LibrarySettingsPane: React.FC = () => {
       <SettingsSection title="导入与智能整理">
         <SettingsRow
           title="本地文件导入方式"
-          subtitle="移动：核对一致后把原文件移到回收站；连接：原文件保留在原处，仅云同步时上传"
+          subtitle="移动：核对一致后把原文件移到系统回收站；连接：原文件保留在原处，仅云同步时上传"
         >
           <SegmentedControl<LocalImportMode>
             value={localImportMode}

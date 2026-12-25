@@ -60,6 +60,7 @@ pub use resolvers::{
     SocialPostReference, SocialPostResolver, SocialPostURLParser, WebBookmarkResolver,
     WebURLParser, XPostReference, XPostURLParser,
 };
+pub use resvg::tiny_skia;
 pub use version_stack::{
     are_media_kinds_stack_compatible, DocumentSimHash, NormalizedVersionStem, VersionStemNormalizer,
 };

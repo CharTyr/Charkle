@@ -2013,6 +2013,73 @@ pub async fn collect_clipboard_into_library(
         .map(|res| res.count)
 }
 
+/// Formats a single unified notification message + tone (`"success"` or `"warning"`) for
+/// clipboard collection into the library, preserving destination label, link summary, and
+/// verified move-to-Recycle-Bin receipt without splitting into two fragmented toasts.
+pub fn format_clipboard_collect_notification(
+    dest_label: Option<&str>,
+    result: &CollectClipboardResult,
+) -> (String, &'static str) {
+    let mut msg = match dest_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(label) => format!("已收入「{label}」({} 项)", result.count),
+        None => format!("已从系统剪贴板采集 {} 项灵感", result.count),
+    };
+    if result.linked_count > 0 {
+        if let Some(summary) = LocalImportTransfer::format_link_summary_with_prefix(
+            result.linked_count,
+            result.copied_count,
+            Some(&msg),
+        ) {
+            msg = summary;
+        }
+    }
+    if let Some(move_summary) = result
+        .move_report
+        .as_ref()
+        .and_then(|mr| format_local_import_move_summary_with_prefix(mr, Some(&msg)))
+    {
+        msg = move_summary;
+    }
+    let tone = if result
+        .move_report
+        .as_ref()
+        .is_some_and(|mr| mr.unverified > 0 || mr.failed > 0)
+    {
+        "warning"
+    } else {
+        "success"
+    };
+    (msg, tone)
+}
+
+fn resolve_target_label_for_ids(
+    state: &AppState,
+    target_folder_id: Option<Uuid>,
+    target_board_id: Option<Uuid>,
+) -> String {
+    if let Some(bid) = target_board_id {
+        if let Ok(boards) = state.engine.fetch_boards() {
+            if let Some(b) = boards.into_iter().find(|b| b.id == bid) {
+                if !b.title.trim().is_empty() {
+                    return b.title;
+                }
+            }
+        }
+        return "情绪板".to_string();
+    }
+    if let Some(fid) = target_folder_id {
+        if let Ok(folders) = state.engine.fetch_folders() {
+            if let Some(f) = folders.into_iter().find(|f| f.id == fid) {
+                if !f.name.trim().is_empty() {
+                    return f.name;
+                }
+            }
+        }
+        return "文件夹".to_string();
+    }
+    "收件箱".to_string()
+}
+
 /// Collects the current Windows clipboard with an optional local-import override (`Copy` / `Move`)
 /// applied when clipboard contains local file paths (`CF_HDROP`). Background surfaces never prompt:
 /// `ask` falls back to `copy`, while explicit `Move` or user `move` preference verifies SHA-256
@@ -2022,6 +2089,29 @@ pub async fn collect_clipboard_into_library_with_mode(
     target_folder_id: Option<Uuid>,
     target_board_id: Option<Uuid>,
     override_mode: Option<LocalImportMode>,
+) -> Result<CollectClipboardResult, String> {
+    let dest_label = {
+        let state = app.state::<AppState>();
+        resolve_target_label_for_ids(&state, target_folder_id, target_board_id)
+    };
+    collect_clipboard_into_library_internal(
+        app,
+        target_folder_id,
+        target_board_id,
+        override_mode,
+        Some(&dest_label),
+        true,
+    )
+    .await
+}
+
+async fn collect_clipboard_into_library_internal(
+    app: &AppHandle,
+    target_folder_id: Option<Uuid>,
+    target_board_id: Option<Uuid>,
+    override_mode: Option<LocalImportMode>,
+    dest_label: Option<&str>,
+    emit_main_event: bool,
 ) -> Result<CollectClipboardResult, String> {
     let snapshot = tokio::task::spawn_blocking(read_current_clipboard)
         .await
@@ -2083,21 +2173,27 @@ pub async fn collect_clipboard_into_library_with_mode(
                 override_mode,
             )
             .await;
-            if let Some(ref mr) = move_report {
-                if mr.unverified > 0 || mr.failed > 0 {
-                    let _ = app.emit("local-import:move-report", mr);
-                }
-            }
             let (linked_count, copied_count) = count_linked_assets(&report.assets);
             let count = report.assets.len().max(report.created_folders.len());
-            let _ = app.emit("clipboard:collected", count);
-            return Ok(CollectClipboardResult {
+            let result = CollectClipboardResult {
                 count,
                 move_report,
                 link_summary: link_summary(&report.assets),
                 linked_count,
                 copied_count,
-            });
+            };
+            if emit_main_event && result.count > 0 {
+                let (message, tone) = format_clipboard_collect_notification(dest_label, &result);
+                let _ = app.emit(
+                    "clipboard:collected",
+                    serde_json::json!({
+                        "count": result.count,
+                        "message": message,
+                        "tone": tone,
+                    }),
+                );
+            }
+            return Ok(result);
         }
         ClipboardSnapshot::Url { url } => CaptureInput::WebUrl {
             url,
@@ -2128,55 +2224,67 @@ pub async fn collect_clipboard_into_library_with_mode(
         .await
         .map_err(|e| e.to_string())?;
     let count = created.len();
-    let _ = app.emit("clipboard:collected", count);
-    Ok(CollectClipboardResult {
+    let result = CollectClipboardResult {
         count,
         move_report: None,
         link_summary: None,
         linked_count: 0,
         copied_count: count,
-    })
+    };
+    if emit_main_event && result.count > 0 {
+        let (message, tone) = format_clipboard_collect_notification(dest_label, &result);
+        let _ = app.emit(
+            "clipboard:collected",
+            serde_json::json!({
+                "count": result.count,
+                "message": message,
+                "tone": tone,
+            }),
+        );
+    }
+    Ok(result)
 }
 
 /// Collects clipboard content into the user's currently configured shelf target (used by
-/// global hotkey `Alt+Shift+V` and tray action) and reports status when the shelf is visible.
+/// global hotkey `Alt+Shift+V` and tray action) and reports status cleanly to either the
+/// expanded shelf or the main window with target folder + move/link receipts in a single banner.
 pub async fn collect_clipboard_with_shelf_target(app: AppHandle) {
     let (target_folder_id, target_board_id, dest_label) = {
         let state = app.state::<AppState>();
         resolve_shelf_target(&state)
     };
-    match collect_clipboard_into_library_with_mode(&app, target_folder_id, target_board_id, None)
-        .await
+    match collect_clipboard_into_library_internal(
+        &app,
+        target_folder_id,
+        target_board_id,
+        None,
+        Some(&dest_label),
+        false,
+    )
+    .await
     {
         Ok(result) if result.count > 0 => {
+            let (msg, tone) = format_clipboard_collect_notification(Some(&dest_label), &result);
             let state = app.state::<AppState>();
             if state.shelf_expanded.load(Ordering::SeqCst) {
                 state
                     .shelf_hold_until_ms
                     .store(now_epoch_ms().saturating_add(2400), Ordering::SeqCst);
-                let mut msg = format!("已收入「{dest_label}」({} 项)", result.count);
-                if result.linked_count > 0 {
-                    if let Some(summary) = LocalImportTransfer::format_link_summary_with_prefix(
-                        result.linked_count,
-                        result.copied_count,
-                        Some(&msg),
-                    ) {
-                        msg = summary;
-                    }
-                }
-                if let Some(move_summary) = result
-                    .move_report
-                    .as_ref()
-                    .and_then(|mr| format_local_import_move_summary_with_prefix(mr, Some(&msg)))
-                {
-                    msg = move_summary;
-                }
                 let _ = app.emit_to(
                     "shelf",
                     "shelf:drop-status",
                     serde_json::json!({
                         "phase": "done",
                         "message": msg
+                    }),
+                );
+            } else {
+                let _ = app.emit(
+                    "clipboard:collected",
+                    serde_json::json!({
+                        "count": result.count,
+                        "message": msg,
+                        "tone": tone,
                     }),
                 );
             }
@@ -2649,5 +2757,54 @@ mod tests {
             Some("10000000-0000-4000-8000-000000000001")
         );
         assert!(!tmp.path().join("shelf-settings.json.tmp").exists());
+    }
+
+    #[test]
+    fn clipboard_collect_notification_combines_target_move_and_link_receipts_into_single_banner() {
+        let moved_all = CollectClipboardResult {
+            count: 2,
+            move_report: Some(LocalImportMoveReport {
+                moved: 2,
+                unverified: 0,
+                failed: 0,
+            }),
+            link_summary: None,
+            linked_count: 0,
+            copied_count: 2,
+        };
+        let (msg, tone) = format_clipboard_collect_notification(Some("灵感参考"), &moved_all);
+        assert_eq!(tone, "success");
+        assert!(msg.contains("已收入「灵感参考」(2 项)"));
+        assert!(msg.contains("系统回收站"));
+
+        let partial_fail = CollectClipboardResult {
+            count: 2,
+            move_report: Some(LocalImportMoveReport {
+                moved: 1,
+                unverified: 0,
+                failed: 1,
+            }),
+            link_summary: None,
+            linked_count: 0,
+            copied_count: 2,
+        };
+        let (warn_msg, warn_tone) =
+            format_clipboard_collect_notification(Some("收件箱"), &partial_fail);
+        assert_eq!(warn_tone, "warning");
+        assert!(warn_msg.contains("已收入「收件箱」(2 项)"));
+        assert!(warn_msg.contains("无法移至系统回收站"));
+
+        let linked_mixed = CollectClipboardResult {
+            count: 3,
+            move_report: None,
+            link_summary: Some("2 项已连接，1 项已复制".to_string()),
+            linked_count: 2,
+            copied_count: 1,
+        };
+        let (link_msg, link_tone) =
+            format_clipboard_collect_notification(Some("项目A"), &linked_mixed);
+        assert_eq!(link_tone, "success");
+        assert!(link_msg.contains("已收入「项目A」(3 项)"));
+        assert!(link_msg.contains("已连接"));
     }
 }

@@ -1,6 +1,11 @@
 import { pasteLocalFiles } from './features/capture/pasteLocalFiles';
 import { QuickstartHints } from './features/onboarding/Quickstart';
-import { requestHostExit, requestBoardLeave } from './stores/moodboardStore';
+import {
+  getInflightMoodboardNativePaste,
+  pasteMoodboardFromClipboard,
+  requestBoardLeave,
+  requestHostExit,
+} from './stores/moodboardStore';
 import { MoodboardUnsavedGuardModal } from './features/moodboard/MoodboardUnsavedGuard';
 import React, { useEffect, useRef, useState } from 'react';
 import { getTransport, isTauriRuntime } from './api/transport';
@@ -414,7 +419,11 @@ export const App: React.FC = () => {
           if (created.length > 0) {
             await mb.fetchBoards();
             if (mb.activeBoard?.id === target.id) {
-              await mb.addAssetsToBoard(target.id, created.map((asset) => asset.id));
+              await mb.addAssetsToBoard(
+                target.id,
+                created.map((asset) => asset.id),
+                { silentToast: true },
+              );
             }
           }
         } catch (err) {
@@ -611,13 +620,19 @@ export const App: React.FC = () => {
         onBoardUpdated: () => {
           void fetchBoards();
         },
-        onClipboardCollected: (count) => {
-          if (count > 0) {
-            useCoordinatorStore.getState().pushToast({
-              message: `已从系统剪贴板采集 ${count} 项灵感`,
-              tone: 'success',
-            });
-          }
+        onClipboardCollected: (payload) => {
+          const count = typeof payload === 'number' ? payload : payload.count;
+          if (count <= 0) return;
+          const message =
+            typeof payload === 'number'
+              ? `已从系统剪贴板采集 ${count} 项灵感`
+              : payload.message?.trim() || `已从系统剪贴板采集 ${count} 项灵感`;
+          const tone = typeof payload === 'number' ? 'success' : (payload.tone ?? 'success');
+          useCoordinatorStore.getState().pushToast({
+            message,
+            tone,
+            durationMs: tone === 'warning' ? 5200 : undefined,
+          });
         },
         onExtensionImported: (payload) => {
           void refreshAll(useCoordinatorStore.getState().destination);
@@ -1361,66 +1376,117 @@ export const App: React.FC = () => {
         coord.moodboardGeneratorOpen ||
         coord.dedupOpen ||
         Boolean(coord.localImportPrompt) ||
+        Boolean(document.querySelector('[data-testid="note-edit-overlay"]')) ||
         document.querySelector('[role="dialog"][aria-modal="true"]')
       ) {
         return;
       }
+
+      // Snapshot DOM DataTransfer synchronously BEFORE any await (cleared after event turn)
+      const items = Array.from(e.clipboardData?.items ?? []);
+      const imageItem = items.find((i) => i.type.startsWith('image/'));
+      const imageFile = imageItem?.getAsFile() ?? null;
+      const plainText = e.clipboardData?.getData('text/plain') ?? '';
+
       const lib = useLibraryStore.getState();
+      const mb = useMoodboardStore.getState();
+      const activeBoard = coord.destination.type === 'moodboard' ? mb.activeBoard : null;
+      const inActiveMoodboard = Boolean(activeBoard);
       const targetFolderId =
         coord.destination.type === 'folder' ? coord.destination.id : null;
 
       try {
-        // Prioritize native clipboard file paths (`CF_HDROP`) over generic HTML5 image/text paste.
-        const inflight = nativeFilePasteCheckRef.current;
-        if (inflight && Date.now() - inflight.startedAt < 500) {
-          const handledFiles = await inflight.promise;
-          if (handledFiles.length > 0) {
+        if (inActiveMoodboard && activeBoard) {
+          // Always check OS com.charkle.board-fragment & CF_HDROP first so board fragments
+          // never fall through into Inbox import, and external files land directly on board.
+          const inflightBoardPaste = getInflightMoodboardNativePaste();
+          const handledNative = inflightBoardPaste
+            ? await inflightBoardPaste
+            : await pasteMoodboardFromClipboard({ allowEmptyToast: false });
+          if (handledNative) {
             return;
           }
         } else {
-          const nativeFiles = await getTransport()
-            .readClipboardFilePaths()
-            .catch(() => [] as string[]);
-          if (nativeFiles.length > 0) {
-            await lib.importLocalFilesWithMode(nativeFiles, {
-              targetFolderId,
-              destination: coord.destination,
-              surface: 'mainWindow',
-              overrideMode: null,
-            });
-            return;
-          }
-        }
-
-        const items = Array.from(e.clipboardData?.items ?? []);
-        const imageItem = items.find((i) => i.type.startsWith('image/'));
-        if (imageItem) {
-          const blob = imageItem.getAsFile();
-          if (blob) {
-            const dataUrl = await new Promise<string>((resolve) => {
-              const reader = new FileReader();
-              reader.onload = () => resolve(String(reader.result ?? ''));
-              reader.onerror = () => resolve('');
-              reader.readAsDataURL(blob);
-            });
-            const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
-            if (base64) {
-              await lib.ingestImageBase64(
-                base64,
-                `clipboard-${Date.now()}.png`,
-                null,
-                targetFolderId,
-                coord.destination,
-              );
+          // Prioritize native clipboard file paths (`CF_HDROP`) over generic HTML5 image/text paste.
+          const inflight = nativeFilePasteCheckRef.current;
+          if (inflight && Date.now() - inflight.startedAt < 500) {
+            const handledFiles = await inflight.promise;
+            if (handledFiles.length > 0) {
+              return;
             }
-            return;
+          } else {
+            const nativeFiles = await getTransport()
+              .readClipboardFilePaths()
+              .catch(() => [] as string[]);
+            if (nativeFiles.length > 0) {
+              await lib.importLocalFilesWithMode(nativeFiles, {
+                targetFolderId,
+                destination: coord.destination,
+                surface: 'mainWindow',
+                overrideMode: null,
+              });
+              return;
+            }
           }
         }
 
-        const text = e.clipboardData?.getData('text/plain') ?? '';
-        const extractedUrl = extractWebUrlFromPaste(text);
+        if (imageFile) {
+          const dataUrl = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result ?? ''));
+            reader.onerror = () => resolve('');
+            reader.readAsDataURL(imageFile);
+          });
+          const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+          if (base64) {
+            const created = await lib.ingestImageBase64(
+              base64,
+              `clipboard-${Date.now()}.png`,
+              null,
+              targetFolderId,
+              coord.destination,
+              { silentToast: inActiveMoodboard },
+            );
+            if (inActiveMoodboard && activeBoard && created.length > 0) {
+              await useMoodboardStore
+                .getState()
+                .addAssetsToBoard(
+                  activeBoard.id,
+                  created.map((a) => a.id),
+                  { silentToast: true },
+                );
+              coord.pushToast({
+                message: `已粘贴图片并上板到「${activeBoard.title || '情绪板'}」`,
+                tone: 'success',
+              });
+            }
+          }
+          return;
+        }
+
+        const extractedUrl = extractWebUrlFromPaste(plainText);
         if (extractedUrl) {
-          await lib.ingestUrl(extractedUrl, null, null, targetFolderId, coord.destination);
+          const created = await lib.ingestUrl(
+            extractedUrl,
+            null,
+            null,
+            targetFolderId,
+            coord.destination,
+            { silentToast: inActiveMoodboard },
+          );
+          if (inActiveMoodboard && activeBoard && created.length > 0) {
+            await useMoodboardStore
+              .getState()
+              .addAssetsToBoard(
+                activeBoard.id,
+                created.map((a) => a.id),
+                { silentToast: true },
+              );
+            coord.pushToast({
+              message: `已粘贴链接并上板到「${activeBoard.title || '情绪板'}」`,
+              tone: 'success',
+            });
+          }
         }
       } catch (err) {
         coord.pushToast({

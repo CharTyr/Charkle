@@ -3130,7 +3130,7 @@ impl MediaPipeline {
         Ok(())
     }
 
-    pub fn clean_name(raw: &str) -> String {
+    fn clean_name_once(raw: &str) -> String {
         let replaced: String = raw
             .chars()
             .map(|c| {
@@ -3167,6 +3167,18 @@ impl MediaPipeline {
         } else {
             name.to_string()
         }
+    }
+
+    pub fn clean_name(raw: &str) -> String {
+        let mut current = Self::clean_name_once(raw);
+        for _ in 0..3 {
+            let next = Self::clean_name_once(&current);
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        current
     }
 
     // =========================================================================
@@ -3885,5 +3897,22 @@ mod tests {
             vec!["video.mp4".to_string()],
             "no temporary .bak files should remain after atomic swap"
         );
+    }
+
+    #[test]
+    fn clean_name_converges_idempotently_even_after_long_extension_truncation() {
+        let cases = vec![
+            format!("{}   .{}", "a".repeat(130), "x".repeat(25)),
+            format!("{}.{}", ".".repeat(138), "x".repeat(20)),
+            format!("{}.{}", "a".repeat(135), "x".repeat(20)),
+            "   ..   ".to_string(),
+            format!("  hero:draft/{}.{}", "b".repeat(145), "png"),
+        ];
+        for raw in cases {
+            let once = MediaPipeline::clean_name(&raw);
+            let twice = MediaPipeline::clean_name(&once);
+            assert_eq!(once, twice, "clean_name must be idempotent for {raw:?}");
+            assert!(!once.is_empty() && once != "." && once != "..");
+        }
     }
 }

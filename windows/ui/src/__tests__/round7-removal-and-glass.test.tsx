@@ -253,7 +253,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
   //    Locked Nodes, Immediate Save, Palette Clearing, Unfiltered allAssets)
   // =========================================================================
   describe('Moodboard Asset Removal', () => {
-    it('removes a locked node via right-click REAL mouseDown+mouseUp+click, saves immediately, updates boards itemCount, and restores via Undo toast', async () => {
+    it('protects a locked node from removal until unlocked, then removes via right-click REAL mouseDown+mouseUp+click, saves immediately, updates boards itemCount, and restores via Undo toast', async () => {
       const transport = new InMemoryMockTransport();
       const saveBoardSpy = vi.spyOn(transport, 'saveBoard');
       setTransport(transport);
@@ -292,8 +292,39 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
 
       fireEvent.contextMenu(lockedNodeEl!, { clientX: 260, clientY: 220 });
 
-      const menu = await screen.findByTestId('moodboard-node-context-menu');
+      const lockedMenu = await screen.findByTestId('moodboard-node-context-menu');
       // Portaled outside the stage DOM tree into document.body
+      expect(container.contains(lockedMenu)).toBe(false);
+      expect(document.body.contains(lockedMenu)).toBe(true);
+
+      // P1-1: Locked node is protected — remove menuitem is disabled and clicking it keeps the node intact
+      const disabledRemoveBtn = screen.getByRole('menuitem', { name: '从情绪板移除' });
+      expect(disabledRemoveBtn).toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(disabledRemoveBtn, { button: 0, bubbles: true });
+      expect(useMoodboardStore.getState().activeBoard?.nodes.map((n) => n.id)).toEqual([
+        'NODE-LOCKED',
+        'NODE-NORMAL',
+      ]);
+
+      // Unlock the node via the portaled context menu, then remove it
+      const unlockBtn = screen.getByRole('menuitem', { name: '解锁位置' });
+      fireEvent.mouseDown(unlockBtn, { button: 0, bubbles: true });
+      fireEvent.mouseUp(unlockBtn, { button: 0, bubbles: true });
+      fireEvent.click(unlockBtn, { button: 0, bubbles: true });
+      expect(
+        useMoodboardStore.getState().activeBoard?.nodes.find((n) => n.id === 'NODE-LOCKED')
+          ?.isLocked,
+      ).toBe(false);
+      await waitFor(() => {
+        expect(screen.queryByTestId('moodboard-node-context-menu')).not.toBeInTheDocument();
+      });
+      saveBoardSpy.mockClear();
+
+      const unlockedNodeEl = container.querySelector<HTMLElement>(
+        '[data-board-node-id="NODE-LOCKED"]',
+      );
+      fireEvent.contextMenu(unlockedNodeEl!, { clientX: 260, clientY: 220 });
+      const menu = await screen.findByTestId('moodboard-node-context-menu');
       expect(container.contains(menu)).toBe(false);
       expect(document.body.contains(menu)).toBe(true);
 
@@ -305,7 +336,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
       fireEvent.mouseUp(removeBtn, { button: 0, bubbles: true });
       fireEvent.click(removeBtn, { button: 0, bubbles: true });
 
-      // Locked node removed immediately, saveBoard invoked immediately, boards summary synced
+      // Unlocked node removed immediately, saveBoard invoked immediately, boards summary synced
       expect(useMoodboardStore.getState().activeBoard?.nodes.map((n) => n.id)).toEqual([
         'NODE-NORMAL',
       ]);
@@ -315,7 +346,7 @@ describe('Round 7 — Moodboard Removal, Multi-Select Portal Isolation & Liquid 
         useMoodboardStore.getState().boards.find((b) => b.id === board.id)?.itemCount,
       ).toBe(1);
 
-      // Undo toast appears and clicking "撤销" restores the locked node
+      // Undo toast appears and clicking "撤销" restores the node
       const toastMsg = await screen.findByText('已从情绪板移除 1 项');
       const toastCard = toastMsg.closest<HTMLElement>('.win-acrylic');
       expect(toastCard).not.toBeNull();

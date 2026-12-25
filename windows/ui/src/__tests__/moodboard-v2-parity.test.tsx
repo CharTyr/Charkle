@@ -1,5 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
 import { InMemoryMockTransport, setTransport } from '../api/transport';
 import { isBlockedInternalHostname, sanitizeMarkdownHtml } from '../design-system/security';
 import {
@@ -29,8 +30,13 @@ import {
   shortestRotationDegrees,
 } from '../features/moodboard/NoteEditOverlay';
 import { useCoordinatorStore, useLibraryStore, useMoodboardStore } from '../stores';
-import { makeDuplicateBoardTitle } from '../stores/moodboardStore';
-import type { BoardNode, MoodboardDocument } from '../types/domain';
+import {
+  makeDuplicateBoardTitle,
+  normalizeMoodboardDocument,
+  pasteMoodboardFromClipboard,
+  registerBoardDrafts,
+} from '../stores/moodboardStore';
+import { createDefaultFilterCriteria, type BoardNode, type MoodboardDocument, type MoodboardProposal } from '../types/domain';
 
 function makeNode(
   id: string,
@@ -449,5 +455,519 @@ describe('Moodboard v2 parity & security hardening', () => {
     expect(html).not.toContain('localhost');
     expect(html).not.toContain('redis');
     expect(html).toContain('https://example.com/ok.png');
+  });
+
+  it('blocks IPv6 normalization bypasses ([::7f00:1], ::127.0.0.1, ::ffff:127.0.0.1, fec0::/10, ff00::/8, 2001:db8::/32) and 192.0.0.0/24', () => {
+    expect(isBlockedInternalHostname('[::7f00:1]')).toBe(true);
+    expect(isBlockedInternalHostname('[::127.0.0.1]')).toBe(true);
+    expect(isBlockedInternalHostname('[::ffff:7f00:1]')).toBe(true);
+    expect(isBlockedInternalHostname('[::ffff:192.168.1.5]')).toBe(true);
+    expect(isBlockedInternalHostname('[fec0::1]')).toBe(true);
+    expect(isBlockedInternalHostname('[ff02::1]')).toBe(true);
+    expect(isBlockedInternalHostname('[2001:db8::1]')).toBe(true);
+    expect(isBlockedInternalHostname('192.0.0.1')).toBe(true);
+    expect(isBlockedInternalHostname('[2606:4700:4700::1111]')).toBe(false);
+
+    const html = sanitizeMarkdownHtml(
+      '<img src="http://[::127.0.0.1]/leak.png"><img src="https://[fec0::1]/a.png"><img src="https://[2001:db8::1]/b.png"><img src="https://example.com/safe.png">',
+    );
+    expect(html).not.toContain('7f00');
+    expect(html).not.toContain('127.0.0.1');
+    expect(html).not.toContain('fec0');
+    expect(html).not.toContain('2001:db8');
+    expect(html).toContain('https://example.com/safe.png');
+  });
+
+  it('protects locked nodes in removeNodes, cuts group members atomically, raises note font size cap to 96, and sanitizes DOS reserved names with extensions & emoji', async () => {
+    const group = makeNode('grp-1', 100, 100, 400, 300, {
+      kind: { groupFrame: { title: 'G', tint: 'sand' } },
+      zIndex: -5,
+    });
+    const childUnlocked = makeNode('child-u', 140, 150, 120, 90, { zIndex: 1 });
+    const childLocked = makeNode('child-l', 280, 150, 120, 90, { zIndex: 2, isLocked: true });
+    const doc = makeDoc([group, childUnlocked, childLocked]);
+    await mock.saveBoard(doc);
+    useMoodboardStore.setState({
+      activeBoard: doc,
+      selectedNodeIds: ['grp-1'],
+    });
+
+    // removeNodes skips locked nodes unless forceLocked: true
+    expect(useMoodboardStore.getState().removeNodes(['child-l'])).toBe(0);
+    expect(useMoodboardStore.getState().activeBoard!.nodes.some((n) => n.id === 'child-l')).toBe(true);
+    expect(useMoodboardStore.getState().removeNodes(['child-l'], { forceLocked: true })).toBe(1);
+    expect(useMoodboardStore.getState().activeBoard!.nodes.some((n) => n.id === 'child-l')).toBe(false);
+
+    // Restore doc and test Ctrl+X group atomic cut (unlocked group + unlocked member removed; locked member stays)
+    useMoodboardStore.setState({
+      activeBoard: doc,
+      selectedNodeIds: ['grp-1'],
+    });
+    const { unmount } = render(<MoodboardStudioView />);
+    await act(async () => {
+      fireEvent.keyDown(window, { key: 'x', ctrlKey: true });
+    });
+    const remainingIds = useMoodboardStore.getState().activeBoard!.nodes.map((n) => n.id);
+    expect(remainingIds).toEqual(['child-l']);
+    unmount();
+
+    // Note font size ceiling 96 across normalizeMoodboardDocument & NoteEditOverlay geometry
+    const bigNoteDoc = normalizeMoodboardDocument(
+      makeDoc([
+        makeNode('big', 0, 0, 260, 180, {
+          kind: { note: { title: 'Big', text: 'Hi', style: 'paper', fontSize: 80 } },
+        }),
+        makeNode('huge', 0, 0, 260, 180, {
+          kind: { note: { title: 'Huge', text: 'Hi', style: 'paper', fontSize: 160 } },
+        }),
+      ]),
+    );
+    expect('note' in bigNoteDoc.nodes[0].kind && bigNoteDoc.nodes[0].kind.note.fontSize).toBe(80);
+    expect('note' in bigNoteDoc.nodes[1].kind && bigNoteDoc.nodes[1].kind.note.fontSize).toBe(96);
+    const bigGeom = computeNoteEditPresentationGeometry({
+      nodeWidth: 260,
+      nodeHeight: 180,
+      nodeRotationDegrees: 0,
+      nodeFontSize: 80,
+      screenCenter: { x: 400, y: 300 },
+      viewportWidth: 1000,
+      viewportHeight: 700,
+      zoom: 1,
+    });
+    expect(bigGeom.scaledBodyFont).toBe(80);
+
+    // DOS reserved basenames with extensions & UTF-16 surrogate pair truncation
+    expect(sanitizeExportFileName('CON.v2')).toBe('CON_board.v2');
+    expect(sanitizeExportFileName('aux.png')).toBe('aux_board.png');
+    expect(sanitizeExportFileName('NUL .final')).toBe('NUL_board.final');
+    const emojiName = sanitizeExportFileName('🎨'.repeat(130));
+    expect(Array.from(emojiName)).toHaveLength(120);
+    expect(/[\uD800-\uDFFF]/.test(emojiName.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''))).toBe(
+      false,
+    );
+  });
+
+  it('uses OS clipboard as single source of truth in Tauri moodboard paste, avoids Inbox leaks, and places external pastes onto board with one toast', async () => {
+    const note = makeNode('n1', 100, 100, 200, 140);
+    const doc = makeDoc([note]);
+    await mock.saveBoard(doc);
+    useMoodboardStore.setState({
+      activeBoard: doc,
+      clipboardFragmentJson: JSON.stringify(extractBoardFragment(doc, new Set(['n1']))),
+      clipboardAssetIds: [],
+    });
+    useCoordinatorStore.setState({
+      destination: { type: 'moodboard', id: doc.id },
+      appPreferencesLoaded: true,
+      localImportMode: 'copy',
+      toasts: [],
+    });
+
+    // 1. Simulate Tauri desktop: external app copied a file (OS board-fragment is now null)
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    try {
+      mock.mockClipboardFilePaths = ['C:\\External\\shot.png'];
+      vi.spyOn(mock, 'readBoardFragmentClipboard').mockResolvedValueOnce(null);
+
+      const handled = await pasteMoodboardFromClipboard();
+      expect(handled).toBe(true);
+      // Stale in-memory fragment must be cleared instead of hijacking paste
+      expect(useMoodboardStore.getState().clipboardFragmentJson).toBeNull();
+      // External file must land directly on the active moodboard as a new AssetRef node
+      const boardNodes = useMoodboardStore.getState().activeBoard!.nodes;
+      expect(boardNodes.some((n) => 'assetRef' in n.kind)).toBe(true);
+      expect(useCoordinatorStore.getState().toasts).toHaveLength(1);
+
+      // 2. Reverse cross-restart case: clipboardFragmentJson === null, OS has rich board fragment + CF_HDROP
+      useMoodboardStore.setState({ clipboardFragmentJson: null });
+      const richFragmentJson = JSON.stringify(extractBoardFragment(doc, new Set(['n1'])));
+      vi.spyOn(mock, 'readBoardFragmentClipboard').mockResolvedValueOnce(richFragmentJson);
+      mock.mockClipboardFilePaths = ['C:\\ShouldNotReimport\\x.png'];
+      const ingestSpy = vi.spyOn(mock, 'ingestFiles');
+      const beforeCount = useMoodboardStore.getState().activeBoard!.nodes.length;
+
+      const handledFrag = await pasteMoodboardFromClipboard();
+      expect(handledFrag).toBe(true);
+      expect(useMoodboardStore.getState().activeBoard!.nodes.length).toBe(beforeCount + 1);
+      expect(ingestSpy).not.toHaveBeenCalled();
+    } finally {
+      delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+    }
+  });
+
+  it('cleans up empty note creation undo history after style switches, preserves in-flight viewport edits, guards refineActiveBoard on inlineDirty, and supports Ctrl+]/[ layer shortcuts', async () => {
+    const base = makeDoc([
+      makeNode('a', 100, 100, 160, 120, { zIndex: 1 }),
+      makeNode('b', 180, 120, 160, 120, { zIndex: 2 }),
+    ]);
+    await mock.saveBoard(base);
+    useMoodboardStore.setState({
+      activeBoard: base,
+      historyPast: [],
+      historyPastMeta: [],
+      historyFuture: [],
+      historyFutureMeta: [],
+      selectedNodeIds: ['a'],
+    });
+
+    // Empty note created -> user switches style -> auto-save pushes edit -> Esc cancels -> zero ghost undo entries
+    const newNoteId = useMoodboardStore
+      .getState()
+      .addNoteNode('warm', { x: 300, y: 300 }, { empty: true, actionName: '新增便签' });
+    useMoodboardStore.getState().mutateActiveBoard(
+      (d) => ({
+        ...d,
+        nodes: d.nodes.map((n) =>
+          n.id === newNoteId && 'note' in n.kind
+            ? { ...n, kind: { note: { ...n.kind.note, style: 'sage' } } }
+            : n,
+        ),
+      }),
+      { actionName: '编辑便签', coalescingKey: `note-${newNoteId}` },
+    );
+    expect(useMoodboardStore.getState().historyPast.length).toBe(2);
+    useMoodboardStore.getState().cancelEmptyNodeCreation(newNoteId, '新增便签');
+    expect(useMoodboardStore.getState().historyPast).toHaveLength(0);
+    expect(useMoodboardStore.getState().activeBoard!.nodes.some((n) => n.id === newNoteId)).toBe(
+      false,
+    );
+
+    // refineActiveBoard skips overwrite if inlineDirty is set while request is in flight
+    let resolveCurate!: (val: MoodboardProposal) => void;
+    vi.spyOn(mock, 'curateMoodboard').mockImplementationOnce(
+      () => new Promise<MoodboardProposal>((resolve) => { resolveCurate = resolve; }),
+    );
+    const refinePromise = useMoodboardStore.getState().refineActiveBoard('更温暖');
+    const unregister = registerBoardDrafts(() => {}, true);
+    resolveCurate({
+      draftDocument: makeDoc([makeNode('replaced', 0, 0)]),
+      primaryMatches: [],
+      candidatePool: [],
+      extractedPalette: [],
+      usedCloudAi: false,
+      curatedSummary: 'ok',
+      agentTrace: [],
+      sections: [],
+      rejectedSummary: null,
+      cachedVisualInsightsCount: 0,
+    });
+    const refineResult = await refinePromise;
+    unregister();
+    expect(refineResult).toBeNull();
+    expect(useMoodboardStore.getState().activeBoard!.nodes.map((n) => n.id)).toEqual(['a', 'b']);
+
+    // Ctrl+] / Ctrl+Shift+] layer shortcuts + 7-tier HUD data attributes in MoodboardStudioView
+    useMoodboardStore.setState({ selectedNodeIds: ['a'] });
+    const { unmount } = render(<MoodboardStudioView />);
+    const hud = screen.getByTestId('moodboard-bottom-hud');
+    expect(hud).toHaveAttribute('data-hud-tier');
+    expect(hud).toHaveAttribute('data-dock-mode');
+    expect(screen.getByTestId('freeform-zoom-controls')).toHaveAttribute('data-zoom-compact');
+
+    fireEvent.keyDown(window, { key: ']', code: 'BracketRight', ctrlKey: true, shiftKey: true });
+    const aAfter = useMoodboardStore.getState().activeBoard!.nodes.find((n) => n.id === 'a')!;
+    const bAfter = useMoodboardStore.getState().activeBoard!.nodes.find((n) => n.id === 'b')!;
+    expect(aAfter.zIndex).toBeGreaterThan(bAfter.zIndex);
+    unmount();
+
+    // Tidy v2 avoids rotated locked obstacle bounding box and stamps updatedAt on moved nodes
+    const rotatedLocked = makeNode('rot-lock', 100, 100, 240, 60, {
+      isLocked: true,
+      rotationDegrees: 90,
+      updatedAt: 500,
+    });
+    const movable = makeNode('mv', 180, 150, 140, 100, { updatedAt: 500 });
+    const tidyRes = tidyNodesInFreeform(makeDoc([rotatedLocked, movable]), new Set(), new Map());
+    const movedNode = tidyRes.nodes.find((n) => n.id === 'mv')!;
+    expect(movedNode.updatedAt).not.toBe(500);
+    // Rotated 90deg obstacle occupies y in [10..250], x in [190..250]; moved node must not overlap it
+    const obsAabb = { x: 190, y: 10, width: 60, height: 240 };
+    const overlaps = !(
+      movedNode.frame.x + movedNode.frame.width <= obsAabb.x ||
+      obsAabb.x + obsAabb.width <= movedNode.frame.x ||
+      movedNode.frame.y + movedNode.frame.height <= obsAabb.y ||
+      obsAabb.y + obsAabb.height <= movedNode.frame.y
+    );
+    expect(overlaps).toBe(false);
+  });
+
+  it('guards NoteEditOverlay IME keyCode 229, prevents double-commit on flush during dismiss, preserves import banner prefix on recycle failure, and renders unified clipboard collected banner', async () => {
+    const noteNode = makeNode('edit-note', 100, 100, 240, 160, {
+      kind: { note: { title: 'Hello', text: 'World', style: 'warm', fontSize: 16 } },
+    });
+    const onCommit = vi.fn();
+    const onClose = vi.fn();
+    const flusher: { fn: (() => void) | null } = { fn: null };
+    const { unmount } = render(
+      <NoteEditOverlay
+        node={noteNode}
+        screenCenter={{ x: 400, y: 300 }}
+        viewportWidth={1000}
+        viewportHeight={700}
+        zoom={1}
+        isDark={false}
+        isNewlyCreated={false}
+        onCommit={onCommit}
+        onCancelEmptyCreation={() => {}}
+        onCloseComplete={onClose}
+        registerFlush={(fn) => {
+          flusher.fn = fn;
+        }}
+      />,
+    );
+
+    const titleInput = screen.getByTestId('note-edit-title-input');
+    const bodyInput = screen.getByTestId('note-edit-body-input');
+    titleInput.focus();
+    fireEvent.keyDown(titleInput, { key: 'Enter', keyCode: 229 });
+    expect(document.activeElement).not.toBe(bodyInput);
+
+    // Trigger dismiss then immediately flush -> onCommit must still fire strictly ONCE
+    fireEvent.click(screen.getByTestId('note-edit-done-btn'));
+    flusher.fn?.();
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    unmount();
+
+    // drainSaves preserves latest local viewport when viewportDirty is set mid-flight
+    const vpBoard = makeDoc([makeNode('vp-n1', 100, 100)], {
+      id: 'board-vp-race',
+      viewportCenter: { x: 100, y: 100 },
+      viewportZoom: 1,
+    });
+    useMoodboardStore.setState({
+      activeBoard: vpBoard,
+      lastPersistedDoc: vpBoard,
+      editRevision: 0,
+      persistedRevision: 0,
+      saveStatus: 'saved',
+      boards: [],
+      historyPast: [],
+      historyFuture: [],
+      historyPastMeta: [],
+      historyFutureMeta: [],
+    });
+    let resolveFirstSave!: (doc: MoodboardDocument) => void;
+    const saveSpy = vi
+      .spyOn(mock, 'saveBoard')
+      .mockImplementationOnce(
+        () =>
+          new Promise<MoodboardDocument>((resolve) => {
+            resolveFirstSave = resolve;
+          }),
+      )
+      .mockImplementationOnce(async (doc) => doc);
+    useMoodboardStore.getState().mutateActiveBoard(
+      (d) => ({ ...d, title: 'Updated Viewport Race' }),
+      { immediateSave: true },
+    );
+    // While first save is in flight, user zooms/pans locally
+    useMoodboardStore.getState().persistViewportQuietly({ x: 640, y: 420 }, 2.1);
+    // First save resolves with stale viewport (100, 100, zoom 1)
+    resolveFirstSave({
+      ...vpBoard,
+      title: 'Updated Viewport Race',
+      viewportCenter: { x: 100, y: 100 },
+      viewportZoom: 1,
+    });
+    await waitFor(() => {
+      expect(saveSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(useMoodboardStore.getState().activeBoard?.viewportCenter).toEqual({ x: 640, y: 420 });
+    expect(useMoodboardStore.getState().activeBoard?.viewportZoom).toBeCloseTo(2.1, 4);
+    saveSpy.mockRestore();
+
+    // Trash error preserves importedSummary prefix
+    useCoordinatorStore.setState({
+      appPreferencesLoaded: true,
+      localImportMode: 'move',
+      toasts: [],
+    });
+    vi.spyOn(mock, 'inspectLocalImportSources').mockResolvedValueOnce({
+      movable: ['C:\\Temp\\x.png'],
+      linkable: ['C:\\Temp\\x.png'],
+    });
+    vi.spyOn(mock, 'trashVerifiedImportSources').mockRejectedValueOnce(new Error('文件被占用'));
+    await useLibraryStore.getState().importLocalFilesWithMode(['C:\\Temp\\x.png'], {
+      targetFolderId: null,
+      overrideMode: 'move',
+    });
+    const warnToast = useCoordinatorStore.getState().toasts.at(-1);
+    expect(warnToast?.tone).toBe('warning');
+    expect(warnToast?.message).toContain('已导入「收件箱」');
+    expect(warnToast?.message).toContain('无法将原文件移至系统回收站，已保留原文件（文件被占用）');
+
+    // Unified clipboard:collected structured notification in App.tsx
+    const { unmount: unmountApp } = render(<App />);
+    act(() => {
+      mock.emitClipboardCollected({
+        count: 2,
+        message: '已收入「灵感参考」(2 项)，1 项原文件已移至系统回收站，1 项无法移至系统回收站，已保留原文件',
+        tone: 'warning',
+      });
+    });
+    await waitFor(() => {
+      const t = useCoordinatorStore.getState().toasts.at(-1);
+      expect(t?.tone).toBe('warning');
+      expect(t?.message).toContain('已收入「灵感参考」(2 项)');
+    });
+    unmountApp();
+  });
+
+  it('blocks global App paste when NoteEditOverlay style swatch button is focused and refreshes freshAssetsMap + target board guard on dropPt clipboard file paste', async () => {
+    const noteNode = makeNode('overlay-note', 120, 120, 240, 160, {
+      kind: { note: { title: 'Draft', text: 'Body', style: 'warm', fontSize: 16 } },
+    });
+    const paletteNode = makeNode('pal-auto', 40, 340, 420, 64, {
+      kind: { paletteStrip: { colors: [], autoSyncWithBoard: true } },
+    });
+    const boardA = makeDoc([noteNode, paletteNode], { id: 'board-paste-a', title: 'Board A' });
+    const boardB = makeDoc([makeNode('b-only', 80, 80, 180, 120)], {
+      id: 'board-paste-b',
+      title: 'Board B',
+    });
+    await mock.saveBoard(boardA);
+    await mock.saveBoard(boardB);
+
+    useCoordinatorStore.setState({
+      destination: { type: 'moodboard', id: boardA.id },
+      activeMoodboardId: boardA.id,
+      appPreferencesLoaded: true,
+      localImportMode: 'copy',
+      toasts: [],
+    });
+    useMoodboardStore.setState({
+      activeBoard: boardA,
+      boards: [
+        {
+          id: boardA.id,
+          title: boardA.title,
+          subtitle: boardA.subtitle,
+          mode: { freeform: {} },
+          itemCount: boardA.nodes.length,
+          paletteHexes: [],
+          previewAssetIDs: [],
+          pinnedOffline: false,
+          updatedAt: boardA.updatedAt,
+        },
+      ],
+      selectedNodeIds: [],
+    });
+
+    // 1. P2-3: With NoteEditOverlay mounted and focus on a style swatch <button>, global window
+    //    paste MUST NOT penetrate to App.tsx (no ingestUrl / no board mutation).
+    const ingestUrlSpy = vi.spyOn(mock, 'ingestUrl');
+    const readFragSpy = vi.spyOn(mock, 'readBoardFragmentClipboard');
+    const { unmount } = render(
+      <>
+        <App />
+        <NoteEditOverlay
+          node={noteNode}
+          screenCenter={{ x: 400, y: 300 }}
+          viewportWidth={1000}
+          viewportHeight={700}
+          zoom={1}
+          isDark={false}
+          isNewlyCreated={false}
+          onCommit={() => {}}
+          onCancelEmptyCreation={() => {}}
+          onCloseComplete={() => {}}
+        />
+      </>,
+    );
+
+    const swatchBtn = screen.getAllByRole('button', { name: /便签风格/ })[0];
+    swatchBtn.focus();
+    expect(document.activeElement).toBe(swatchBtn);
+
+    const pasteEvent = new Event('paste', { bubbles: true, cancelable: true }) as ClipboardEvent;
+    Object.defineProperty(pasteEvent, 'clipboardData', {
+      value: {
+        items: [],
+        getData: (type: string) => (type === 'text/plain' ? 'https://example.com/ref.png' : ''),
+      },
+    });
+    window.dispatchEvent(pasteEvent);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ingestUrlSpy).not.toHaveBeenCalled();
+    expect(readFragSpy).not.toHaveBeenCalled();
+    expect(useMoodboardStore.getState().activeBoard?.nodes).toHaveLength(2);
+    unmount();
+    ingestUrlSpy.mockRestore();
+    readFragSpy.mockRestore();
+
+    // 2. P3: dropPt external file paste rebuilds freshAssetsMap after async import so
+    //    autoSyncWithBoard PaletteStrip picks up newly imported asset dominantColors.
+    useCoordinatorStore.setState({
+      destination: { type: 'moodboard', id: boardA.id },
+      activeMoodboardId: boardA.id,
+      appPreferencesLoaded: true,
+      localImportMode: 'copy',
+      localImportPrompt: null,
+      toasts: [],
+    });
+    useMoodboardStore.setState({ activeBoard: boardA });
+    const vividHex = '#E84A5F';
+    const ingestFilesSpy = vi.spyOn(mock, 'ingestFiles').mockImplementationOnce(async () => {
+      const createdAsset = {
+        ...(await mock.fetchAssets(createDefaultFilterCriteria()))[0],
+        id: 'asset-fresh-color',
+        title: 'Fresh Vivid Shot',
+        dominantColors: [{ hex: vividHex, l: 58, a: 62, b: 18, proportion: 0.9 }],
+      };
+      useLibraryStore.setState((s) => ({
+        assets: [createdAsset, ...s.assets],
+        allAssets: [createdAsset, ...s.allAssets],
+      }));
+      return [createdAsset];
+    });
+    mock.mockClipboardFilePaths = ['C:\\External\\vivid.png'];
+    vi.spyOn(mock, 'readBoardFragmentClipboard').mockResolvedValueOnce(null);
+
+    const handled = await pasteMoodboardFromClipboard({
+      dropPt: { x: 420, y: 260 },
+      assetsById: new Map(), // intentionally stale/empty before import!
+    });
+    expect(handled).toBe(true);
+    const updatedA = useMoodboardStore.getState().activeBoard!;
+    const syncedPalette = updatedA.nodes.find((n) => n.id === 'pal-auto');
+    expect(syncedPalette && 'paletteStrip' in syncedPalette.kind).toBe(true);
+    if (syncedPalette && 'paletteStrip' in syncedPalette.kind) {
+      expect(syncedPalette.kind.paletteStrip.colors.map((c) => c.hex)).toContain(vividHex);
+    }
+    ingestFilesSpy.mockRestore();
+
+    // 3. P3: If user switches activeBoard while importLocalFilesWithMode is in flight,
+    //    dropPt paste must NOT mutate the newly active Board B.
+    let resolveDelayedIngest!: () => void;
+    const delayedPromise = new Promise<void>((resolve) => {
+      resolveDelayedIngest = resolve;
+    });
+    const delayedSpy = vi.spyOn(mock, 'ingestFiles').mockImplementationOnce(async () => {
+      await delayedPromise;
+      const createdAsset = {
+        ...(await mock.fetchAssets(createDefaultFilterCriteria()))[0],
+        id: 'asset-race-switch',
+        title: 'Delayed Shot',
+      };
+      return [createdAsset];
+    });
+    mock.mockClipboardFilePaths = ['C:\\External\\delayed.png'];
+    vi.spyOn(mock, 'readBoardFragmentClipboard').mockResolvedValueOnce(null);
+
+    const pendingPaste = pasteMoodboardFromClipboard({
+      dropPt: { x: 200, y: 200 },
+      assetsById: new Map(),
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    // User switches to Board B before import finishes
+    useMoodboardStore.setState({ activeBoard: boardB });
+    resolveDelayedIngest();
+    await pendingPaste;
+
+    // Board B must remain completely untouched
+    expect(useMoodboardStore.getState().activeBoard?.id).toBe(boardB.id);
+    expect(useMoodboardStore.getState().activeBoard?.nodes.map((n) => n.id)).toEqual(['b-only']);
+    delayedSpy.mockRestore();
   });
 });

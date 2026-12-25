@@ -27,9 +27,11 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
 use crate::export::board_image::{
-    connector_normal_offset, crop_to_aspect_fill, group_tint_hex, is_light_hex, load_asset_image,
-    note_style_hex, parse_hex_rgb, prepare_asset_image, render_board_text_overlay_svg,
-    resolve_anchor_point, BoardExportLayout, MoodboardExportOptions, MoodboardExportOutput,
+    clamp_export_coord, connector_normal_offset, crop_to_aspect_fill, group_tint_hex, is_light_hex,
+    load_asset_image, note_style_hex, parse_hex_rgb, prepare_asset_image,
+    render_connector_labels_overlay_svg, render_header_text_overlay_svg,
+    render_node_text_overlay_svg, resolve_anchor_point, BoardExportLayout, MoodboardExportOptions,
+    MoodboardExportOutput,
 };
 use crate::media::MediaPipeline;
 use crate::models::core::AssetRecord;
@@ -392,7 +394,7 @@ pub(crate) fn render_pdf(
     };
     let s = layout.content_scale;
 
-    // 2. Top header palette swatches (deduplicated when canvas already has a PaletteStrip node)
+    // 2. Top header palette swatches (deduplicated) + crisp header title/subtitle
     if layout.includes_header_palette {
         let swatches: Vec<&str> = document
             .extracted_palette
@@ -410,6 +412,43 @@ pub(crate) fn render_pdf(
             let _ = writeln!(content, "q {r:.4} {g:.4} {b:.4} rg");
             append_rounded_rect_path(&mut content, sx, start_y, sw_w, sw_h, 6.0, page_h);
             let _ = writeln!(content, "f Q");
+        }
+    }
+
+    let mut rendered_header_svg_text = false;
+    if let Some((header_svg, header_w, header_h)) = render_header_text_overlay_svg(document, layout)
+    {
+        let max_hdr_px = ((header_w.max(header_h) * 2.0).round() as u32).clamp(64, 3200);
+        if let Some(DynamicImage::ImageRgba8(header_rgba)) =
+            charkle_media::artwork::MediaArtwork::render_svg_with_fonts(
+                header_svg.as_bytes(),
+                max_hdr_px,
+            )
+        {
+            if header_rgba.pixels().any(|p| p[3] > 0) {
+                let hdr_id = embed_rgba_image_xobject(&mut pdf, &header_rgba, true, ground_rgb)?;
+                let xname = format!("Im{}", xobjects.len() + 1);
+                xobjects.push((xname.clone(), hdr_id));
+                let y_bot = to_pdf_y(header_h, page_h);
+                let _ = writeln!(
+                    content,
+                    "q {header_w:.3} 0 0 {header_h:.3} 0 {y_bot:.3} cm /{xname} Do Q"
+                );
+                rendered_header_svg_text = true;
+            }
+        }
+    }
+    if !rendered_header_svg_text {
+        let fg = if dark { (241, 242, 244) } else { (29, 31, 35) };
+        let (r, g, b) = rgb_norm(fg);
+        let title_ascii = pdf_ascii_literal(&document.title);
+        if title_ascii.len() > 2 {
+            let ty = to_pdf_y(layout.padding + 22.0, page_h);
+            let _ = writeln!(
+                content,
+                "q {r:.4} {g:.4} {b:.4} rg BT /F1 20 Tf {:.3} {ty:.3} Td {title_ascii} Tj ET Q",
+                layout.padding
+            );
         }
     }
 
@@ -532,27 +571,14 @@ pub(crate) fn render_pdf(
                         node.flip_vertical,
                         0.0, // PDF handles rotation via `cm` transform cleanly!
                     );
-                    let target_aspect = (cw / ch.max(1.0)).max(0.05);
-                    let max_w = (cw * 2.0)
-                        .round()
-                        .clamp(16.0, PDF_IMAGE_MAX_PIXEL_SIDE as f64)
-                        as u32;
-                    let max_h = (ch * 2.0)
-                        .round()
-                        .clamp(16.0, PDF_IMAGE_MAX_PIXEL_SIDE as f64)
-                        as u32;
-                    let fitted = crop_to_aspect_fill(&prepped, max_w, max_h);
-                    let final_img = if fitted.width() > PDF_IMAGE_MAX_PIXEL_SIDE
-                        || fitted.height() > PDF_IMAGE_MAX_PIXEL_SIDE
-                    {
-                        let scale_down = (PDF_IMAGE_MAX_PIXEL_SIDE as f64)
-                            / (fitted.width().max(fitted.height()) as f64);
-                        let nw = ((fitted.width() as f64) * scale_down).round().max(1.0) as u32;
-                        let nh = ((fitted.height() as f64) * scale_down).round().max(1.0) as u32;
-                        fitted.resize_exact(nw, nh, FilterType::Lanczos3)
-                    } else if fitted.width() < 2 || fitted.height() < 2 {
-                        let _ = target_aspect;
-                        fitted
+                    let raw_w = (cw * 2.0).max(1.0);
+                    let raw_h = (ch * 2.0).max(1.0);
+                    let scale_down = (PDF_IMAGE_MAX_PIXEL_SIDE as f64 / raw_w.max(raw_h)).min(1.0);
+                    let target_w = (raw_w * scale_down).round().max(1.0) as u32;
+                    let target_h = (raw_h * scale_down).round().max(1.0) as u32;
+                    let fitted = crop_to_aspect_fill(&prepped, target_w, target_h);
+                    let final_img = if fitted.width() > target_w || fitted.height() > target_h {
+                        fitted.resize_exact(target_w, target_h, FilterType::Lanczos3)
                     } else {
                         fitted
                     };
@@ -576,6 +602,31 @@ pub(crate) fn render_pdf(
                     let _ = writeln!(content, "{r:.4} {g:.4} {b:.4} rg");
                     append_rounded_rect_path(&mut content, cx, cy, cw, ch, 12.0 * s, page_h);
                     let _ = writeln!(content, "f");
+                }
+            }
+        }
+
+        // Interleave this node's text at its exact z-order & rotation transform so higher-z cards
+        // properly occlude lower-z notes/groups instead of text bleeding through on top.
+        if let Some((node_svg, logical_w, logical_h)) =
+            render_node_text_overlay_svg(node, document, layout)
+        {
+            let max_node_px = ((logical_w.max(logical_h) * 2.0).round() as u32).clamp(32, 2400);
+            if let Some(DynamicImage::ImageRgba8(text_rgba)) =
+                charkle_media::artwork::MediaArtwork::render_svg_with_fonts(
+                    node_svg.as_bytes(),
+                    max_node_px,
+                )
+            {
+                if text_rgba.pixels().any(|p| p[3] > 0) {
+                    let text_id = embed_rgba_image_xobject(&mut pdf, &text_rgba, true, ground_rgb)?;
+                    let xname = format!("Im{}", xobjects.len() + 1);
+                    xobjects.push((xname.clone(), text_id));
+                    let y_bot = to_pdf_y(cy + logical_h, page_h);
+                    let _ = writeln!(
+                        content,
+                        "q {logical_w:.3} 0 0 {logical_h:.3} {cx:.3} {y_bot:.3} cm /{xname} Do Q"
+                    );
                 }
             }
         }
@@ -607,7 +658,7 @@ pub(crate) fn render_pdf(
                 .iter()
                 .filter(|p| p.x.is_finite() && p.y.is_finite())
                 .map(|p| {
-                    let (x, y) = to_canvas(p.x, p.y);
+                    let (x, y) = to_canvas(clamp_export_coord(p.x), clamp_export_coord(p.y));
                     (x, to_pdf_y(y, page_h))
                 })
                 .collect();
@@ -657,40 +708,26 @@ pub(crate) fn render_pdf(
         }
     }
 
-    // 5. Crisp CJK + Latin text overlay (header, group titles, note text, palette hexes, connector labels)
-    let mut rendered_svg_text = false;
-    let text_svg = render_board_text_overlay_svg(document, options, layout);
-    let max_text_px = ((page_w.max(page_h) * 2.0).round() as u32).clamp(640, 3200);
-    if let Some(DynamicImage::ImageRgba8(text_rgba)) =
-        charkle_media::artwork::MediaArtwork::render_svg_with_fonts(
-            text_svg.as_bytes(),
-            max_text_px,
-        )
-    {
-        if text_rgba.pixels().any(|p| p[3] > 0) {
-            let text_id = embed_rgba_image_xobject(&mut pdf, &text_rgba, true, ground_rgb)?;
-            let xname = format!("Im{}", xobjects.len() + 1);
-            xobjects.push((xname.clone(), text_id));
-            let _ = writeln!(
-                content,
-                "q {page_w:.3} 0 0 {page_h:.3} 0 0 cm /{xname} Do Q"
-            );
-            rendered_svg_text = true;
-        }
-    }
-
-    // Minimal Helvetica ASCII fallback when running on a fontless container
-    if !rendered_svg_text {
-        let fg = if dark { (241, 242, 244) } else { (29, 31, 35) };
-        let (r, g, b) = rgb_norm(fg);
-        let title_ascii = pdf_ascii_literal(&document.title);
-        if title_ascii.len() > 2 {
-            let ty = to_pdf_y(layout.padding + 22.0, page_h);
-            let _ = writeln!(
-                content,
-                "q {r:.4} {g:.4} {b:.4} rg BT /F1 20 Tf {:.3} {ty:.3} Td {title_ascii} Tj ET Q",
-                layout.padding
-            );
+    // 5. Crisp CJK + Latin connector midpoint labels (above connectors & ink strokes)
+    if options.include_annotations {
+        if let Some(conn_svg) = render_connector_labels_overlay_svg(document, layout) {
+            let max_text_px = ((page_w.max(page_h) * 2.0).round() as u32).clamp(640, 3200);
+            if let Some(DynamicImage::ImageRgba8(text_rgba)) =
+                charkle_media::artwork::MediaArtwork::render_svg_with_fonts(
+                    conn_svg.as_bytes(),
+                    max_text_px,
+                )
+            {
+                if text_rgba.pixels().any(|p| p[3] > 0) {
+                    let text_id = embed_rgba_image_xobject(&mut pdf, &text_rgba, true, ground_rgb)?;
+                    let xname = format!("Im{}", xobjects.len() + 1);
+                    xobjects.push((xname.clone(), text_id));
+                    let _ = writeln!(
+                        content,
+                        "q {page_w:.3} 0 0 {page_h:.3} 0 0 cm /{xname} Do Q"
+                    );
+                }
+            }
         }
     }
 

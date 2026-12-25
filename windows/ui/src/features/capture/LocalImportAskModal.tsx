@@ -59,7 +59,7 @@ export const LocalImportAskModal: React.FC = () => {
     >
       <div className="flex flex-col gap-3">
         <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed charkle-prose">
-          移动会在导入并核对一致后把原文件移到回收站；连接会将原文件保留在原目录，仅在云同步时上传原件。
+          移动会在导入并核对一致后把原文件移到系统回收站；连接会将原文件保留在原目录，仅在云同步时上传原件。
         </p>
         <label className="inline-flex items-center gap-2 text-[13px] text-[var(--text-primary)] select-none cursor-pointer w-fit">
           <input

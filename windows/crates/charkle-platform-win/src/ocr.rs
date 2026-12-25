@@ -19,6 +19,7 @@ use windows::Media::Ocr::OcrEngine;
 #[cfg(target_os = "windows")]
 use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 const PREFERRED_OCR_TAGS: &[&str] = &["zh-Hans-CN", "zh-Hans", "zh-Hant-TW", "zh-Hant", "en-US"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,6 +92,7 @@ pub fn probe_ocr_diagnostics() -> OcrDiagnostics {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn select_ocr_language_tag(available: &[String]) -> Option<String> {
     for preferred in PREFERRED_OCR_TAGS {
         if let Some(found) = available

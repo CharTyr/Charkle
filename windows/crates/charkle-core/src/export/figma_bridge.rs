@@ -24,7 +24,8 @@ use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::{CoreError, CoreResult};
 use crate::export::board_image::{
-    group_tint_hex, is_light_hex, note_style_hex, resolve_frames, MoodboardExportOptions,
+    group_tint_hex, is_light_hex, note_style_hex, resolve_frames, select_export_document,
+    MoodboardExportOptions,
 };
 use crate::media::MediaPipeline;
 use crate::models::core::{AssetRecord, LabColor, MediaKind};
@@ -59,14 +60,8 @@ impl FigmaBridgeExporter {
         options: &MoodboardExportOptions,
         destination_path: &Path,
     ) -> CoreResult<FigmaBridgeExportReport> {
-        let subset_doc;
-        let document = if options.export_selection_only && !options.selected_node_ids.is_empty() {
-            let selected_set: HashSet<Uuid> = options.selected_node_ids.iter().copied().collect();
-            subset_doc = crate::layout::BoardCommands::export_subset(document, &selected_set);
-            &subset_doc
-        } else {
-            document
-        };
+        let subset_doc = select_export_document(document, options)?;
+        let document = &subset_doc;
         let resolved_frames = resolve_frames(document, assets_by_id, options.container_width);
 
         let mut ordered_nodes = document.nodes.clone();

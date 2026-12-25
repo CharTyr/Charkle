@@ -137,6 +137,7 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
 /// Concrete Windows Credential Manager + DPAPI implementation of `SecretVault`.
 #[derive(Debug, Clone)]
 pub struct WinCredentialVault {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     target_prefix: String,
     #[cfg(not(target_os = "windows"))]
     fallback: std::sync::Arc<charkle_types::traits::InMemorySecretVault>,
@@ -161,6 +162,7 @@ impl WinCredentialVault {
         }
     }
 
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     fn target_name(&self, key: &str) -> String {
         format!("{}{}", self.target_prefix, key.trim())
     }
@@ -416,6 +418,23 @@ mod tests {
         assert_ne!(cipher.as_slice(), secret);
         let plain = dpapi_unprotect(&cipher).expect("dpapi unprotect");
         assert_eq!(plain.as_slice(), secret);
+    }
+
+    #[test]
+    fn chunk_manifest_round_trips_within_bounds() {
+        const {
+            assert!(CREDENTIAL_CHUNK_BYTES <= MAX_CREDENTIAL_BLOB_BYTES);
+        }
+        let manifest = build_chunk_manifest(3);
+        assert_eq!(parse_chunk_manifest(&manifest), Some(3));
+        assert_eq!(
+            parse_chunk_manifest(&build_chunk_manifest(MAX_CREDENTIAL_CHUNKS + 1)),
+            None
+        );
+        assert_eq!(
+            chunk_target_name("Charkle:token", 2),
+            "Charkle:token#part:2"
+        );
     }
 
     #[tokio::test]

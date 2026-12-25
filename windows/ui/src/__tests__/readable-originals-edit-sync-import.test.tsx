@@ -326,7 +326,7 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
       });
     expect(await screen.findByText('要如何导入这 2 项本地素材？')).toBeInTheDocument();
     expect(
-      screen.getByText('移动会在导入并核对一致后把原文件移到回收站；连接会将原文件保留在原目录，仅在云同步时上传原件。'),
+      screen.getByText('移动会在导入并核对一致后把原文件移到系统回收站；连接会将原文件保留在原目录，仅在云同步时上传原件。'),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     const cancelResult = await cancelPromise;
@@ -457,7 +457,7 @@ describe('Readable Originals, Default App Open, Rename & Local Import Mode (§7.
   it('persists localImportMode & renameFileWithTitle across LibrarySettingsPane and OnboardingStudio', async () => {
     const { unmount } = render(<LibrarySettingsPane />);
     expect(screen.getByText('本地文件导入方式')).toBeInTheDocument();
-    expect(screen.getByText('移动：核对一致后把原文件移到回收站；连接：原文件保留在原处，仅云同步时上传')).toBeInTheDocument();
+    expect(screen.getByText('移动：核对一致后把原文件移到系统回收站；连接：原文件保留在原处，仅云同步时上传')).toBeInTheDocument();
     expect(screen.getByText('改标题时同时重命名文件')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('radio', { name: '连接' }));

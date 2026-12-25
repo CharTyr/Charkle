@@ -682,6 +682,7 @@ export interface LibraryState {
     notes?: string | null,
     targetFolderId?: string | null,
     destination?: SidebarDestination,
+    opts?: { silentToast?: boolean },
   ) => Promise<AssetRecord[]>;
   ingestText: (
     title: string,
@@ -702,6 +703,7 @@ export interface LibraryState {
     sourceUrl?: string | null,
     targetFolderId?: string | null,
     destination?: SidebarDestination,
+    opts?: { silentToast?: boolean },
   ) => Promise<AssetRecord[]>;
   extractSocialAttachment: (
     postAsset: AssetRecord,
@@ -1638,14 +1640,16 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     return created;
   },
 
-  async ingestUrl(url, title = null, notes = null, targetFolderId = null, destination) {
+  async ingestUrl(url, title = null, notes = null, targetFolderId = null, destination, opts = {}) {
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const created = await getTransport().ingestUrl(url, title, notes, targetFolderId, null);
     await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
-    useCoordinatorStore.getState().pushToast({
-      message: '已采集网页链接',
-      tone: 'success',
-    });
+    if (!opts.silentToast) {
+      useCoordinatorStore.getState().pushToast({
+        message: '已采集网页链接',
+        tone: 'success',
+      });
+    }
     return created;
   },
 
@@ -1671,7 +1675,14 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
     return created;
   },
 
-  async ingestImageBase64(dataBase64, suggestedName, sourceUrl = null, targetFolderId = null, destination) {
+  async ingestImageBase64(
+    dataBase64,
+    suggestedName,
+    sourceUrl = null,
+    targetFolderId = null,
+    destination,
+    opts = {},
+  ) {
     const initialCoordDest = useCoordinatorStore.getState().destination;
     const created = await getTransport().ingestImageBase64(
       dataBase64,
@@ -1681,10 +1692,12 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
       null,
     );
     await get().refreshAll(resolvePostAwaitDestination(initialCoordDest, destination));
-    useCoordinatorStore.getState().pushToast({
-      message: '已从剪贴板导入图片',
-      tone: 'success',
-    });
+    if (!opts.silentToast) {
+      useCoordinatorStore.getState().pushToast({
+        message: '已从剪贴板导入图片',
+        tone: 'success',
+      });
+    }
     return created;
   },
 
@@ -2495,8 +2508,11 @@ export const useLibraryStore = create<LibraryState>((set, get) => ({
           const report = await transport.trashVerifiedImportSources(movable, importedHashes);
           get().showLocalImportMoveReportToast(report, importedSummary);
         } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err ?? '').trim();
           useCoordinatorStore.getState().pushToast({
-            message: err instanceof Error ? err.message : `${importedSummary}；无法将原文件移至系统回收站，已保留原文件`,
+            message: errMsg
+              ? `${importedSummary}；无法将原文件移至系统回收站，已保留原文件（${errMsg}）`
+              : `${importedSummary}；无法将原文件移至系统回收站，已保留原文件`,
             tone: 'warning',
           });
         }

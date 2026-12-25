@@ -67,7 +67,7 @@ export function OnboardingStudio() {
                   拖入本地文件时
                 </div>
                 <div className="text-[11.5px] text-[var(--text-secondary)] mt-0.5">
-                  移动会在核对文件后将原件放入回收站。连接会保留原件，仅在云同步时上传。
+                  移动会在核对文件后将原件放入系统回收站。连接会保留原件，仅在云同步时上传。
                 </div>
               </div>
               <SegmentedControl<LocalImportMode>
